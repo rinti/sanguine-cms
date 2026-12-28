@@ -1,0 +1,40 @@
+namespace sanguine.storage
+
+/// Only identifiers and controlled vocabulary belong here. No arbitrary payload.
+pub struct Event {
+    pub actor_id: str = "local",
+    pub action: str,
+    pub target_kind: str,
+    pub target_id: str,
+    pub revision_id: str = "",
+    pub request_id: str = "",
+    pub scope_kind: str = "space",
+    pub scope_id: str = "",
+    pub source_parent_id: str = "",
+    pub destination_parent_id: str = "",
+    pub member_id: str = "",
+    pub permission: str = "",
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000
+}
+
+/// Append inside the owning mutation. The enqueue trigger participates in the same statement.
+pub fn Connection.record(mut db: Connection, space: str, event: Event)
+    needs { SQLite, std.sys.Clock } fails { Error } {
+    if !db.writing { fail .InvalidStatement }
+    let count = db.execute("""
+        INSERT INTO audit_events(space_id,actor_id,action,target_kind,target_id,revision_id,
+            request_id,occurred_ms,scope_kind,scope_id,source_parent_id,destination_parent_id,member_id,permission)
+        VALUES (?1,?2,?3,?4,?5,nullif(?6,''),coalesce(nullif(?7,''),lower(hex(randomblob(16)))),?8,
+            ?9,coalesce(nullif(?10,''),?1),nullif(?11,''),nullif(?12,''),nullif(?13,''),nullif(?14,''))
+        """, [
+        .Text(space.clone()), .Text(event.actor_id.clone()), .Text(event.action.clone()),
+        .Text(event.target_kind.clone()), .Text(event.target_id.clone()), .Text(event.revision_id.clone()),
+        .Text(event.request_id.clone()), .Integer(now_ms()), .Text(event.scope_kind.clone()), .Text(event.scope_id.clone()),
+        .Text(event.source_parent_id.clone()), .Text(event.destination_parent_id.clone()),
+        .Text(event.member_id.clone()), .Text(event.permission.clone()),
+    ])?
+    if count != 1 { fail .Constraint }
+}

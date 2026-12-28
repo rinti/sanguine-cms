@@ -16,8 +16,13 @@ draft summer {"title":"Summer"}
 ```
 
 The internal `sanguine.entries` functions take a mutable
-`sanguine.storage.Connection` first. All writes are atomic. Wrap a mutation
-and related writes such as events in `db.transaction` and pass the same
+`sanguine.storage.Connection` first. Writes also need `std.sys.Clock` and include
+an [audit event and outbox job](events.md). Create and save use the draft
+author and accept a trailing request ID. Reorder, move and reserve take
+optional trailing actor and request IDs. The actor defaults to `local`.
+Pass authenticated IDs when acting on behalf of an editor.
+
+Wrap a mutation and related writes in `db.transaction` and pass the same
 connection to each call. Nested writes use SQLite savepoints. Propagate
 errors with `?` to roll back the entire operation.
 

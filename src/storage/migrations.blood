@@ -205,6 +205,66 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 5,
+            name: "audit events and transactional outbox",
+            statements: [
+                """
+                CREATE TABLE audit_events (
+                    space_id TEXT NOT NULL REFERENCES spaces(id),
+                    event_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+                    actor_id TEXT NOT NULL CHECK (actor_id <> ''),
+                    action TEXT NOT NULL CHECK (action <> ''),
+                    target_kind TEXT NOT NULL, target_id TEXT NOT NULL CHECK (target_id <> ''),
+                    revision_id TEXT,
+                    request_id TEXT NOT NULL CHECK (request_id <> ''),
+                    occurred_ms INTEGER NOT NULL,
+                    scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL,
+                    source_parent_id TEXT, destination_parent_id TEXT,
+                    member_id TEXT, permission TEXT,
+                    PRIMARY KEY (space_id,event_id),
+                    FOREIGN KEY (space_id,event_id) REFERENCES outbox(space_id,event_id) DEFERRABLE INITIALLY DEFERRED
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX audit_time ON audit_events(space_id,occurred_ms,event_id)",
+                """
+                CREATE TRIGGER immutable_audit BEFORE UPDATE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'immutable audit'); END
+                """,
+                """
+                CREATE TRIGGER retain_audit BEFORE DELETE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'immutable audit'); END
+                """,
+                """
+                CREATE TRIGGER prevent_audit_replacement BEFORE INSERT ON audit_events
+                WHEN EXISTS (SELECT 1 FROM audit_events WHERE space_id=NEW.space_id AND event_id=NEW.event_id)
+                BEGIN SELECT RAISE(ABORT, 'immutable audit'); END
+                """,
+                """
+                CREATE TABLE outbox (
+                    space_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready','leased','done','failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
+                    due_ms INTEGER NOT NULL, worker_id TEXT, lease_until_ms INTEGER,
+                    failure TEXT CHECK (failure IN ('handler_failed','lease_expired')),
+                    PRIMARY KEY (space_id,event_id),
+                    FOREIGN KEY (space_id,event_id) REFERENCES audit_events(space_id,event_id),
+                    CHECK ((state='leased') = (worker_id IS NOT NULL)),
+                    CHECK ((state='leased') = (lease_until_ms IS NOT NULL)),
+                    CHECK (state<>'failed' OR failure IS NOT NULL)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX outbox_due ON outbox(space_id,state,due_ms,event_id)",
+                "CREATE INDEX outbox_expiry ON outbox(space_id,lease_until_ms) WHERE state='leased'",
+                """
+                CREATE TRIGGER enqueue_event AFTER INSERT ON audit_events
+                BEGIN
+                    INSERT INTO outbox(space_id,event_id,due_ms)
+                    VALUES (NEW.space_id,NEW.event_id,NEW.occurred_ms);
+                END
+                """,
+            ],
+        },
     ]
 }
 

@@ -9,7 +9,7 @@ priv fn article(slug: str, content: str) -> sanguine.entries.Draft {
 
 /// Run with blood run sanguine.example.main. No configuration or file access.
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error } {
-    provide { sanguine.storage.SQLite } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test } {
         let db = sanguine.storage.Connection.memory()?
         defer sanguine.storage.Connection.close(move db)
         let home = sanguine.entries.create_space(mut db, "en", "index", article("", "{}"))?

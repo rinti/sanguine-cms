@@ -36,8 +36,9 @@ priv struct Edit<T> {
     value: T,
 }
 
-priv fn policy_request(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, req: http.Request) -> http.Response
-    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.policy.Error, std.json.Bad } {
+priv fn policy_request(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    req: http.Request, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error, sanguine.policy.Error, std.json.Bad } {
     let body = req.body_bytes()
     match req.route_id {
         DIRECTORY => {
@@ -61,21 +62,24 @@ priv fn policy_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
         GROUPS => {
             let q = std.json.decode_bytes<Edit<str>>(body)?
             let op: sanguine.policy.Change = if q.add { .CreateGroup(q.value.clone()) } else { .DeleteGroup(q.value.clone()) }
-            http.Response.json(200, sanguine.policy.update(mut db, actor, q.scope, q.version, op)?)
+            http.Response.json(200, sanguine.policy.update(mut db, actor, q.scope, q.version, op, request_id)?)
         },
         MEMBERS => {
             let q = std.json.decode_bytes<Edit<sanguine.policy.Member>>(body)?
-            http.Response.json(200, sanguine.policy.update(mut db, actor, q.scope, q.version, .Membership(q.value.clone(), q.add))?)
+            let op = sanguine.policy.Change.Membership(q.value.clone(), q.add)
+            http.Response.json(200, sanguine.policy.update(mut db, actor, q.scope, q.version, op, request_id)?)
         },
         GRANTS => {
             let q = std.json.decode_bytes<Edit<sanguine.policy.Grant>>(body)?
-            http.Response.json(200, sanguine.policy.update(mut db, actor, q.scope, q.version, .Permission(q.value.clone(), q.add))?)
+            let op = sanguine.policy.Change.Permission(q.value.clone(), q.add)
+            http.Response.json(200, sanguine.policy.update(mut db, actor, q.scope, q.version, op, request_id)?)
         },
         _ => problem(.NotFound),
     }
 }
 
-priv fn policy_api(path: str, actor: sanguine.identity.Identity, req: http.Request) -> http.Response
+priv fn policy_api(path: str, actor: sanguine.identity.Identity,
+    req: http.Request, request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Fault } {
     let db = sanguine.storage.Connection.open(path, .ReadWrite) catch { _ => fail .Internal }
     defer sanguine.storage.Connection.close(move db)
@@ -83,7 +87,7 @@ priv fn policy_api(path: str, actor: sanguine.identity.Identity, req: http.Reque
         if !sanguine.identity.active(mut tx, actor)? {
             return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
         }
-        policy_request(mut tx, actor, req)?
+        policy_request(mut tx, actor, req, request_id)?
     } catch {
         std.json.Bad { .. } | sanguine.policy.Error.Invalid => fail .BadRequest,
         sanguine.policy.Error.Forbidden => fail .Forbidden,

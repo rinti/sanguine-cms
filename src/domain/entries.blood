@@ -71,32 +71,54 @@ priv fn validate(draft: Draft, root: bool) fails { Error } {
     if !cursor.at_end() { fail .InvalidDraft }
 }
 
+priv fn record(mut db: sanguine.storage.Connection, entry: Entry, action: str, actor: str, request_id: str,
+    destination: Option<str>) needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    let event = sanguine.storage.Event {
+        actor_id: actor.clone(), action: action.clone(), request_id: request_id.clone(),
+        target_kind: "entry", target_id: entry.key.id.clone(), revision_id: entry.draft_id.clone(),
+        scope_kind: "entry", scope_id: entry.key.id.clone(),
+    }
+    if destination is .Some(id) {
+        let .Some(source) = entry.parent_id else { fail .InvalidValue }
+        event.source_parent_id = source.clone()
+        event.destination_parent_id = id.clone()
+    }
+    db.record(entry.key.space_id, event)?
+}
+
 /// Create a Space and its sole root Entry atomically. The root has an empty slug.
-pub fn create_space(mut db: sanguine.storage.Connection, locale: str, type_key: str, draft: Draft) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+pub fn create_space(mut db: sanguine.storage.Connection, locale: str, type_key: str, draft: Draft,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     validate(draft, true)?
     if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
     db.transaction { mut tx =>
         let key = insert_space(mut tx)?
-        insert_entry(mut tx, key, .None, 0, locale, type_key, draft)?
+        let entry = insert_entry(mut tx, key, .None, 0, locale, type_key, draft)?
+        record(mut tx, entry, "space.create", draft.author_id, request_id, .None)?
+        entry
     }?
 }
 
 /// Append to the parent's ordered children. Locale and type stay fixed for the Entry.
-pub fn create(mut db: sanguine.storage.Connection, parent: Key, locale: str, type_key: str, draft: Draft) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+pub fn create(mut db: sanguine.storage.Connection, parent: Key, locale: str, type_key: str, draft: Draft,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     validate(draft, false)?
     if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
     db.transaction { mut tx =>
         let _ = read(mut tx, parent)?
         let pos = child_count(mut tx, parent)?
         let key = Key { space_id: parent.space_id.clone(), id: new_id(mut tx)? }
-        insert_entry(mut tx, key, .Some(parent.id.clone()), pos, locale, type_key, draft)?
+        let entry = insert_entry(mut tx, key, .Some(parent.id.clone()), pos, locale, type_key, draft)?
+        record(mut tx, entry, "entry.create", draft.author_id, request_id, .None)?
+        entry
     }?
 }
 
-pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft: Draft) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft: Draft,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
         if current.version != expected { fail Error.Conflict }
@@ -104,24 +126,29 @@ pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft:
         let id = new_id(mut tx)?
         append_revision(mut tx, key, id, draft)?
         advance_draft(mut tx, current, id, draft.slug)?
-        read(mut tx, key)?
+        let saved = read(mut tx, key)?
+        record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?
+        saved
     }?
 }
 
 /// Position is the final zero-based index. Reordering never rewrites content.
-pub fn reorder(mut db: sanguine.storage.Connection, key: Key, expected: i64, position: i64) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
-    relocate(mut db, key, expected, .None, position)?
+pub fn reorder(mut db: sanguine.storage.Connection, key: Key, expected: i64, position: i64,
+    actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    relocate(mut db, key, expected, .None, position, actor, request_id)?
 }
 
-pub fn move_to(mut db: sanguine.storage.Connection, key: Key, expected: i64, parent: Key, position: i64) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+pub fn move_to(mut db: sanguine.storage.Connection, key: Key, expected: i64, parent: Key, position: i64,
+    actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     if key.space_id != parent.space_id { fail .Missing }
-    relocate(mut db, key, expected, .Some(parent.clone()), position)?
+    relocate(mut db, key, expected, .Some(parent.clone()), position, actor, request_id)?
 }
 
-priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, destination: Option<Key>, position: i64) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, destination: Option<Key>, position: i64,
+    actor: str, request_id: str) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let entry = read(mut tx, key)?
         if entry.version != expected { fail Error.Conflict }
@@ -150,14 +177,17 @@ priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, d
         if target != source {
             shift(mut tx, source, count, entry.position + 1, count, -1)?
         }
+        let action = if target == source { "entry.reorder" } else { "entry.move" }
+        record(mut tx, entry, action, actor, request_id, .Some(target.id.clone()))?
         read(mut tx, key)?
     }?
 }
 
 /// Low-level publication boundary for trusted callers. Require the exact draft,
 /// derive its path from the parent's reservation and pin both fields together.
-pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, revision_id: str) -> Entry
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, revision_id: str,
+    actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let entry = read(mut tx, key)?
         if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
@@ -172,6 +202,7 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
             if previous != path && has_published_children(mut tx, key)? { fail Error.PublishedBranch }
         }
         pin(mut tx, entry, path)?
+        record(mut tx, entry, "entry.reserve", actor, request_id, .None)?
         read(mut tx, key)?
     }?
 }

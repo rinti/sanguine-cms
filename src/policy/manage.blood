@@ -7,7 +7,7 @@ pub fn has_admin(mut db: sanguine.storage.Connection, space: str) -> bool
 
 /// Local only. An enabled human must be able to recover the Space.
 pub fn first_admin(mut db: sanguine.storage.Connection, space: str, principal: str)
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         if has_admin(mut tx, space)? { fail Error.Conflict }
         let count = tx.execute("""
@@ -17,6 +17,9 @@ pub fn first_admin(mut db: sanguine.storage.Connection, space: str, principal: s
             """, [.Text(space.clone()), .Text(principal.clone())])?
         if count != 1 { fail Error.Missing }
         let _ = tx.execute("UPDATE spaces SET policy_version=policy_version+1 WHERE id=?", [.Text(space.clone())])?
+        tx.record(space, sanguine.storage.Event {
+            action: "grant.add", target_kind: "principal", target_id: principal.clone(), permission: "admin",
+        })?
     }?
 }
 
@@ -214,7 +217,8 @@ priv fn apply(mut db: sanguine.storage.Connection, actor: sanguine.identity.Iden
 }
 
 pub fn update(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope,
-    version: i64, change: Change) -> Updated needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    version: i64, change: Change, request_id: str = "") -> Updated
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let powers = admin(mut tx, actor, scope)?
         let count = tx.execute("UPDATE spaces SET policy_version=policy_version+1 WHERE id=? AND policy_version=?",
@@ -225,6 +229,25 @@ pub fn update(mut db: sanguine.storage.Connection, actor: sanguine.identity.Iden
             _ => ?,
         }
         if !has_admin(mut tx, actor.space_id)? { fail Error.LastAdmin }
+        let event = sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(), request_id: request_id.clone(),
+            target_id: id.clone(), target_kind: "group", action: "group.create",
+            scope_kind: scope.kind.clone(), scope_id: scope.id.clone(),
+        }
+        match change {
+            .CreateGroup(_) => (),
+            .DeleteGroup(_) => event.action = "group.delete",
+            .Membership(member, add) => {
+                event.action = if add { "membership.add" } else { "membership.remove" }
+                event.member_id = member.principal_id.clone()
+            },
+            .Permission(grant, add) => {
+                event.action = if add { "grant.add" } else { "grant.remove" }
+                event.target_kind = grant.subject.clone()
+                event.permission = grant.action.clone()
+            },
+        }
+        tx.record(actor.space_id, event)?
         Updated { id, version: version + 1 }
     }?
 }

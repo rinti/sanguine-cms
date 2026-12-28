@@ -147,6 +147,8 @@ pub fn Connection.query(mut db: Connection, sql: str, params: Vec<Value>) -> Vec
     rows
 }
 
+pub fn Connection.in_transaction(db: Connection) -> bool { db.writing }
+
 /// Reserve the writer before reading. Propagated failures, including failed commits,
 /// unwind the entire transaction. A nested domain operation uses a savepoint
 /// so its caller can commit related writes together or handle a local failure.

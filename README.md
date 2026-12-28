@@ -78,7 +78,7 @@ subshell.
 `migrate` creates a missing file and applies all pending migrations in one
 transaction. Repeating it on a current database leaves the history unchanged.
 `status` opens an existing file read-only. Both print the installed and latest
-versions, for example `schema=4 latest=4 state=current`. An empty file reports
+versions, for example `schema=5 latest=5 state=current`. An empty file reports
 `state=pending`. A missing file on `status`, an inconsistent history, a newer
 schema or a database error produces a diagnostic on stderr and exit code 1.
 
@@ -113,6 +113,12 @@ for local setup, rotation, revocation and authenticated requests to `/v1/manage/
 
 Migration 4 adds Space and branch grants, groups and original Entry ownership.
 Use the [policy guide](docs/policy.md) to bootstrap an administrator and delegate access.
+
+## Audit and outbox
+
+Migration 5 records audit events and enqueues jobs with domain writes.
+See [audit events and durable jobs](docs/events.md) for local worker commands,
+idempotency keys and terminal failure inspection.
 
 ## Module boundaries
 

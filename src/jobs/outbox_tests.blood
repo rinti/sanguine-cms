@@ -1,0 +1,154 @@
+namespace sanguine.jobs
+
+priv fn seed(mut db: sanguine.storage.Connection) -> str
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error, sanguine.entries.Error } {
+    let root = sanguine.entries.create_space(mut db, "en", "index", sanguine.entries.Draft {
+        slug: "", author_id: "editor", created_ms: 0, schema_version: 1, content: "{}",
+    })?
+    root.key.space_id.clone()
+}
+
+priv fn take_job(mut db: sanguine.storage.Connection, space: str, worker: str) -> Lease
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    let .Some(job) = claim(mut db, space, "space.create", worker)? else { fail .Invalid }
+    job
+}
+
+test "two connections compete, recover a crashed claim and fence stale completion across restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, sanguine.storage.SQLite, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("queue.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+        let space = seed(mut db)?
+        assert claim(mut db, space, "entry.save", "a")?.is_none()
+        assert claim(mut db, "foreign", "space.create", "a")?.is_none()
+        let first = {
+            let other = sanguine.storage.Connection.open(path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move other)
+            let job = take_job(mut other, space, "a")?
+            assert job.receipt.attempt == 1
+            assert job.until_ms == 30000
+            assert claim(mut db, space, job.action, "b")?.is_none()
+            job
+        }
+        std.sys.Clock.TestControl.advance(std.time.millis(29999))
+        assert claim(mut db, space, first.action, "b")?.is_none()
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert try { finish(mut db, first.receipt, .Success)?; false } catch { Error.LostLease => true, _ => ? }
+        let next = take_job(mut db, space, "b")?
+        assert next.receipt.event_id == first.receipt.event_id
+        assert next.revision_id == first.revision_id
+        assert next.receipt.attempt == 2
+        let reopened = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move reopened)
+        assert try { finish(mut reopened, first.receipt, .Failure)?; false } catch { Error.LostLease => true, _ => ? }
+        assert claim(mut reopened, space, next.action, "a")?.is_none()
+        finish(mut db, next.receipt, .Success)?
+        assert try { finish(mut db, next.receipt, .Success)?; false } catch { Error.LostLease => true, _ => ? }
+        std.sys.Clock.TestControl.advance(std.time.millis(60000))
+        assert claim(mut reopened, space, next.action, "a")?.is_none()
+        assert failures(mut reopened, space, 0)?.is_empty()
+        assert reopened.query("SELECT 1 FROM audit_events", [])?.len() == 1
+        assert reopened.query("SELECT 1 FROM outbox WHERE state='done'", [])?.len() == 1
+    }
+}
+
+test "handler failure persists a deadline, retains the key and exhausts the retry budget" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, sanguine.storage.SQLite, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("retry.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let first = {
+            let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            let space = seed(mut db)?
+            let job = take_job(mut db, space, "same")?
+            finish(mut db, job.receipt, .Failure)?
+            job
+        }
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+        let space = first.receipt.space_id
+        let other = seed(mut db)?
+        for attempt in 2..=3 {
+            std.sys.Clock.TestControl.advance(std.time.millis(4999))
+            assert claim(mut db, space, first.action, "same")?.is_none()
+            assert failures(mut db, space, 0)?.is_empty()
+            std.sys.Clock.TestControl.advance(std.time.millis(1))
+            let next = take_job(mut db, space, "same")?
+            assert next.receipt.event_id == first.receipt.event_id
+            assert next.receipt.attempt == attempt.to_i64()
+            assert try { finish(mut db, first.receipt, .Success)?; false } catch { Error.LostLease => true, _ => ? }
+            finish(mut db, next.receipt, .Failure)?
+        }
+        std.sys.Clock.TestControl.advance(std.time.millis(60000))
+        assert claim(mut db, space, first.action, "b")?.is_none()
+        let reader = sanguine.storage.Connection.open(path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move reader)
+        let list = failures(mut reader, space, 0)?
+        assert list.len() == 1
+        assert list[0].event_id == first.receipt.event_id
+        assert list[0].attempts == 3
+        assert list[0].reason == "handler_failed"
+        assert list[0].failed_ms == 10000
+        assert failures(mut reader, space, 1)?.is_empty()
+        assert failures(mut reader, other, 0)?.is_empty()
+        assert take_job(mut db, other, "b")?.receipt.attempt == 1
+    }
+}
+
+test "a final crash is inspectable at expiry even before another worker polls" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let space = seed(mut db)?
+        for _ in 0..3 {
+            let _ = take_job(mut db, space, "one")?
+            assert failures(mut db, space, 0)?.is_empty()
+            std.sys.Clock.TestControl.advance(std.time.millis(30000))
+        }
+        let failed = failures(mut db, space, 0)?
+        assert failed.len() == 1
+        assert failed[0].reason == "lease_expired"
+        assert failed[0].failed_ms == 90000
+        assert claim(mut db, space, "space.create", "two")?.is_none()
+        assert failures(mut db, space, 0)?.len() == 1
+        assert db.query("SELECT 1 FROM outbox WHERE state='failed' AND worker_id IS NULL", [])?.len() == 1
+    }
+}
+
+test "a stale receipt rolls back local effects and a nested claim cannot escape uncommitted" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let space = seed(mut db)?
+        assert try {
+            db.transaction { mut tx =>
+                let _ = take_job(mut tx, space, "a")?
+            }?
+            false
+        } catch { Error.Invalid => true, _ => ? }
+        let job = take_job(mut db, space, "a")?
+        let _ = db.execute("CREATE TABLE effects(event_id TEXT PRIMARY KEY)", [])?
+        std.sys.Clock.TestControl.advance(std.time.millis(30000))
+        let replacement = take_job(mut db, space, "a")?
+        assert try {
+            db.transaction { mut tx =>
+                let _ = tx.execute("INSERT INTO effects VALUES (?)", [.Text(job.receipt.event_id.clone())])?
+                finish(mut tx, job.receipt, .Success)?
+            }?
+            false
+        } catch { Error.LostLease => true, _ => ? }
+        assert db.query("SELECT 1 FROM effects", [])?.is_empty()
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO effects VALUES (?)", [.Text(replacement.receipt.event_id.clone())])?
+            finish(mut tx, replacement.receipt, .Success)?
+        }?
+        assert db.query("SELECT 1 FROM effects", [])?.len() == 1
+        assert claim(mut db, space, job.action, "b")?.is_none()
+    }
+}

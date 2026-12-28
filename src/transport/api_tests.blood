@@ -1,7 +1,7 @@
 namespace sanguine.transport
 
 test "health is registered only for reads" {
-    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, Api("") } {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, Api("", "test", failure_budget()) } {
         assert http.call(.Get, "/v1/health").status == 200
         assert http.call(.Post, "/v1/health").status == 405
         assert http.call(.Get, "/health").status == 404
@@ -29,7 +29,7 @@ test "error fields are JSON pointers" {
 }
 
 test "missing credentials exhaust the shared failure budget and recover with monotonic time" {
-    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, Api("") } {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, Api("", "test", failure_budget()) } {
         for _ in 0..8 {
             assert http.call(.Get, "/v1/manage/me").status == 401
         }

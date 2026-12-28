@@ -138,6 +138,20 @@ test "upgrade an existing migration 1 store with entry tables and intact history
     }
 }
 
+// Seed historical stores using only the schema that existed at that version.
+priv fn legacy_space(mut db: Connection) -> sanguine.entries.Entry
+    needs { SQLite } fails { Error, sanguine.entries.Error } {
+    db.transaction { mut tx =>
+        let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
+        let _ = tx.execute("""
+            INSERT INTO entries(space_id,id,position,slug,locale,type_key,version,draft_id)
+            VALUES ('s','root',0,'','en','index',1,'r1')
+            """, [])?
+        let _ = tx.execute("INSERT INTO revisions VALUES ('s','root','r1','','local',0,1,'{}')", [])?
+        sanguine.entries.read(mut tx, sanguine.entries.Key { space_id: "s", id: "root" })?
+    }?
+}
+
 test "version 2 spaces survive identity migration without automatic accounts" {
     provide { std.sys.Host, SQLite } {
         let dir = std.r#test.TempDir.new()?
@@ -147,9 +161,7 @@ test "version 2 spaces survive identity migration without automatic accounts" {
             let old = connect(path, READ_WRITE + CREATE)?
             defer Connection.close(move old)
             let _ = apply(mut old, migrations().slice(0, 2))?
-            sanguine.entries.create_space(mut old, "en", "index", sanguine.entries.Draft {
-                slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}",
-            })?
+            legacy_space(mut old)?
         }
         assert status(path)?.version == 2
         assert (try open_and_close(path)) is .Err(.MigrationRequired(_))
@@ -170,21 +182,24 @@ test "version 3 ownership uses first insertion and the upgrade grants no access"
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("v3.sqlite3")?
-        let (key, user) = {
+        let key = sanguine.entries.Key { space_id: "s", id: "leaf" }
+        let user = "author"
+        {
             let old = connect(path, READ_WRITE + CREATE)?
             defer Connection.close(move old)
             let _ = apply(mut old, migrations().slice(0, 3))?
-            let space = sanguine.entries.create_space(mut old, "en", "index", sanguine.entries.Draft {
-                slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}",
-            })?
-            let id = sanguine.identity.provision(mut old, space.key.space_id, "user", "Author")?
-            let leaf = sanguine.entries.create(mut old, space.key, "en", "page", sanguine.entries.Draft {
-                slug: "leaf", author_id: id.clone(), created_ms: 50, schema_version: 1, content: "{}",
-            })?
-            let _ = sanguine.entries.save(mut old, leaf.key, leaf.version, sanguine.entries.Draft {
-                slug: "leaf", author_id: "later", created_ms: 10, schema_version: 1, content: "{}",
-            })?
-            (leaf.key.clone(), id)
+            let _ = legacy_space(mut old)?
+            old.transaction { mut tx =>
+                let _ = tx.execute("INSERT INTO principals VALUES ('s','author','user','Author',0)", [])?
+                let _ = tx.execute("""
+                    INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                    VALUES ('s','leaf','root',0,'leaf','en','page',2,'r3')
+                    """, [])?
+                let _ = tx.execute("""
+                    INSERT INTO revisions VALUES ('s','leaf','r2','leaf','author',50,1,'{}'),
+                                                 ('s','leaf','r3','leaf','later',10,1,'{}')
+                    """, [])?
+            }?
         }
         assert status(path)?.version == 3
         assert (try open_and_close(path)) is .Err(.MigrationRequired(_))
@@ -200,6 +215,25 @@ test "version 3 ownership uses first insertion and the upgrade grants no access"
         assert sanguine.policy.effective(mut db, key.space_id, user, scope)?.actions.is_empty()
         sanguine.policy.first_admin(mut db, key.space_id, user)?
         assert sanguine.policy.has_admin(mut db, key.space_id)?
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
+
+test "version 4 upgrade preserves policy without inventing audit history" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 4))?
+        let root = legacy_space(mut db)?
+        let _ = db.execute("INSERT INTO principals VALUES ('s','owner','user','Owner',0)", [])?
+        let _ = db.execute("INSERT INTO policy_grants VALUES ('s','space','s','owner',NULL,'admin')", [])?
+        assert apply(mut db, migrations())?.version >= 5
+        assert sanguine.entries.read(mut db, root.key)? == root
+        assert sanguine.policy.has_admin(mut db, "s")?
+        assert db.query("SELECT 1 FROM audit_events", [])?.is_empty()
+        assert db.query("SELECT 1 FROM outbox", [])?.is_empty()
+        let _ = sanguine.entries.reserve(mut db, root.key, 1, root.draft_id)?
+        assert db.query("SELECT 1 FROM outbox WHERE space_id='s'", [])?.len() == 1
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }

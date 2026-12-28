@@ -1,0 +1,59 @@
+namespace sanguine
+
+@derive(cli.Command)
+priv enum JobCommand {
+    /// Lease one due event for a trusted local handler.
+    Claim { space: str, action: str, worker: str },
+    /// Settle the exact claim with outcome success or failure.
+    Finish { space: str, event: str, worker: str, attempt: u64, outcome: str },
+    /// Inspect up to 100 terminal failures.
+    Failed { space: str, @cli.Command(default: "0") offset: u64 },
+}
+
+priv fn apply_job(mut db: storage.Connection, command: JobCommand) -> str
+    needs { storage.SQLite, std.sys.Clock } fails { storage.Error, jobs.Error } {
+    match command {
+        .Claim { space, action, worker } => std.json.encode(jobs.claim(mut db, space, action, worker)?),
+        .Finish { space, event, worker, attempt, outcome } => {
+            if attempt == 0 || attempt > std.i64.MAX.to_u64() { fail jobs.Error.Invalid }
+            let result: jobs.Outcome = match outcome {
+                "success" => .Success,
+                "failure" => .Failure,
+                _ => fail jobs.Error.Invalid,
+            }
+            jobs.finish(mut db, jobs.Receipt {
+                space_id: space.clone(), event_id: event.clone(), worker: worker.clone(), attempt: attempt.to_i64(),
+            }, result)?
+            "settled"
+        },
+        .Failed { space, offset } => {
+            if space.trim().is_empty() || offset > std.i64.MAX.to_u64() { fail jobs.Error.Invalid }
+            std.json.encode(jobs.failures(mut db, space, offset.to_i64())?)
+        },
+    }
+}
+
+priv fn run_jobs(path: str, command: JobCommand) -> u8
+    needs { storage.SQLite, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let output = try {
+        let access: storage.Access = if command is .Failed { .. } { .ReadOnly } else { .ReadWrite }
+        let db = storage.Connection.open(path, access)?
+        defer storage.Connection.close(move db)
+        apply_job(mut db, command)?
+    } catch {
+        jobs.Error.Invalid => {
+            std.sys.Stdio.eprintln("sanguine: check Space, action, worker, attempt, outcome and offset")
+            return 2
+        },
+        jobs.Error.LostLease => {
+            std.sys.Stdio.eprintln("sanguine: job lease expired or no longer owned")
+            return 1
+        },
+        error => {
+            std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$output\n")?
+    0
+}

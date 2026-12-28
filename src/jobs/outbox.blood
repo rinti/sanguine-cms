@@ -1,0 +1,132 @@
+namespace sanguine.jobs
+
+priv const LEASE_MS: i64 = 30000
+priv const RETRY_MS: i64 = 5000
+priv const MAX_ATTEMPTS: i64 = 3
+
+@derive(Copy, Show)
+pub enum Error { Invalid, LostLease }
+
+/// The Space and event ID are the idempotency key. Only the lease changes on retry.
+@derive(std.Json)
+pub struct Receipt {
+    pub space_id: str,
+    pub event_id: str,
+    pub worker: str,
+    pub attempt: i64,
+}
+
+@derive(std.Json)
+pub struct Lease {
+    pub receipt: Receipt,
+    pub action: str,
+    pub target_kind: str,
+    pub target_id: str,
+    pub revision_id: Option<str>,
+    pub until_ms: i64,
+}
+
+priv fn text(value: sanguine.storage.Value) -> str fails { sanguine.storage.Error } {
+    let .Text(s) = value else { fail .InvalidValue }
+    s.clone()
+}
+
+priv fn integer(value: sanguine.storage.Value) -> i64 fails { sanguine.storage.Error } {
+    let .Integer(n) = value else { fail .InvalidValue }
+    n
+}
+
+/// Run outside a caller transaction. BEGIN IMMEDIATE serializes selection and
+/// claim. The worker does its work after commit, without holding the writer.
+pub fn claim(mut db: sanguine.storage.Connection, space: str, action: str, worker: str) -> Option<Lease>
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if db.in_transaction() || space.is_empty() || action.is_empty() || worker.trim().is_empty() || worker.len() > 128 { fail .Invalid }
+    db.transaction { mut tx =>
+        let now = sanguine.storage.now_ms()
+        // A crash consumes an attempt too, even if the worker never returned.
+        let _ = tx.execute("""
+            UPDATE outbox SET state='failed', failure='lease_expired', due_ms=lease_until_ms,
+                worker_id=NULL, lease_until_ms=NULL
+            WHERE space_id=? AND state='leased' AND attempts=? AND lease_until_ms<=?
+            """, [.Text(space.clone()), .Integer(MAX_ATTEMPTS), .Integer(now)])?
+        let rows = tx.query("""
+            SELECT o.event_id,o.attempts,e.target_kind,e.target_id,e.revision_id
+            FROM outbox o JOIN audit_events e USING(space_id,event_id)
+            WHERE o.space_id=?1 AND e.action=?2 AND o.attempts<?3 AND
+                ((o.state='ready' AND o.due_ms<=?4) OR (o.state='leased' AND o.lease_until_ms<=?4))
+            ORDER BY coalesce(o.lease_until_ms,o.due_ms),o.event_id LIMIT 1
+            """, [.Text(space.clone()), .Text(action.clone()), .Integer(MAX_ATTEMPTS), .Integer(now)])?
+        if rows.is_empty() { return Option.None }
+        let row = rows[0]
+        let event_id = text(row[0])?
+        let attempt = integer(row[1])? + 1
+        let until_ms = now + LEASE_MS
+        let count = tx.execute("""
+            UPDATE outbox SET state='leased', attempts=attempts+1, worker_id=?, lease_until_ms=?, failure=NULL
+            WHERE space_id=? AND event_id=? AND attempts=?
+            """, [.Text(worker.clone()), .Integer(until_ms), .Text(space.clone()), .Text(event_id.clone()), .Integer(attempt - 1)])?
+        if count != 1 { fail Error.LostLease }
+        let revision_id: Option<str> = if row[4] is .Null { .None } else { .Some(text(row[4])?) }
+        Option.Some(Lease {
+            receipt: Receipt { space_id: space.clone(), event_id, worker: worker.clone(), attempt },
+            action: action.clone(), until_ms,
+            target_kind: text(row[2])?, target_id: text(row[3])?, revision_id,
+        })
+    }?
+}
+
+@derive(Copy)
+pub enum Outcome { Success, Failure }
+
+/// May be nested in a transaction to commit local effects and completion together.
+/// Even a worker reusing its own name cannot settle an earlier attempt.
+pub fn finish(mut db: sanguine.storage.Connection, receipt: Receipt, outcome: Outcome)
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let now = sanguine.storage.now_ms()
+        let (state, due, failure) = match outcome {
+            .Success => ("done", now, ""),
+            .Failure if receipt.attempt >= MAX_ATTEMPTS => ("failed", now, "handler_failed"),
+            .Failure => ("ready", now + RETRY_MS, "handler_failed"),
+        }
+        let count = tx.execute("""
+            UPDATE outbox SET state=?, due_ms=?, failure=nullif(?,''), worker_id=NULL, lease_until_ms=NULL
+            WHERE space_id=? AND event_id=? AND state='leased' AND worker_id=? AND attempts=? AND lease_until_ms>?
+            """, [
+            .Text(state), .Integer(due), .Text(failure), .Text(receipt.space_id.clone()), .Text(receipt.event_id.clone()),
+            .Text(receipt.worker.clone()), .Integer(receipt.attempt), .Integer(now),
+        ])?
+        if count != 1 { fail Error.LostLease }
+    }?
+}
+
+@derive(std.Json)
+pub struct Failure {
+    pub event_id: str,
+    pub action: str,
+    pub attempts: i64,
+    pub failed_ms: i64,
+    pub reason: str,
+}
+
+/// Include final expired leases even before another worker polls this Space.
+pub fn failures(mut db: sanguine.storage.Connection, space: str, offset: i64) -> Vec<Failure>
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    if space.is_empty() || offset < 0 { fail .InvalidValue }
+    let rows = db.query("""
+        SELECT o.event_id,e.action,o.attempts,coalesce(o.lease_until_ms,o.due_ms),
+            CASE WHEN o.state='leased' THEN 'lease_expired' ELSE o.failure END
+        FROM outbox o JOIN audit_events e USING(space_id,event_id)
+        WHERE o.space_id=? AND (o.state='failed' OR
+            (o.state='leased' AND o.attempts=? AND o.lease_until_ms<=?))
+        ORDER BY 4 DESC,o.event_id LIMIT 100 OFFSET ?
+        """, [.Text(space.clone()), .Integer(MAX_ATTEMPTS), .Integer(sanguine.storage.now_ms()), .Integer(offset)])?
+    let result: Vec<Failure> = []
+    for row in rows {
+        result.push(Failure {
+            event_id: text(row[0])?, action: text(row[1])?, attempts: integer(row[2])?,
+            failed_ms: integer(row[3])?, reason: text(row[4])?,
+        })
+    }
+    result
+}

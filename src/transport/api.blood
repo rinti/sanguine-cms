@@ -110,7 +110,7 @@ priv fn authorize(path: str, req: http.Request, failures: ratelimit.AtomicLimite
     actor
 }
 
-priv fn management(req: http.Request, path: str, failures: ratelimit.AtomicLimiter) -> http.Response
+priv fn management(req: http.Request, path: str, failures: ratelimit.AtomicLimiter, request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } {
     let actor = authorize(path, req, failures) catch {
         Fault.Limited => return problem(.Limited).with_header("Retry-After", "5"),
@@ -124,18 +124,20 @@ priv fn management(req: http.Request, path: str, failures: ratelimit.AtomicLimit
             http.Response.json(200, ids)
         },
         DIRECTORY | CAPABILITIES | TARGETS | GROUPS | MEMBERS | GRANTS | CAN_MOVE => {
-            policy_api(path, actor, req) catch { fault => problem(fault) }
+            policy_api(path, actor, req, request_id) catch { fault => problem(fault) }
         },
         _ => problem(.NotFound),
     }
 }
 
-priv layer Api(path: str): http.App needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } {
-    // All clients reach one serial loopback listener. Ignore spoofable forwarding headers.
-    let failures: ratelimit.AtomicLimiter = ratelimit.AtomicLimiter.new(ratelimit.Config {
+priv fn failure_budget() -> ratelimit.AtomicLimiter {
+    ratelimit.AtomicLimiter.new(ratelimit.Config {
         rate: ratelimit.Rate.per_minute(12), burst: 8,
     })
+}
 
+priv layer Api(path: str, request_id: str, failures: ratelimit.AtomicLimiter): http.App
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
         builder.add(.Get, "/v1/manage/me", ME)?
@@ -162,7 +164,7 @@ priv layer Api(path: str): http.App needs { sanguine.storage.SQLite, sanguine.id
         }
         match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),
-            _ => management(req, path, failures),
+            _ => management(req, path, failures, request_id),
         }
     }
 }

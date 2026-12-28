@@ -24,7 +24,7 @@ priv fn apply_access(mut db: storage.Connection, action: AccessCommand) -> str
     match action {
         .CreateSpace { locale } => {
             let draft = entries.Draft {
-                slug: "", author_id: "local", created_ms: identity.now_ms(), schema_version: 1, content: "{}",
+                slug: "", author_id: "local", created_ms: storage.now_ms(), schema_version: 1, content: "{}",
             }
             let root = entries.create_space(mut db, locale, "index", draft) catch {
                 entries.Error.InvalidDraft => fail identity.Error.Invalid,
