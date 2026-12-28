@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+branch=$(git symbolic-ref --quiet --short HEAD) || {
+  echo "Detached HEAD. Commit remains local." >&2
+  exit 0
+}
+if ! git push --set-upstream origin "HEAD:refs/heads/$branch"; then
+  echo "Automatic push failed. Commit saved locally. Check origin and retry git push." >&2
+  exit 1
+fi

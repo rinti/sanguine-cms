@@ -1,0 +1,6 @@
+# Sanguine guides
+
+Start with the [build and configuration instructions](../README.md). Run commands from the repository root with the compiled CLI.
+
+- [Check a local installation](local-check.md) covers configuration and a disposable SQLite database.
+- [Storage and migrations](../README.md#sqlite) describes the storage boundary. The database commands are documented in the root README.

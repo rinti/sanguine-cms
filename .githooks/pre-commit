@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if ! git diff --cached --quiet -- src/ package.blood && git diff --cached --quiet --diff-filter=AM -- docs/; then
+  echo 'Update and stage the relevant docs/ guide alongside implementation changes. See AGENTS.md.' >&2
+  exit 1
+fi
