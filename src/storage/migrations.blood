@@ -309,6 +309,27 @@ priv fn migrations() -> Vec<Migration> {
                 "CREATE INDEX assets_created ON assets(space_id, created_ms, id)",
             ],
         },
+        Migration {
+            version: 7,
+            name: "asset focal points",
+            statements: [
+                "ALTER TABLE assets ADD COLUMN focal_x REAL",
+                "ALTER TABLE assets ADD COLUMN focal_y REAL",
+                """
+                CREATE TRIGGER check_asset_focal_insert BEFORE INSERT ON assets
+                WHEN (NEW.focal_x IS NOT NULL AND (typeof(NEW.focal_x) NOT IN ('integer','real') OR NEW.focal_x < 0.0 OR NEW.focal_x > 1.0))
+                  OR (NEW.focal_y IS NOT NULL AND (typeof(NEW.focal_y) NOT IN ('integer','real') OR NEW.focal_y < 0.0 OR NEW.focal_y > 1.0))
+                BEGIN SELECT RAISE(ABORT, 'invalid focal point'); END
+                """,
+                """
+                CREATE TRIGGER check_asset_focal_update BEFORE UPDATE OF focal_x, focal_y ON assets
+                WHEN (NEW.focal_x IS NOT NULL AND (typeof(NEW.focal_x) NOT IN ('integer','real') OR NEW.focal_x < 0.0 OR NEW.focal_x > 1.0))
+                  OR (NEW.focal_y IS NOT NULL AND (typeof(NEW.focal_y) NOT IN ('integer','real') OR NEW.focal_y < 0.0 OR NEW.focal_y > 1.0))
+                BEGIN SELECT RAISE(ABORT, 'invalid focal point'); END
+                """,
+                "UPDATE assets SET focal_x = 0.5, focal_y = 0.5 WHERE mime_type LIKE 'image/%' AND focal_x IS NULL AND focal_y IS NULL",
+            ],
+        },
     ]
 }
 

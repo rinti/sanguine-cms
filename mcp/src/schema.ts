@@ -114,6 +114,27 @@ function validateNode(
       return { ok: true };
     }
 
+    case "number": {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return { ok: false, path, message: "Expected a finite number" };
+      }
+      if (schema.minimum !== undefined && value < schema.minimum) {
+        return {
+          ok: false,
+          path,
+          message: `Number must be >= ${schema.minimum}`,
+        };
+      }
+      if (schema.maximum !== undefined && value > schema.maximum) {
+        return {
+          ok: false,
+          path,
+          message: `Number must be <= ${schema.maximum}`,
+        };
+      }
+      return { ok: true };
+    }
+
     case "boolean": {
       if (typeof value !== "boolean") {
         return { ok: false, path, message: "Expected a boolean" };

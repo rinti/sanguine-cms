@@ -1,4 +1,4 @@
-export type JsonSchemaType = "object" | "string" | "integer" | "boolean";
+export type JsonSchemaType = "object" | "string" | "integer" | "number" | "boolean";
 
 export interface JsonSchema {
   readonly type: JsonSchemaType;
@@ -65,6 +65,8 @@ export const POLICY_ACTIONS = [
 export const TARGET_ACTIONS = ["admin", "view_draft", "media"] as const;
 
 export const GRANT_SUBJECTS = ["principal", "group"] as const;
+
+export const VARIANT_PRESETS = ["thumb", "card", "hero"] as const;
 
 const EMPTY_OBJECT_SCHEMA: JsonSchema = {
   type: "object",
@@ -558,7 +560,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_update_asset",
-    description: "Update alt_text, attribution, filename, or folder_id on an active asset guarded by expected version.",
+    description: "Update alt_text, attribution, filename, folder_id, or focal point coordinates on an active asset guarded by expected version.",
     operationId: "updateAsset",
     method: "PATCH",
     path: "/v1/manage/assets/{id}",
@@ -600,6 +602,18 @@ export const TOOLS: readonly ToolDefinition[] = [
           type: "string",
           minLength: 1,
           description: "Destination folder ID (requires media permission on both source and destination).",
+        },
+        focal_x: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Normalized horizontal focal point coordinate in [0.0, 1.0] (image assets only).",
+        },
+        focal_y: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+          description: "Normalized vertical focal point coordinate in [0.0, 1.0] (image assets only).",
         },
       },
     },
@@ -651,6 +665,57 @@ export const TOOLS: readonly ToolDefinition[] = [
           type: "string",
           minLength: 1,
           description: "Asset ID within the authenticated Space.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_list_asset_variants",
+    description: "List available bounded image transform presets, resolved dimensions, cache status, and URLs for an authorized image asset.",
+    operationId: "listAssetVariants",
+    method: "GET",
+    path: "/v1/manage/assets/{id}/variants",
+    auth: "manage",
+    requestKind: "query",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "Image asset ID within the authenticated Space.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_asset_variant",
+    description: "Generate on demand or fetch a cached metadata-stripped derivative image variant as base64 along with Content-Type.",
+    operationId: "getAssetVariant",
+    method: "GET",
+    path: "/v1/manage/assets/{id}/variants/{preset}",
+    auth: "manage",
+    requestKind: "binary-download",
+    pathParams: ["id", "preset"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "preset"],
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "Image asset ID within the authenticated Space.",
+        },
+        preset: {
+          type: "string",
+          enum: VARIANT_PRESETS,
+          description: "Named transform preset (thumb, card, or hero).",
         },
       },
     },

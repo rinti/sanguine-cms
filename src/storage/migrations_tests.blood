@@ -254,3 +254,30 @@ test "version 5 upgrade adds media folders and assets while preserving asset_fol
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "version 6 upgrade adds normalized focal point columns and backfills image defaults" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 6))?
+        let _ = legacy_space(mut db)?
+        let _ = db.execute("INSERT INTO asset_folders VALUES ('s','f1',NULL)", [])?
+        let _ = db.execute("INSERT INTO folders VALUES ('s','f1','Media','u1',1,1)", [])?
+        let sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        let _ = db.execute("""
+            INSERT INTO assets(space_id,id,folder_id,storage_key,filename,mime_type,byte_size,sha256,width,height,created_by,created_ms,updated_ms)
+            VALUES ('s','img1','f1','k1','a.png','image/png',64,?,4,4,'u1',1,1),
+                   ('s','pdf1','f1','k2','a.pdf','application/pdf',64,?,NULL,NULL,'u1',1,1)
+            """, [.Text(sha.clone()), .Text(sha.clone())])?
+        assert apply(mut db, migrations())?.version >= 7
+        let img = db.query("SELECT focal_x, focal_y FROM assets WHERE space_id='s' AND id='img1'", [])?
+        assert img[0][0] == Value.Real(0.5)
+        assert img[0][1] == Value.Real(0.5)
+        let pdf = db.query("SELECT focal_x, focal_y FROM assets WHERE space_id='s' AND id='pdf1'", [])?
+        assert pdf[0][0] == Value.Null
+        assert pdf[0][1] == Value.Null
+        assert (try db.execute("UPDATE assets SET focal_x=1.5 WHERE space_id='s' AND id='img1'", [])) is .Err(.Constraint)
+        assert (try db.execute("UPDATE assets SET focal_y=-0.1 WHERE space_id='s' AND id='img1'", [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

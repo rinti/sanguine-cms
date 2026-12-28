@@ -186,6 +186,29 @@ test("strict JSON Schema argument validation rejects invalid types, ranges, enum
   );
   assert.equal(emptyId.ok, false);
   assert.equal(emptyId.path, "/scope/id");
+
+  const updateAssetTool = TOOLS.find((tool) => tool.name === "sanguine_update_asset");
+  assert.ok(updateAssetTool);
+  assert.equal(
+    validateToolArguments({ id: "a1", version: 1, focal_x: 0.25, focal_y: 0.75 }, updateAssetTool.inputSchema).ok,
+    true,
+  );
+  assert.equal(
+    validateToolArguments({ id: "a1", version: 1, focal_x: -0.1 }, updateAssetTool.inputSchema).ok,
+    false,
+  );
+  assert.equal(
+    validateToolArguments({ id: "a1", version: 1, focal_y: 1.5 }, updateAssetTool.inputSchema).ok,
+    false,
+  );
+  assert.equal(
+    validateToolArguments({ id: "a1", version: 1, focal_x: Number.NaN }, updateAssetTool.inputSchema).ok,
+    false,
+  );
+  assert.equal(
+    validateToolArguments({ id: "a1", version: 1, focal_x: Number.POSITIVE_INFINITY }, updateAssetTool.inputSchema).ok,
+    false,
+  );
 });
 
 test("HTTP client never sends Origin, scopes Authorization properly and enforces timeouts", async (t) => {
@@ -256,7 +279,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 18\/18/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 20\/20/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 

@@ -1,0 +1,354 @@
+namespace sanguine.media
+
+priv fn push_be_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+priv fn crc32(data: [u8]) -> u32 {
+    let crc: u32 = 4294967295
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 4294967295
+}
+
+priv fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, kind: [u8], payload: [u8]) {
+    let body = std.bytes.Bytes.with_capacity(4 + payload.len())
+    body.push_bytes(kind)
+    body.push_bytes(payload)
+    push_be_u32(mut out, payload.len().to_u32())
+    out.push_bytes(body.view_of())
+    push_be_u32(mut out, crc32(body.view_of()))
+}
+
+/// Build a real valid RGB PNG with left half red and right half blue, plus optional eXIf/tEXt chunks.
+priv fn make_split_png(width: u32, height: u32, orientation: u16 = 0, secret_text: str = "") -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    push_be_u32(mut ihdr, width)
+    push_be_u32(mut ihdr, height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    push_png_chunk(mut out, std.bytes.of_str("IHDR"), ihdr.view_of())
+
+    if orientation >= 1 && orientation <= 8 {
+        // Minimal little-endian TIFF IFD0 with Orientation tag (0x0112) and optional GPS secret string.
+        let exif = std.bytes.Bytes.new()
+        exif.push_bytes([73, 73, 42, 0, 8, 0, 0, 0]) // "II", 42, offset=8
+        exif.push_u16_le(1)                          // 1 entry
+        exif.push_u16_le(274)                        // tag 0x0112 (Orientation)
+        exif.push_u16_le(3)                          // SHORT
+        exif.push_u32_le(1)                          // count=1
+        exif.push_u16_le(orientation)                // value
+        exif.push_u16_le(0)
+        exif.push_u32_le(0)                          // next IFD = 0
+        if !secret_text.is_empty() {
+            exif.push_str(secret_text)
+        }
+        push_png_chunk(mut out, std.bytes.of_str("eXIf"), exif.view_of())
+    }
+
+    if !secret_text.is_empty() {
+        let txt = std.bytes.Bytes.new()
+        txt.push_str("Comment")
+        txt.push_byte(0)
+        txt.push_str(secret_text)
+        push_png_chunk(mut out, std.bytes.of_str("tEXt"), txt.view_of())
+    }
+
+    // Raw scanlines: filter=0 + RGB pixels (left half red, right half blue).
+    let row_len = 1 + width.to_u64() * 3
+    let raw = std.bytes.Bytes.with_capacity(row_len * height.to_u64())
+    let half = width / 2
+    for _ in 0..height {
+        raw.push_byte(0)
+        for x in 0..width {
+            if x < half {
+                raw.push_byte(240)
+                raw.push_byte(20)
+                raw.push_byte(20)
+            } else {
+                raw.push_byte(20)
+                raw.push_byte(40)
+                raw.push_byte(240)
+            }
+        }
+    }
+
+    // Uncompressed zlib stream (stored blocks of <= 65535 bytes) so libpng decodes it faithfully.
+    let z = std.bytes.Bytes.new()
+    z.push_byte(120) // CMF
+    z.push_byte(1)   // FLG
+    let src = raw.view_of()
+    let pos: u64 = 0
+    while pos < src.len() {
+        let remain = src.len() - pos
+        let take = if remain > 65535 { 65535 } else { remain }
+        let last: u8 = if pos + take == src.len() { 1 } else { 0 }
+        z.push_byte(last)
+        let n = take.to_u16()
+        z.push_u16_le(n)
+        z.push_u16_le(n ^ 65535)
+        z.push_bytes(src[pos..pos + take])
+        pos += take
+    }
+    push_be_u32(mut z, adler32(src))
+    push_png_chunk(mut out, std.bytes.of_str("IDAT"), z.view_of())
+    push_png_chunk(mut out, std.bytes.of_str("IEND"), [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build a tiny PNG header claiming huge dimensions (decompression bomb fixture).
+priv fn make_bomb_png(width: u32, height: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    push_be_u32(mut ihdr, width)
+    push_be_u32(mut ihdr, height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    push_png_chunk(mut out, std.bytes.of_str("IHDR"), ihdr.view_of())
+    push_png_chunk(mut out, std.bytes.of_str("IDAT"), [120, 1, 1, 0, 0, 255, 255, 0, 0, 0, 1])
+    push_png_chunk(mut out, std.bytes.of_str("IEND"), [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn contains_ascii(haystack: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    if nb.is_empty() || nb.len() > haystack.len() { return false }
+    let limit = haystack.len() - nb.len() + 1
+    for i in 0..limit {
+        let matched = true
+        for j in 0..nb.len() {
+            if haystack[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+test "presets resolve bounded dimensions and focal coordinate validation rejects invalid values" {
+    let .Some(thumb) = find_preset("thumb") else { assert false; return }
+    let .Some(card) = find_preset("card") else { assert false; return }
+    let .Some(hero) = find_preset("hero") else { assert false; return }
+    assert find_preset("unknown").is_none()
+
+    // Large source (1600x800)
+    assert resolve_dimensions(1600, 800, thumb) == (160, 160)
+    assert resolve_dimensions(1600, 800, card) == (640, 360)
+    assert resolve_dimensions(1600, 800, hero) == (1280, 640)
+
+    // Small source (100x80): never upscales
+    assert resolve_dimensions(100, 80, thumb) == (100, 80)
+    assert resolve_dimensions(100, 80, card) == (100, 56)
+    assert resolve_dimensions(100, 80, hero) == (100, 80)
+
+    // Focal coordinate validation
+    assert check_focal(0.0)? == 0.0
+    assert check_focal(-0.0)? == 0.0
+    assert check_focal(0.5)? == 0.5
+    assert check_focal(1.0)? == 1.0
+    assert (try check_focal(-0.001)) is .Err(.Invalid)
+    assert (try check_focal(1.001)) is .Err(.Invalid)
+    assert (try check_focal(std.f64.NAN)) is .Err(.Invalid)
+    assert (try check_focal(std.f64.INFINITY)) is .Err(.Invalid)
+    assert (try check_focal(std.f64.NEG_INFINITY)) is .Err(.Invalid)
+}
+
+test "native image transform enforces decode limits, EXIF rotation, focal crops and metadata stripping" {
+    provide { NativeImage } {
+        let .Some(thumb) = find_preset("thumb") else { assert false; return }
+        let .Some(card) = find_preset("card") else { assert false; return }
+        let .Some(hero) = find_preset("hero") else { assert false; return }
+
+        // 400x200 split red/blue PNG with EXIF secret and comment text.
+        let src = make_split_png(400, 200, 1, "GPS_SECRET_47.3769_8.5417")
+        let left = transform_image_bytes(src, thumb, 0.0, 0.5)?
+        let right = transform_image_bytes(src, thumb, 1.0, 0.5)?
+        assert left.mime_type == "image/webp"
+        assert left.width == 160 && left.height == 160
+        assert right.width == 160 && right.height == 160
+        assert left.bytes != right.bytes
+        assert !contains_ascii(left.bytes, "GPS_SECRET")
+        assert !contains_ascii(left.bytes, "EXIF")
+
+        let card_out = transform_image_bytes(src, card, 0.5, 0.5)?
+        assert card_out.mime_type == "image/jpeg"
+        assert card_out.width == 356 && card_out.height == 200
+        assert !contains_ascii(card_out.bytes, "GPS_SECRET")
+        assert !contains_ascii(card_out.bytes, "Exif")
+
+        let hero_out = transform_image_bytes(src, hero, 0.5, 0.5)?
+        assert hero_out.mime_type == "image/png"
+        assert hero_out.width == 400 && hero_out.height == 200
+        assert !contains_ascii(hero_out.bytes, "GPS_SECRET")
+        assert !contains_ascii(hero_out.bytes, "eXIf")
+        assert !contains_ascii(hero_out.bytes, "tEXt")
+
+        // EXIF Orientation=6 (90 deg CW) on 200x100 swaps oriented dimensions to 100x200.
+        let rotated_src = make_split_png(200, 100, 6, "EXIF_ROTATE_SECRET")
+        let rotated_hero = transform_image_bytes(rotated_src, hero, 0.5, 0.5)?
+        assert rotated_hero.width == 100 && rotated_hero.height == 200
+        assert !contains_ascii(rotated_hero.bytes, "EXIF_ROTATE_SECRET")
+        assert !contains_ascii(rotated_hero.bytes, "eXIf")
+
+        // Pre-allocation decode limits: > 8192 width AND > 32MP pixel bomb rejected with Unprocessable.
+        let too_wide = make_bomb_png(9000, 100)
+        assert (try transform_image_bytes(too_wide, thumb, 0.5, 0.5)) is .Err(.Unprocessable)
+        let pixel_bomb = make_bomb_png(6000, 6000)
+        assert (try transform_image_bytes(pixel_bomb, thumb, 0.5, 0.5)) is .Err(.Unprocessable)
+    }
+}
+
+priv fn fetch_variant_once(db_path: str, actor: sanguine.identity.Identity, media_dir: str,
+    asset_id: str, preset: str, flight: VariantFlight) -> VariantOutput
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, NativeImage, std.sys.Fs, std.sys.Random }
+    fails { Error, sanguine.storage.Error } {
+    let conn = sanguine.storage.Connection.open(db_path, .ReadOnly)?
+    defer sanguine.storage.Connection.close(move conn)
+    get_asset_variant(mut conn, actor, media_dir, asset_id, preset, 1048576, flight)?
+}
+
+test "variant disk cache, singleflight deduplication, focal invalidation and permissions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.storage.SQLite, sanguine.identity.Digest, NativeImage } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let media_dir = dir.join("media")?
+        let db_path = dir.join("variants.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+
+        let (owner, viewer, asset, pdf) = {
+            let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            let home = sanguine.entries.create_space(mut db, "en", "index",
+                sanguine.entries.Draft { slug: "", author_id: "local", created_ms: 1, schema_version: 1, content: "{}" })?
+            let space = home.key.space_id
+            let owner_id = sanguine.identity.provision(mut db, space, "user", "Owner")?
+            let viewer_id = sanguine.identity.provision(mut db, space, "user", "Viewer")?
+            sanguine.policy.first_admin(mut db, space, owner_id)?
+            let owner = sanguine.identity.Identity {
+                space_id: space.clone(), principal_id: owner_id, kind: "user", name: "Owner",
+                credential_id: "c1", scope: "manage", expires_ms: 9999999999999,
+            }
+            let viewer = sanguine.identity.Identity {
+                space_id: space.clone(), principal_id: viewer_id, kind: "user", name: "Viewer",
+                credential_id: "c2", scope: "manage", expires_ms: 9999999999999,
+            }
+
+            let folder = create_folder(mut db, owner, "Photos", .None, "r1")?
+            let png = make_split_png(320, 200)
+            let staged = stage_bytes(media_dir, png, "image/png", 1048576)?
+            let asset = commit_asset(mut db, owner, NewAsset {
+                folder_id: folder.id.clone(), filename: "split.png",
+            }, staged, "r2")?
+            assert asset.focal_x == .Some(0.5)
+            assert asset.focal_y == .Some(0.5)
+
+            let pdf_staged = stage_bytes(media_dir, std.bytes.of_str("%PDF-1.7\n%%EOF\n"), "application/pdf", 1048576)?
+            let pdf = commit_asset(mut db, owner, NewAsset {
+                folder_id: folder.id.clone(), filename: "doc.pdf",
+            }, pdf_staged, "r3")?
+            assert pdf.focal_x.is_none()
+            assert pdf.focal_y.is_none()
+            assert (try {
+                let _ = update_asset(mut db, owner, pdf.id, AssetUpdate { version: 1, focal_x: .Some(0.2) })?
+                false
+            } catch { Error.Invalid => true, _ => ? })
+
+            // Variants listing before generation reports byte_size=null and cached=false.
+            let meta_before = list_asset_variants(mut db, owner, media_dir, asset.id, 1048576)?
+            assert meta_before.source_width == 320 && meta_before.source_height == 200
+            assert meta_before.variants.len() == 3
+            assert !meta_before.variants[0].cached
+            assert meta_before.variants[0].byte_size.is_none()
+
+            // PDF rejected with Invalid, unauthorized rejected with Missing.
+            assert (try { let _ = list_asset_variants(mut db, owner, media_dir, pdf.id, 1048576)?; false }
+                catch { Error.Invalid => true, _ => ? })
+            assert (try { let _ = list_asset_variants(mut db, viewer, media_dir, asset.id, 1048576)?; false }
+                catch { Error.Missing => true, _ => ? })
+            (owner, viewer, asset, pdf)
+        }
+
+        // 8 concurrent workers requesting the same variant execute encode exactly ONCE via SingleFlight.
+        let flight = VariantFlight.new()
+        defer VariantFlight.release(move flight)
+        let outputs = scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Option<VariantOutput>, std.tasks.NoError>>()
+            for _ in 0..8 {
+                tasks.push_linear(fork {
+                    (try fetch_variant_once(db_path, owner, media_dir, asset.id, "thumb", flight)).ok()
+                })
+            }
+            let collected: Vec<VariantOutput> = []
+            tasks.drain_with { move t =>
+                if std.tasks.Task.join_ok(move t) is .Some(v) {
+                    collected.push(move v)
+                }
+            }
+            collected
+        }
+        assert outputs.len() == 8
+        assert variant_generation_count(flight) == 1
+        for i in 1..outputs.len() {
+            assert outputs[i].bytes == outputs[0].bytes
+        }
+
+        // Subsequent metadata check reports cached=true with exact byte_size.
+        let db2 = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db2)
+        let meta_after = list_asset_variants(mut db2, owner, media_dir, asset.id, 1048576)?
+        assert meta_after.variants[0].cached
+        assert meta_after.variants[0].byte_size == .Some(outputs[0].bytes.len().to_i64())
+
+        // Updating focal point invalidates prior key naturally and produces new variant bytes.
+        let updated = update_asset(mut db2, owner, asset.id, AssetUpdate {
+            version: 1, focal_x: .Some(0.0), focal_y: .Some(0.5),
+        }, "r4")?
+        assert updated.version == 2
+        assert updated.focal_x == .Some(0.0)
+
+        let left_out = get_asset_variant(mut db2, owner, media_dir, asset.id, "thumb", 1048576, flight)?
+        assert variant_generation_count(flight) == 2
+        assert left_out.bytes != outputs[0].bytes
+
+        // Unknown preset and PDF rejected cleanly on byte endpoint too.
+        assert (try { let _ = get_asset_variant(mut db2, owner, media_dir, asset.id, "bogus", 1048576, flight)?; false }
+            catch { Error.Missing => true, _ => ? })
+        assert (try { let _ = get_asset_variant(mut db2, owner, media_dir, pdf.id, "thumb", 1048576, flight)?; false }
+            catch { Error.Invalid => true, _ => ? })
+        assert (try { let _ = get_asset_variant(mut db2, viewer, media_dir, asset.id, "thumb", 1048576, flight)?; false }
+            catch { Error.Missing => true, _ => ? })
+
+        // Zero leftover temp files.
+        assert std.sys.Fs.list(std.path.join(media_dir, ".tmp"))?.is_empty()
+    }
+}

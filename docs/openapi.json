@@ -387,7 +387,7 @@
       },
       "patch": {
         "operationId": "updateAsset",
-        "summary": "Update asset alt_text, attribution, filename, or folder_id guarded by expected version",
+        "summary": "Update asset alt_text, attribution, filename, folder_id, or focal point guarded by expected version",
         "security": [{"bearer": []}],
         "parameters": [
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
@@ -474,6 +474,84 @@
         "security": [{"bearer": []}],
         "parameters": [
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      }
+    },
+    "/v1/manage/assets/{id}/variants": {
+      "get": {
+        "operationId": "listAssetVariants",
+        "summary": "List available transform presets, resolved dimensions, cache status, and URLs for an authorized image asset",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Resolved image variant presets and metadata",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssetVariants"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listAssetVariantsHeaders",
+        "summary": "Check access to image variant metadata without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      }
+    },
+    "/v1/manage/assets/{id}/variants/{preset}": {
+      "get": {
+        "operationId": "getAssetVariant",
+        "summary": "Generate on demand or serve a cached metadata-stripped derivative for an authorized image asset",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
+          {"name": "preset", "in": "path", "required": true, "schema": {"type": "string", "enum": ["thumb", "card", "hero"]}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Generated or cached derivative image bytes",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "X-Content-Type-Options": {"required": true, "schema": {"const": "nosniff"}},
+              "Cache-Control": {"required": true, "schema": {"const": "private, no-store"}}
+            },
+            "content": {
+              "image/webp": {"schema": {"type": "string", "format": "binary"}},
+              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+              "image/png": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getAssetVariantHeaders",
+        "summary": "Check image variant headers without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}},
+          {"name": "preset", "in": "path", "required": true, "schema": {"type": "string", "enum": ["thumb", "card", "hero"]}}
         ],
         "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
       }
@@ -739,7 +817,7 @@
         "type": "object",
         "required": [
           "id", "space_id", "folder_id", "filename", "mime_type", "byte_size",
-          "sha256", "width", "height", "alt_text", "attribution", "version",
+          "sha256", "width", "height", "focal_x", "focal_y", "alt_text", "attribution", "version",
           "archived_at", "created_by", "created_ms", "updated_ms"
         ],
         "additionalProperties": false,
@@ -753,6 +831,8 @@
           "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
           "width": {"type": ["integer", "null"], "minimum": 1},
           "height": {"type": ["integer", "null"], "minimum": 1},
+          "focal_x": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+          "focal_y": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
           "alt_text": {"type": "string"},
           "attribution": {"type": "string"},
           "version": {"type": "integer", "minimum": 1, "format": "int64"},
@@ -782,7 +862,46 @@
           "alt_text": {"type": "string", "maxLength": 2000},
           "attribution": {"type": "string", "maxLength": 1000},
           "filename": {"type": "string", "minLength": 1, "maxLength": 255},
-          "folder_id": {"type": "string", "minLength": 1}
+          "folder_id": {"type": "string", "minLength": 1},
+          "focal_x": {"type": "number", "minimum": 0, "maximum": 1},
+          "focal_y": {"type": "number", "minimum": 0, "maximum": 1}
+        }
+      },
+      "VariantMetadata": {
+        "type": "object",
+        "required": [
+          "preset", "fit", "format", "quality", "max_width", "max_height",
+          "width", "height", "mime_type", "byte_size", "cached", "source_version", "url"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "preset": {"enum": ["thumb", "card", "hero"]},
+          "fit": {"enum": ["contain", "cover", "crop"]},
+          "format": {"enum": ["webp", "jpeg", "png"]},
+          "quality": {"type": "integer", "minimum": 1, "maximum": 100},
+          "max_width": {"type": "integer", "minimum": 1, "maximum": 4096},
+          "max_height": {"type": "integer", "minimum": 1, "maximum": 4096},
+          "width": {"type": "integer", "minimum": 1, "maximum": 4096},
+          "height": {"type": "integer", "minimum": 1, "maximum": 4096},
+          "mime_type": {"enum": ["image/webp", "image/jpeg", "image/png"]},
+          "byte_size": {"type": ["integer", "null"], "minimum": 1, "format": "int64"},
+          "cached": {"type": "boolean"},
+          "source_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "url": {"type": "string"}
+        }
+      },
+      "AssetVariants": {
+        "type": "object",
+        "required": ["asset_id", "source_version", "source_width", "source_height", "focal_x", "focal_y", "variants"],
+        "additionalProperties": false,
+        "properties": {
+          "asset_id": {"type": "string"},
+          "source_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "source_width": {"type": "integer", "minimum": 1},
+          "source_height": {"type": "integer", "minimum": 1},
+          "focal_x": {"type": "number", "minimum": 0, "maximum": 1},
+          "focal_y": {"type": "number", "minimum": 0, "maximum": 1},
+          "variants": {"type": "array", "items": {"$ref": "#/components/schemas/VariantMetadata"}}
         }
       },
       "AssetArchive": {
@@ -822,6 +941,7 @@
                   "target_too_long": 414,
                   "unsupported_media_type": 415,
                   "expectation_failed": 417,
+                  "unprocessable_entity": 422,
                   "rate_limited": 429,
                   "headers_too_large": 431,
                   "internal_error": 500,

@@ -8,7 +8,7 @@ pub struct Output { priv address: u64 }
 @repr(transparent)
 pub struct Handle { priv address: u64 }
 
-pub extern service SQLite {
+pub shareable extern service SQLite {
     fn open(path: std.ffi.CStr, flags: i32, timeout_ms: i32, mut out: Output) -> i32 = "sanguine_open"
     fn close(db: Handle) -> i32 = "sqlite3_close_v2"
     fn prepare(db: Handle, sql: std.ffi.CStr, mut out: Output) -> i32 = "sanguine_prepare"
@@ -17,11 +17,13 @@ pub extern service SQLite {
     fn changes(db: Handle) -> i32 = "sqlite3_changes"
     fn parameters(stmt: Handle) -> i32 = "sqlite3_bind_parameter_count"
     fn bind_int(stmt: Handle, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_real(stmt: Handle, index: i32, value: f64) -> i32 = "sqlite3_bind_double"
     fn bind_text(stmt: Handle, index: i32, value: [u8]) -> i32 = "sanguine_bind_text"
     fn bind_null(stmt: Handle, index: i32) -> i32 = "sqlite3_bind_null"
     fn columns(stmt: Handle) -> i32 = "sqlite3_column_count"
     fn kind(stmt: Handle, index: i32) -> i32 = "sqlite3_column_type"
     fn integer(stmt: Handle, index: i32) -> i64 = "sqlite3_column_int64"
+    fn real(stmt: Handle, index: i32) -> f64 = "sqlite3_column_double"
     fn bytes(stmt: Handle, index: i32) -> i32 = "sqlite3_column_bytes"
     fn copy_text(stmt: Handle, index: i32, mut dst: [u8]) -> i32 = "sanguine_copy_text"
 }
@@ -75,6 +77,7 @@ pub fn Connection.close(move db: Connection) needs { SQLite } {
 pub enum Value {
     Null,
     Integer(i64),
+    Real(f64),
     Text(str),
 }
 
@@ -92,6 +95,7 @@ priv fn prepare(db: Connection, sql: str, params: Vec<Value>) -> Handle needs { 
         let code = match params[i] {
             .Null => SQLite.bind_null(stmt, index),
             .Integer(n) => SQLite.bind_int(stmt, index, n),
+            .Real(x) => SQLite.bind_real(stmt, index, x),
             .Text(s) => SQLite.bind_text(stmt, index, s),
         }
         check(code)?
@@ -102,6 +106,7 @@ priv fn prepare(db: Connection, sql: str, params: Vec<Value>) -> Handle needs { 
 priv fn column(stmt: Handle, index: i32) -> Value needs { SQLite } fails { Error } {
     match SQLite.kind(stmt, index) {
         1 => .Integer(SQLite.integer(stmt, index)),
+        2 => .Real(SQLite.real(stmt, index)),
         3 => {
             let len = SQLite.bytes(stmt, index).to_u64()
             let data = Vec.filled<u8>(len, 0)

@@ -8,6 +8,8 @@ priv const ASSET_GET: u32 = 15
 priv const ASSET_PATCH: u32 = 16
 priv const ASSET_ARCHIVE: u32 = 17
 priv const ASSET_CONTENT: u32 = 18
+priv const ASSET_VARIANTS: u32 = 19
+priv const ASSET_VARIANT: u32 = 20
 
 priv const STREAM_CHUNK_BYTES: u64 = 65536
 
@@ -31,6 +33,7 @@ priv fn map_media_error(err: sanguine.media.Error) -> Fault {
         .Conflict => .Conflict,
         .UnsupportedMedia => .UnsupportedMedia,
         .TooLarge => .TooLarge,
+        .Unprocessable => .Unprocessable,
         .Storage => .Internal,
     }
 }
@@ -134,6 +137,8 @@ priv fn decode_asset_patch(body: [u8]) -> sanguine.media.AssetUpdate fails { Fau
     let attribution: Option<str> = .None
     let filename: Option<str> = .None
     let folder_id: Option<str> = .None
+    let focal_x: Option<f64> = .None
+    let focal_y: Option<f64> = .None
     loop {
         let next = obj.next_field() catch { _ => fail .BadRequest }
         let .Some(field) = next else { break }
@@ -159,11 +164,23 @@ priv fn decode_asset_patch(body: [u8]) -> sanguine.media.AssetUpdate fails { Fau
                 if folder_id.is_some() { fail .BadRequest }
                 folder_id = .Some(field.value.as_str() catch { _ => fail .BadRequest })
             },
+            "focal_x" => {
+                if focal_x.is_some() { fail .BadRequest }
+                let n = field.value.as_f64() catch { _ => fail .BadRequest }
+                let clean = sanguine.media.check_focal(n) catch { _ => fail .BadRequest }
+                focal_x = .Some(clean)
+            },
+            "focal_y" => {
+                if focal_y.is_some() { fail .BadRequest }
+                let n = field.value.as_f64() catch { _ => fail .BadRequest }
+                let clean = sanguine.media.check_focal(n) catch { _ => fail .BadRequest }
+                focal_y = .Some(clean)
+            },
             _ => fail .BadRequest,
         }
     }
     let .Some(v) = version else { fail .BadRequest }
-    sanguine.media.AssetUpdate { version: v, alt_text, attribution, filename, folder_id }
+    sanguine.media.AssetUpdate { version: v, alt_text, attribution, filename, folder_id, focal_x, focal_y }
 }
 
 priv fn decode_version_body(body: [u8]) -> i64 fails { Fault } {
@@ -191,8 +208,9 @@ priv fn decode_version_body(body: [u8]) -> i64 fails { Fault } {
 }
 
 priv fn media_request(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
-    req: http.Request, media_dir: str, max_upload_bytes: u64, request_id: str) -> http.Response
-    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    req: http.Request, media_dir: str, max_upload_bytes: u64, variants: sanguine.media.VariantFlight,
+    request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { Fault, sanguine.media.Error, sanguine.storage.Error } {
     match req.route_id {
         FOLDERS_LIST => {
@@ -310,16 +328,30 @@ priv fn media_request(mut db: sanguine.storage.Connection, actor: sanguine.ident
                 .with_header("Cache-Control", "private, no-store")
                 .with_header("X-Content-Type-Options", "nosniff")
         },
+        ASSET_VARIANTS => {
+            let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
+            http.Response.json(200, sanguine.media.list_asset_variants(mut db, actor, media_dir, asset_id, max_upload_bytes)?)
+        },
+        ASSET_VARIANT => {
+            let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
+            let .Some(preset) = req.param(1) else { fail Fault.NotFound }
+            let out = sanguine.media.get_asset_variant(mut db, actor, media_dir, asset_id, preset, max_upload_bytes, variants)?
+            http.Response.bytes(200, move out.bytes)
+                .with_content_type(out.mime_type)
+                .with_header("Cache-Control", "private, no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        },
         _ => problem(.NotFound),
     }
 }
 
 priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sanguine.identity.Identity,
-    req: http.Request, request_id: str) -> http.Response
-    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    req: http.Request, variants: sanguine.media.VariantFlight, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { Fault } {
     let readonly = req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
-        req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT
+        req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
+        req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
     let db = sanguine.storage.Connection.open(path, access) catch { _ => fail .Internal }
     defer sanguine.storage.Connection.close(move db)
@@ -328,13 +360,13 @@ priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sangu
             if !sanguine.identity.active(mut db, actor)? {
                 return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
             }
-            media_request(mut db, actor, req, media_dir, max_upload_bytes, request_id)?
+            media_request(mut db, actor, req, media_dir, max_upload_bytes, variants, request_id)?
         } else {
             db.transaction { mut tx =>
                 if !sanguine.identity.active(mut tx, actor)? {
                     return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
                 }
-                media_request(mut tx, actor, req, media_dir, max_upload_bytes, request_id)?
+                media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id)?
             }?
         }
     } catch {
@@ -348,12 +380,14 @@ priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sangu
         Fault.Conflict => fail .Conflict,
         Fault.TooLarge => fail .TooLarge,
         Fault.UnsupportedMedia => fail .UnsupportedMedia,
+        Fault.Unprocessable => fail .Unprocessable,
         sanguine.media.Error.Invalid => fail .BadRequest,
         sanguine.media.Error.Forbidden => fail .Forbidden,
         sanguine.media.Error.Missing => fail .NotFound,
         sanguine.media.Error.Conflict => fail .Conflict,
         sanguine.media.Error.UnsupportedMedia => fail .UnsupportedMedia,
         sanguine.media.Error.TooLarge => fail .TooLarge,
+        sanguine.media.Error.Unprocessable => fail .Unprocessable,
         _ => fail .Internal,
     }
     work

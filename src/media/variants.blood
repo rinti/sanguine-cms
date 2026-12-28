@@ -1,0 +1,490 @@
+namespace sanguine.media
+
+pub const MAX_SOURCE_WIDTH: u32 = 8192
+pub const MAX_SOURCE_HEIGHT: u32 = 8192
+pub const MAX_SOURCE_PIXELS: u64 = 32000000
+pub const MAX_OUTPUT_WIDTH: u32 = 4096
+pub const MAX_OUTPUT_HEIGHT: u32 = 4096
+pub const MAX_VARIANT_BYTES: u64 = 33554432
+
+@derive(Copy)
+@repr(C)
+pub struct ProbeOut {
+    pub width: u32,
+    pub height: u32,
+    pub orient: u32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct TransformOut {
+    pub handle: u64,
+    pub len: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(Copy)
+@repr(transparent)
+pub struct ImageHandle {
+    priv address: u64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct TransformParams {
+    pub max_source_w: u32,
+    pub max_source_h: u32,
+    pub max_source_pixels: u64,
+    pub max_output_w: u32,
+    pub max_output_h: u32,
+    pub target_w: u32,
+    pub target_h: u32,
+    pub fit_mode: u32,
+    pub out_format: u32,
+    pub quality: u32,
+    pub focal_x: f64,
+    pub focal_y: f64,
+}
+
+pub shareable extern service NativeImage {
+    fn probe(
+        data: [u8], max_w: u32, max_h: u32, max_pixels: u64, mut out: ProbeOut,
+    ) -> i32 = "sanguine_image_probe"
+    fn transform(
+        in_data: [u8], params: TransformParams, mut out: TransformOut,
+    ) -> i32 = "sanguine_image_transform"
+    fn copy(handle: ImageHandle, mut dst: [u8]) -> i32 = "sanguine_image_copy"
+    fn free(handle: ImageHandle) = "sanguine_image_free"
+}
+
+@derive(Copy, Eq, Show)
+pub enum FitMode {
+    Contain,
+    Cover,
+    Crop,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Webp,
+    Jpeg,
+    Png,
+}
+
+@derive(Eq, Show)
+pub struct VariantPreset {
+    pub name: str,
+    pub fit: FitMode,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub format: OutputFormat,
+    pub quality: u32,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VariantMetadata {
+    pub preset: str,
+    pub fit: str,
+    pub format: str,
+    pub quality: i64,
+    pub max_width: i64,
+    pub max_height: i64,
+    pub width: i64,
+    pub height: i64,
+    pub mime_type: str,
+    pub byte_size: Option<i64>,
+    pub cached: bool,
+    pub source_version: i64,
+    pub url: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AssetVariants {
+    pub asset_id: str,
+    pub source_version: i64,
+    pub source_width: i64,
+    pub source_height: i64,
+    pub focal_x: f64,
+    pub focal_y: f64,
+    pub variants: Vec<VariantMetadata>,
+}
+
+pub struct VariantOutput {
+    pub mime_type: str,
+    pub width: i64,
+    pub height: i64,
+    pub bytes: Vec<u8>,
+}
+
+pub struct VariantFlight {
+    priv flight: std.sync.SingleFlight<str, VariantOutput, Error>,
+    priv generations: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn VariantFlight.new() -> VariantFlight {
+    VariantFlight {
+        flight: std.sync.SingleFlight.new<str, VariantOutput, Error>(),
+        generations: std.sync.Shared.new_atomic<u64>(0),
+    }
+}
+
+pub fn VariantFlight.share(vf: VariantFlight) -> VariantFlight {
+    VariantFlight {
+        flight: std.sync.SingleFlight.share(vf.flight),
+        generations: vf.generations.share(),
+    }
+}
+
+pub fn VariantFlight.release(move vf: VariantFlight) {
+    let VariantFlight { flight, generations } = move vf
+    std.sync.SingleFlight.release(move flight)
+    std.sync.Shared.release_atomic(move generations)
+}
+
+priv fn variant_generation_count(vf: VariantFlight) -> u64 {
+    vf.generations.with { a => a.load(.SeqCst) }
+}
+
+pub fn variant_presets() -> Vec<VariantPreset> {
+    [
+        VariantPreset {
+            name: "thumb",
+            fit: .Crop,
+            max_width: 160,
+            max_height: 160,
+            format: .Webp,
+            quality: 80,
+        },
+        VariantPreset {
+            name: "card",
+            fit: .Cover,
+            max_width: 640,
+            max_height: 360,
+            format: .Jpeg,
+            quality: 82,
+        },
+        VariantPreset {
+            name: "hero",
+            fit: .Contain,
+            max_width: 1280,
+            max_height: 720,
+            format: .Png,
+            quality: 90,
+        },
+    ]
+}
+
+pub fn find_preset(name: str) -> Option<VariantPreset> {
+    for p in variant_presets() {
+        if p.name == name {
+            return .Some(VariantPreset {
+                name: p.name.clone(),
+                fit: p.fit,
+                max_width: p.max_width,
+                max_height: p.max_height,
+                format: p.format,
+                quality: p.quality,
+            })
+        }
+    }
+    .None
+}
+
+priv fn fit_code(fit: FitMode) -> u32 {
+    match fit { .Contain => 0, .Cover => 1, .Crop => 2 }
+}
+
+priv fn fit_name(fit: FitMode) -> str {
+    match fit { .Contain => "contain", .Cover => "cover", .Crop => "crop" }
+}
+
+priv fn format_code(fmt: OutputFormat) -> u32 {
+    match fmt { .Webp => 0, .Jpeg => 1, .Png => 2 }
+}
+
+priv fn format_name(fmt: OutputFormat) -> str {
+    match fmt { .Webp => "webp", .Jpeg => "jpeg", .Png => "png" }
+}
+
+pub fn format_mime(fmt: OutputFormat) -> str {
+    match fmt { .Webp => "image/webp", .Jpeg => "image/jpeg", .Png => "image/png" }
+}
+
+priv fn format_ext(fmt: OutputFormat) -> str {
+    match fmt { .Webp => "webp", .Jpeg => "jpg", .Png => "png" }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Pure dimension resolution matching src/media/image_native.c compute_plan().
+pub fn resolve_dimensions(src_w: u32, src_h: u32, preset: VariantPreset) -> (i64, i64) {
+    let sw = src_w.to_i64()
+    let sh = src_h.to_i64()
+    let mw = preset.max_width.to_i64()
+    let mh = preset.max_height.to_i64()
+    match preset.fit {
+        .Contain => {
+            if sw <= mw && sh <= mh { return (sw, sh) }
+            let scale_w = mw.to_f64() / sw.to_f64()
+            let scale_h = mh.to_f64() / sh.to_f64()
+            let s = if scale_w < scale_h { scale_w } else { scale_h }
+            let dw = clamp_i64(std.f64.round(sw.to_f64() * s).to_i64(), 1, mw)
+            let dh = clamp_i64(std.f64.round(sh.to_f64() * s).to_i64(), 1, mh)
+            (dw, dh)
+        },
+        .Cover => {
+            if sw >= mw && sh >= mh { return (mw, mh) }
+            let scale_w = sw.to_f64() / mw.to_f64()
+            let scale_h = sh.to_f64() / mh.to_f64()
+            let s = if scale_w < scale_h { scale_w } else { scale_h }
+            let dw = clamp_i64(std.f64.round(mw.to_f64() * s).to_i64(), 1, sw)
+            let dh = clamp_i64(std.f64.round(mh.to_f64() * s).to_i64(), 1, sh)
+            (dw, dh)
+        },
+        .Crop => {
+            let dw = if sw < mw { sw } else { mw }
+            let dh = if sh < mh { sh } else { mh }
+            (dw, dh)
+        },
+    }
+}
+
+priv fn sha256_hex(input: str) -> str needs { sanguine.identity.Digest } fails { Error } {
+    let output = Vec.filled<u8>(32, 0)
+    let dst = output.items.slice_mut(0, 32)
+    if sanguine.identity.Digest.sha256(input, mut dst) != 1 { fail .Storage }
+    std.enc.hex_str(output)
+}
+
+priv fn safe_segment(raw: str) -> str needs { sanguine.identity.Digest } fails { Error } {
+    let ok = !raw.is_empty() && raw.len() <= 128
+    if ok {
+        for i in 0..raw.len() {
+            let b = raw.byte(i)
+            let good = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+                (b >= 97 && b <= 122) || b == 45 || b == 95
+            if !good {
+                ok = false
+                break
+            }
+        }
+    }
+    if ok { return raw.clone() }
+    sha256_hex(raw)?
+}
+
+priv fn focal_micros(v: f64) -> i64 {
+    clamp_i64(std.f64.round(v * 1000000.0).to_i64(), 0, 1000000)
+}
+
+priv fn variant_cache_key_and_path(media_dir: str, asset: Asset, preset: VariantPreset) -> (str, str, str)
+    needs { sanguine.identity.Digest } fails { Error } {
+    let fx = asset.focal_x ?? 0.5
+    let fy = asset.focal_y ?? 0.5
+    let fx_u = focal_micros(fx)
+    let fy_u = focal_micros(fy)
+    let hash_input = "${asset.sha256}:$fx_u:$fy_u:${preset.name}:${preset.max_width}x${preset.max_height}:${fit_name(preset.fit)}:${format_name(preset.format)}:${preset.quality}"
+    let digest = sha256_hex(hash_input)?
+    let focal_hash = digest[0..16].clone()
+    let ver_dir = "v${asset.version}-$focal_hash"
+    let space_seg = safe_segment(asset.space_id)?
+    let asset_seg = safe_segment(asset.id)?
+    let dir = std.path.join(
+        std.path.join(std.path.join(std.path.join(media_dir, "variants"), space_seg), asset_seg),
+        ver_dir,
+    )
+    let filename = "${preset.name}.${format_ext(preset.format)}"
+    let path = std.path.join(dir, filename)
+    let flight_key = "${asset.space_id}|${asset.id}|$ver_dir|${preset.name}"
+    (flight_key, dir, path)
+}
+
+priv fn map_native_error(rc: i32) -> Error {
+    match rc {
+        -1 => .Invalid,
+        -2 | -3 => .Unprocessable,
+        _ => .Storage,
+    }
+}
+
+priv fn probe_source_bytes(data: [u8]) -> ProbeOut needs { NativeImage } fails { Error } {
+    let out = ProbeOut { width: 0, height: 0, orient: 1 }
+    let rc = NativeImage.probe(data, MAX_SOURCE_WIDTH, MAX_SOURCE_HEIGHT, MAX_SOURCE_PIXELS, mut out)
+    if rc != 0 { fail map_native_error(rc) }
+    out
+}
+
+/// Transform raw image bytes via the native C library (libpng/libjpeg/libwebp) with strict limits.
+pub fn transform_image_bytes(source: [u8], preset: VariantPreset, focal_x: f64, focal_y: f64) -> VariantOutput
+    needs { NativeImage } fails { Error } {
+    let fx = check_focal(focal_x)?
+    let fy = check_focal(focal_y)?
+    let params = TransformParams {
+        max_source_w: MAX_SOURCE_WIDTH,
+        max_source_h: MAX_SOURCE_HEIGHT,
+        max_source_pixels: MAX_SOURCE_PIXELS,
+        max_output_w: MAX_OUTPUT_WIDTH,
+        max_output_h: MAX_OUTPUT_HEIGHT,
+        target_w: preset.max_width,
+        target_h: preset.max_height,
+        fit_mode: fit_code(preset.fit),
+        out_format: format_code(preset.format),
+        quality: preset.quality,
+        focal_x: fx,
+        focal_y: fy,
+    }
+    let out = TransformOut { handle: 0, len: 0, width: 0, height: 0 }
+    let rc = NativeImage.transform(source, params, mut out)
+    if rc != 0 { fail map_native_error(rc) }
+    let handle = ImageHandle { address: out.handle }
+    defer NativeImage.free(handle)
+    if out.len == 0 || out.len > MAX_VARIANT_BYTES { fail .Unprocessable }
+    let buf = Vec.filled<u8>(out.len, 0)
+    let dst = buf.items.slice_mut(0, out.len)
+    if NativeImage.copy(handle, mut dst) != 0 { fail .Storage }
+    VariantOutput {
+        mime_type: format_mime(preset.format),
+        width: out.width.to_i64(),
+        height: out.height.to_i64(),
+        bytes: move buf,
+    }
+}
+
+priv fn read_source_blob(media_dir: str, storage_key: str, byte_size: i64, max_bytes: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { Error } {
+    let path = blob_path(media_dir, storage_key)?
+    let size_u64 = byte_size.to_u64()
+    let cap = if size_u64 > max_bytes { size_u64 } else { max_bytes }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, cap) catch { _ => fail .Storage }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+priv fn write_variant_atomic(media_dir: str, variant_dir: str, variant_path: str, bytes: [u8])
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    ensure_dirs(media_dir)?
+    std.sys.Fs.make_dir_all(variant_dir) catch { _ => fail .Storage }
+    let tmp = temp_path(media_dir)?
+    errdefer remove_quiet(tmp)
+    let fd = std.sys.Fs.open(tmp, .ReadWriteCreateNew) catch { _ => fail .Storage }
+    try {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes) catch { _ => fail Error.Storage }
+        std.sys.Fs.sync(fd, .Stable) catch { _ => fail Error.Storage }
+    } catch {
+        err => fail err,
+    }
+    std.sys.Fs.rename(tmp, variant_path) catch { _ => fail .Storage }
+}
+
+priv fn try_read_cached_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_VARIANT_BYTES) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn cached_byte_size(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(stat.kind is .File) || stat.len == 0 { return .None }
+    .Some(stat.len.to_i64())
+}
+
+/// List available transform presets and resolved dimensions/cache status for an authorized image asset.
+pub fn list_asset_variants(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    media_dir: str, asset_id: str, max_upload_bytes: u64) -> AssetVariants
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, NativeImage, std.sys.Fs }
+    fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    let (asset, key) = load_asset_and_key(mut db, actor.space_id, asset_id)?
+    if !can_access_folder(mut db, actor, asset.folder_id)? { fail .Missing }
+    if !is_image_mime(asset.mime_type) { fail .Invalid }
+
+    let source = read_source_blob(media_dir, key, asset.byte_size, max_upload_bytes)?
+    let probed = probe_source_bytes(source)?
+    let fx = asset.focal_x ?? 0.5
+    let fy = asset.focal_y ?? 0.5
+
+    let items: Vec<VariantMetadata> = []
+    for preset in variant_presets() {
+        let (w, h) = resolve_dimensions(probed.width, probed.height, preset)
+        let (_, _, cache_path) = variant_cache_key_and_path(media_dir, asset, preset)?
+        let size = cached_byte_size(cache_path)
+        items.push(VariantMetadata {
+            preset: preset.name.clone(),
+            fit: fit_name(preset.fit),
+            format: format_name(preset.format),
+            quality: preset.quality.to_i64(),
+            max_width: preset.max_width.to_i64(),
+            max_height: preset.max_height.to_i64(),
+            width: w,
+            height: h,
+            mime_type: format_mime(preset.format),
+            byte_size: size,
+            cached: size.is_some(),
+            source_version: asset.version,
+            url: "/v1/manage/assets/${asset.id}/variants/${preset.name}",
+        })
+    }
+
+    AssetVariants {
+        asset_id: asset.id,
+        source_version: asset.version,
+        source_width: probed.width.to_i64(),
+        source_height: probed.height.to_i64(),
+        focal_x: fx,
+        focal_y: fy,
+        variants: move items,
+    }
+}
+
+/// Generate or serve a cached derivative for an authorized image asset using in-process singleflight deduplication.
+pub fn get_asset_variant(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    media_dir: str, asset_id: str, preset_name: str, max_upload_bytes: u64,
+    flight: VariantFlight) -> VariantOutput
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, NativeImage, std.sys.Fs, std.sys.Random }
+    fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    let (asset, key) = load_asset_and_key(mut db, actor.space_id, asset_id)?
+    if !can_access_folder(mut db, actor, asset.folder_id)? { fail .Missing }
+    let .Some(preset) = find_preset(preset_name) else { fail .Missing }
+    if !is_image_mime(asset.mime_type) { fail .Invalid }
+
+    let (flight_key, variant_dir, cache_path) = variant_cache_key_and_path(media_dir, asset, preset)?
+
+    // Fast path: serve immutable cached derivative from disk.
+    if try_read_cached_bytes(cache_path) is .Some(cached) {
+        return VariantOutput {
+            mime_type: format_mime(preset.format),
+            width: 0,
+            height: 0,
+            bytes: move cached,
+        }
+    }
+
+    let fx = asset.focal_x ?? 0.5
+    let fy = asset.focal_y ?? 0.5
+    let byte_size = asset.byte_size
+    let mime = format_mime(preset.format)
+    let res = flight.flight.run_cloned(move flight_key) {
+        try {
+            // Double-check disk cache in case another flight completed just before us.
+            if try_read_cached_bytes(cache_path) is .Some(cached) {
+                VariantOutput { mime_type: mime.clone(), width: 0, height: 0, bytes: move cached }
+            } else {
+                let source = read_source_blob(media_dir, key, byte_size, max_upload_bytes)?
+                let out = transform_image_bytes(source, preset, fx, fy)?
+                write_variant_atomic(media_dir, variant_dir, cache_path, out.bytes)?
+                flight.generations.with { a => let _ = a.fetch_add(1, .SeqCst) }
+                out
+            }
+        }
+    } catch {
+        _ => fail .Storage,
+    }
+    res?
+}

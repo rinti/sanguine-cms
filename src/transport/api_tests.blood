@@ -1,7 +1,9 @@
 namespace sanguine.transport
 
 test "health is registered only for reads" {
-    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget()) } {
+    let variants = sanguine.media.VariantFlight.new()
+    defer sanguine.media.VariantFlight.release(move variants)
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget(), variants) } {
         assert http.call(.Get, "/v1/health").status == 200
         assert http.call(.Post, "/v1/health").status == 405
         assert http.call(.Get, "/health").status == 404
@@ -29,7 +31,9 @@ test "error fields are JSON pointers" {
 }
 
 test "missing credentials exhaust the shared failure budget and recover with monotonic time" {
-    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget()) } {
+    let variants = sanguine.media.VariantFlight.new()
+    defer sanguine.media.VariantFlight.release(move variants)
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget(), variants) } {
         for _ in 0..8 {
             assert http.call(.Get, "/v1/manage/me").status == 401
         }

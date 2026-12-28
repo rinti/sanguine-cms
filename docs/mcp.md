@@ -107,9 +107,11 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_list_assets` | `listAssets` | `GET /v1/manage/assets` | `true` | `false` | `true` | List authorized media assets filtered by `folder_id`, `q`, `include_archived`, `limit` and `offset`. |
 | `sanguine_upload_asset` | `uploadAsset` | `POST /v1/manage/assets` | `false` | `false` | `false` | Upload a base64-encoded PNG, JPEG, WebP or PDF into `folder_id` with magic-byte verification. |
 | `sanguine_get_asset` | `getAsset` | `GET /v1/manage/assets/{id}` | `true` | `false` | `true` | Read metadata for one authorized media asset. |
-| `sanguine_update_asset` | `updateAsset` | `PATCH /v1/manage/assets/{id}` | `false` | `false` | `false` | Update `alt_text`, `attribution`, `filename` or `folder_id` guarded by expected `version`. |
+| `sanguine_update_asset` | `updateAsset` | `PATCH /v1/manage/assets/{id}` | `false` | `false` | `false` | Update `alt_text`, `attribution`, `filename`, `folder_id`, or focal point (`focal_x`, `focal_y`) guarded by expected `version`. |
 | `sanguine_archive_asset` | `archiveAsset` | `POST /v1/manage/assets/{id}/archive` | `false` | `true` | `false` | Archive an active media asset guarded by expected `version`. |
 | `sanguine_download_asset_content` | `downloadAssetContent` | `GET /v1/manage/assets/{id}/content` | `true` | `false` | `true` | Download authorized raw asset bytes (returned as base64 with `content_type` and `content_disposition`). |
+| `sanguine_list_asset_variants` | `listAssetVariants` | `GET /v1/manage/assets/{id}/variants` | `true` | `false` | `true` | List bounded image transform presets, resolved dimensions, cache status, and variant URLs for an authorized image asset. |
+| `sanguine_get_asset_variant` | `getAssetVariant` | `GET /v1/manage/assets/{id}/variants/{preset}` | `true` | `false` | `true` | Generate on demand or fetch a cached metadata-stripped derivative image variant (`thumb`, `card`, `hero`) as base64. |
 
 ### Tool errors
 

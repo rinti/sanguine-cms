@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 18);
+  assert.equal(toolsList.result.tools.length, 20);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -293,6 +293,8 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(byName.get("sanguine_upload_asset").annotations.readOnlyHint, false);
   assert.equal(byName.get("sanguine_archive_asset").annotations.destructiveHint, true);
   assert.equal(byName.get("sanguine_download_asset_content").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_list_asset_variants").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_get_asset_variant").annotations.readOnlyHint, true);
 
   // List resources
   const resourcesList = await client.request("resources/list");
@@ -577,10 +579,39 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
     attribution: "Updated credit",
     filename: "pixel.png",
     folder_id: childFolder.payload.id,
+    focal_x: 0.25,
+    focal_y: 0.75,
   });
   assert.equal(patchedAsset.isError, false);
   assert.equal(patchedAsset.payload.version, 2);
   assert.equal(patchedAsset.payload.folder_id, childFolder.payload.id);
+  assert.equal(patchedAsset.payload.focal_x, 0.25);
+  assert.equal(patchedAsset.payload.focal_y, 0.75);
+
+  // List and generate image variants over MCP; PDF rejected cleanly with 400
+  const variantsMeta = await client.callTool("sanguine_list_asset_variants", {
+    id: uploadedPng.payload.id,
+  });
+  assert.equal(variantsMeta.isError, false);
+  assert.equal(variantsMeta.payload.source_version, 2);
+  assert.equal(variantsMeta.payload.focal_x, 0.25);
+  assert.equal(variantsMeta.payload.variants.length, 3);
+
+  const thumbVariant = await client.callTool("sanguine_get_asset_variant", {
+    id: uploadedPng.payload.id,
+    preset: "thumb",
+  });
+  assert.equal(thumbVariant.isError, false);
+  assert.equal(thumbVariant.payload.content_type, "image/webp");
+  const thumbBytes = Buffer.from(thumbVariant.payload.content_base64, "base64");
+  assert.equal(thumbBytes.subarray(0, 4).toString("ascii"), "RIFF");
+  assert.equal(thumbBytes.subarray(8, 12).toString("ascii"), "WEBP");
+
+  const pdfVariants = await client.callTool("sanguine_list_asset_variants", {
+    id: uploadedPdf.payload.id,
+  });
+  assert.equal(pdfVariants.isError, true);
+  assert.equal(pdfVariants.payload.error.status, 400);
 
   const staleAssetPatch = await client.callTool("sanguine_update_asset", {
     id: uploadedPng.payload.id,

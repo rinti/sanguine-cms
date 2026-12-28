@@ -18,7 +18,7 @@ Validate effective settings with `./sanguine config`. Blobs are stored under
 uses `fsync` followed by an atomic rename. Caller filenames are never used on
 disk.
 
-## Schema (Migration 6)
+## Schema (Migrations 6 and 7)
 
 Migration 6 (`media folders and private assets`) adds:
 
@@ -29,6 +29,15 @@ Migration 6 (`media folders and private assets`) adds:
 - `assets(space_id, id, folder_id, storage_key, filename, mime_type, byte_size,
   sha256, width, height, alt_text, attribution, version, archived_at,
   created_by, created_ms, updated_ms)`.
+
+Migration 7 (`asset focal points`) adds normalized focal point coordinates:
+
+- `focal_x REAL` and `focal_y REAL` on `assets`, constrained to `[0.0, 1.0]`
+  (or `NULL` for non-image assets) by `BEFORE INSERT` and `BEFORE UPDATE`
+  triggers.
+- Image assets (`image/png`, `image/jpeg`, `image/webp`) default to
+  `focal_x = 0.5, focal_y = 0.5`; existing image rows are backfilled on
+  upgrade. Non-image assets (`application/pdf`) keep `focal_x: null, focal_y: null`.
 
 ## Permissions and anti-enumeration
 
@@ -79,9 +88,57 @@ See [openapi.json](openapi.json) for full request and response schemas:
 - `POST /v1/manage/assets?folder_id=...&filename=...&alt_text=...&attribution=...` — stream raw binary bytes with declared `Content-Type`; returns `201 Created` with asset metadata.
 - `GET /v1/manage/assets` — list authorized assets (`folder_id`, `q`, `include_archived`, `limit`, `offset`). Archived assets are hidden by default.
 - `GET /v1/manage/assets/{id}` — read single asset metadata.
-- `PATCH /v1/manage/assets/{id}` — update `alt_text`, `attribution`, `filename`, and/or `folder_id` guarded by expected `version` (`409 conflict` on stale version or archived asset).
+- `PATCH /v1/manage/assets/{id}` — update `alt_text`, `attribution`, `filename`, `folder_id`, and/or normalized image focal point (`focal_x`, `focal_y` in `[0.0, 1.0]`) guarded by expected `version` (`409 conflict` on stale version or archived asset; `400 bad_request` on `NaN`, `Infinity`, out-of-range coordinates, or focal-point edits on non-image assets).
 - `POST /v1/manage/assets/{id}/archive` — archive an active asset guarded by expected `version` (`409 conflict` on stale version or already archived).
 - `GET /v1/manage/assets/{id}/content` — authorized raw download returning `Content-Type`, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment; filename="..."`, and `Cache-Control: private, no-store`.
+- `GET /v1/manage/assets/{id}/variants` — list available transform presets, oriented source dimensions, focal point, resolved output `width`/`height`, `mime_type`, `byte_size` (`null` until materialized, exact integer once cached), `cached`, `source_version`, and variant URL paths. Returns `400` for non-image assets and `422` if the source exceeds decode limits.
+- `GET /v1/manage/assets/{id}/variants/{preset}` — generate on demand or serve a cached metadata-stripped derivative returning `Content-Type`, `X-Content-Type-Options: nosniff`, and `Cache-Control: private, no-store`. Returns `404` for unauthorized/missing assets or unknown presets, `400` for non-image assets, and `422` if the source exceeds decode limits or fails native decoding.
+
+## Bounded image variants
+
+Image derivatives are generated on demand through a narrow C FFI wrapper
+(`src/media/image_native.c`) linked against maintained native codecs
+(`libpng`, `libjpeg` / `libjpeg-turbo`, `libwebp`, and `libwebpdemux`). No
+custom image decoders are used.
+
+### Named presets
+
+| Preset | Fit mode | Max dimensions | Output format | MIME type | Quality | Behavior |
+| --- | --- | --- | --- | --- | --- | --- |
+| `thumb` | `crop` | `160x160` | `webp` | `image/webp` | `80` | Direct focal-point crop box up to `160x160` without upscaling. |
+| `card` | `cover` | `640x360` | `jpeg` | `image/jpeg` | `82` | Largest `16:9` focal-point crop scaled to fit within `640x360` without upscaling. |
+| `hero` | `contain` | `1280x720` | `png` | `image/png` | `90` | Aspect-preserving fit inside `1280x720` without cropping or upscaling. |
+
+All presets are bounded to at most `4096x4096` pixels and quality `1..100`.
+
+### Decode limits, orientation, and metadata stripping
+
+- **Pre-allocation decode limits**: before allocating any full RGBA pixel
+  buffer, native headers are checked against max source width `8192`, max
+  source height `8192`, and max total pixels `32,000,000` (32 megapixels).
+  Images exceeding either limit are rejected with `422 unprocessable_entity`.
+- **EXIF orientation**: EXIF orientation tags (`1..8`) from JPEG `APP1`, PNG
+  `eXIf`, and WebP `EXIF` metadata are applied automatically **before**
+  focal-point cropping and dimension resolution.
+- **Metadata stripping**: derivatives are re-encoded cleanly from pixel buffers
+  with zero EXIF, XMP, IPTC, GPS, ICC profile, or text comment chunks.
+
+### Disk caching and singleflight deduplication
+
+- Derivatives are cached immutably under
+  `<SANGUINE_MEDIA_DIR>/variants/<space_id>/<asset_id>/v<version>-<focal_hash>/<preset>.<ext>`.
+- Writes stream to `<SANGUINE_MEDIA_DIR>/.tmp/<uuid>.part`, call `fsync`, and
+  publish via atomic `rename` so concurrent readers never observe partial files.
+- Updating `focal_x`, `focal_y`, or incrementing the asset `version` produces a
+  new cache key naturally without mutating prior files.
+- An in-process `std.sync.SingleFlight` coordinator (shared across the HTTP
+  server's bounded worker pool) coalesces concurrent cache-miss requests for
+  the same `(space_id, asset_id, version, focal_hash, preset)` so decode and
+  encode execute once per miss.
+- Every variant metadata and byte request re-checks the caller's current
+  `media` permission on the source asset's folder before reading or generating
+  any bytes. Missing, cross-Space, and unauthorized asset IDs return an
+  identical `404 not_found` with zero image bytes.
 
 Every folder creation, asset upload, metadata update, move, and archive records
 an immutable `audit_events` row (`folder.create`, `asset.create`,
@@ -134,13 +191,18 @@ blood check
 blood lint
 blood build -o ./sanguine
 python3 -B tests/test_media.py
+python3 -B tests/test_variants.py
 (cd mcp && npm test)
 ```
 
 ## Limitations
 
-- Blobs are stored on the local filesystem without encryption at rest; run
-  Sanguine behind a trusted TLS terminator and restrict OS permissions on
-  `SANGUINE_MEDIA_DIR`.
-- Image variants, EXIF stripping, and focal-point crops are out of scope for
-  base asset management and are handled by a dedicated variant pipeline.
+- Blobs and cached variants are stored on the local filesystem without
+  encryption at rest; run Sanguine behind a trusted TLS terminator and restrict
+  OS permissions on `SANGUINE_MEDIA_DIR`.
+- Cached variant files under `<SANGUINE_MEDIA_DIR>/variants/` are immutable by
+  version and focal hash; offline garbage collection of superseded variant
+  files is left to operator maintenance or a future background sweep job.
+- Building on macOS links `libpng`, `libjpeg`, `libwebp`, and `libwebpdemux`
+  from Homebrew (`/opt/homebrew`); Linux builds link the corresponding
+  system libraries (`libpng-dev`, `libjpeg-dev`, `libwebp-dev`).
