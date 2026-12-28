@@ -5,7 +5,7 @@ priv enum Fault {
     BadRequest, InvalidUtf8, MalformedJson, UnexpectedBody, OriginDenied,
     NotFound, MethodNotAllowed, Timeout, TooLarge, TargetTooLong,
     UnsupportedMedia, ExpectationFailed, HeadersTooLarge, Internal,
-    NotImplemented, UnsupportedVersion,
+    NotImplemented, UnsupportedVersion, Unauthorized, Limited, Forbidden,
 }
 
 @derive(std.Json)
@@ -25,6 +25,9 @@ priv fn problem(fault: Fault, path: str = "") -> http.Response {
         .InvalidUtf8 => (400, "invalid_utf8"),
         .MalformedJson => (400, "malformed_json"),
         .UnexpectedBody => (400, "unexpected_body"),
+        .Unauthorized => (401, "unauthorized"),
+        .Forbidden => (403, "forbidden"),
+        .Limited => (429, "rate_limited"),
         .OriginDenied => (403, "origin_denied"),
         .NotFound => (404, "not_found"),
         .MethodNotAllowed => (405, "method_not_allowed"),
@@ -67,10 +70,66 @@ priv struct Health {
 }
 
 priv const HEALTH: u32 = 1
+priv const ME: u32 = 2
 
-priv layer Api: http.App {
+// Reject ambiguous credentials even if the first header alone would authenticate.
+priv fn bearer(req: http.Request) -> Option<str> {
+    let rx = req.rx.view_of()
+    let first = http.header(rx, req.head, "Authorization") ?? return .None
+    let after = first.off + first.len
+    let lines = req.head.headers
+    let rest = std.bytes.Span { off: after, len: lines.off + lines.len - after }
+    if (try http.header_in(rx, rest, "Authorization")).is_ok() { return .None }
+    let value = req.header("Authorization")?
+    let sep = value.find(" ") ?? return .None
+    if !value[0..sep].eq_ignore_ascii_case("Bearer") { return .None }
+    let start = sep + 1
+    while start < value.len() && value.byte(start) == 32 { start += 1 }
+    .Some(value[start..value.len()].clone())
+}
+
+// Scope is an upper bound. Management actions still require policy checks.
+priv fn in_scope(scope: str, route: u32) -> bool {
+    scope == "manage" || (scope == "identity" && route == ME)
+}
+
+priv fn authorize(path: str, req: http.Request, failures: ratelimit.AtomicLimiter) -> sanguine.identity.Identity
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } fails { Fault } {
+    let now = std.sys.Clock.now()
+    if failures.available_tokens(now) == 0 { fail .Limited }
+    let actor = sanguine.identity.authenticate(path, bearer(req) ?? "") catch {
+        sanguine.identity.Error.Unavailable => {
+            let _ = failures.allow(now)
+            fail .Unauthorized
+        },
+        _ => fail .Internal,
+    }
+    if !in_scope(actor.scope, req.route_id) { fail .Forbidden }
+    actor
+}
+
+priv fn management(req: http.Request, path: str, failures: ratelimit.AtomicLimiter) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } {
+    let actor = authorize(path, req, failures) catch {
+        Fault.Limited => return problem(.Limited).with_header("Retry-After", "5"),
+        Fault.Unauthorized => return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer"),
+        fault => return problem(fault),
+    }
+    match req.route_id {
+        ME => http.Response.json(200, actor),
+        _ => problem(.NotFound),
+    }
+}
+
+priv layer Api(path: str): http.App needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } {
+    // All clients reach one serial loopback listener. Ignore spoofable forwarding headers.
+    let failures: ratelimit.AtomicLimiter = ratelimit.AtomicLimiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_minute(12), burst: 8,
+    })
+
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
+        builder.add(.Get, "/v1/manage/me", ME)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -82,13 +141,11 @@ priv layer Api: http.App {
         if body.len() > 0 {
             if !json_type(req.header("Content-Type") ?? "") { return problem(.UnsupportedMedia) }
             validate_json(body) catch { fault => return problem(fault) }
+            return problem(.UnexpectedBody)
         }
         match req.route_id {
-            HEALTH => {
-                if body.len() > 0 { return problem(.UnexpectedBody) }
-                http.Response.json(200, Health { status: "ok" })
-            },
-            _ => problem(.Internal),
+            HEALTH => http.Response.json(200, Health { status: "ok" }),
+            _ => management(req, path, failures),
         }
     }
 }

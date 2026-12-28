@@ -76,7 +76,7 @@ test "unknown command and unexpected operand are usage errors" {
 }
 
 priv fn reject(name: str, values: Vec<str>)
-    needs { storage.SQLite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { storage.SQLite, identity.Digest, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.Malformed } {
     for value in values {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
@@ -127,7 +127,7 @@ test "invalid UTF-8 cannot silently select a default database" {
 }
 
 test "status never creates a file and both commands use the configured path" {
-    provide { std.sys.Host, storage.SQLite } {
+    provide { std.sys.Host, storage.SQLite, identity.Digest } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("space name.sqlite3")?
@@ -153,7 +153,7 @@ test "status never creates a file and both commands use the configured path" {
 }
 
 test "both database commands report a future schema on stderr" {
-    provide { std.sys.Host, storage.SQLite } {
+    provide { std.sys.Host, storage.SQLite, identity.Digest } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("future.sqlite3")?

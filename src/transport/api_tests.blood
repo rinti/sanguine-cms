@@ -1,7 +1,7 @@
 namespace sanguine.transport
 
 test "health is registered only for reads" {
-    provide { Api } {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, Api("") } {
         assert http.call(.Get, "/v1/health").status == 200
         assert http.call(.Post, "/v1/health").status == 405
         assert http.call(.Get, "/health").status == 404
@@ -26,4 +26,24 @@ test "error fields are JSON pointers" {
         return
     }
     assert std.json.decode<Failure>(body)?.error.path == "/parts/0/title"
+}
+
+test "missing credentials exhaust the shared failure budget and recover with monotonic time" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, Api("") } {
+        for _ in 0..8 {
+            assert http.call(.Get, "/v1/manage/me").status == 401
+        }
+        assert http.call(.Get, "/v1/manage/me").status == 429
+        assert http.call(.Get, "/v1/health").status == 200
+        std.sys.Clock.TestControl.advance(std.time.millis(5000))
+        assert http.call(.Get, "/v1/manage/me").status == 401
+    }
+}
+
+test "identity scope permits only the current principal route" {
+    assert in_scope("identity", ME)
+    assert !in_scope("identity", ME + 1)
+    assert in_scope("manage", ME)
+    assert in_scope("manage", ME + 1)
+    assert !in_scope("unknown", ME)
 }

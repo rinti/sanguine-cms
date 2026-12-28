@@ -2,10 +2,10 @@ namespace sanguine
 
 priv const VERSION: str = "0.1.0"
 
-priv layer Services = { storage.SQLite, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+priv layer Services = { storage.SQLite, identity.Digest, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
 
 /// Sanguine headless CMS
-@derive(Copy, cli.Command)
+@derive(cli.Command)
 @cli.Command(
     name: "sanguine",
     after_help: "Environment: SANGUINE_DB_PATH, SANGUINE_LISTEN, SANGUINE_MAX_BODY_BYTES, SANGUINE_REQUEST_TIMEOUT_MS",
@@ -19,6 +19,8 @@ priv enum Command {
     Migrate,
     /// Inspect the existing SQLite schema without changing it.
     Status,
+    /// Provision local principals and manage Space credentials.
+    Identity(AccessCommand),
     /// Show command usage.
     Help,
     /// Print the Sanguine version.
@@ -51,7 +53,7 @@ priv fn database(path: str, upgrade: bool) -> u8 needs { storage.SQLite, std.sys
 }
 
 priv fn execute(command: Command) -> u8
-    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, identity.Digest, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     match command {
         .Help => {
@@ -59,13 +61,14 @@ priv fn execute(command: Command) -> u8
             std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Long))?
         },
         .Version => std.sys.Stdio.write_out("$VERSION\n")?,
-        .Config | .Serve | .Migrate | .Status => {
+        .Config | .Serve | .Migrate | .Status | .Identity(_) => {
             let cfg = config.load() catch {
                 config.Invalid { message } => {
                     std.sys.Stdio.eprintln("sanguine: $message")
                     return 2
                 },
             }
+            if command is .Identity(action) { return administer(cfg.db_path, action)? }
             if command is .Serve { return transport.serve(cfg) }
             if !(command is .Config) {
                 return database(cfg.db_path, command is .Migrate)?
@@ -82,7 +85,7 @@ priv fn execute(command: Command) -> u8
 }
 
 priv fn run() -> u8
-    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, identity.Digest, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     cli.run_as<Command>("sanguine", VERSION, execute)?
 }

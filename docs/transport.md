@@ -16,8 +16,9 @@ curl --noproxy '*' -i http://127.0.0.1:9090/v1/health
 Expect HTTP 200, `Content-Type: application/json`, a fresh `X-Request-ID` and
 `{"status":"ok"}`. Stop with Ctrl-C. This public liveness check requires no
 credentials, opens no database and makes no assertion about migrations or
-storage availability. HEAD returns the same headers without a body. There
-are no management, delivery or preview routes yet.
+storage availability. HEAD returns the same headers without a body. See the [identity guide](identity.md)
+for the authenticated GET and HEAD route at `/v1/manage/me`.
+There are no delivery or preview routes yet.
 
 ## Limits and access
 
@@ -40,8 +41,8 @@ and this service uses cleartext loopback sockets.
   application code.
 - For matched routes, nonempty bodies require `application/json` with
   optional UTF-8 charset and exactly one UTF-8 JSON value. Content-Encoding
-  is unsupported. Health accepts no body, so valid JSON also produces a
-  client error on that route.
+  is unsupported. Health and current identity accept no body, so valid JSON also
+  produces a client error on those routes.
 - The service generates a UUID v4 for each request and ignores client
   request IDs. Correlate the response header with stderr. The request
   log records only the generated ID and selected response status.
@@ -58,17 +59,22 @@ inside a field name.
 | Status | Typical cause |
 | --- | --- |
 | 400 | Bad framing, invalid UTF-8, malformed JSON or unexpected body |
-| 403 | Origin header present |
+| 401 | Missing or rejected bearer credential |
+| 403 | Origin header present or insufficient credential scope |
 | 404 | Unknown route |
 | 405 | Known method unavailable on this route. Check the Allow header. |
 | 408 | Incomplete request by the deadline |
 | 413 | Body or chunked wire limit exceeded |
 | 415 | Unsupported media type, charset or encoding |
+| 429 | Authentication throttled. Retry after the indicated delay. |
+| 500 | Internal failure, including unavailable identity storage |
 
 Register each method and pattern with a unique ID in `Api.routes` in
 [src/transport/api.blood](../src/transport/api.blood). The router compiles
-before binding. Dispatch on the ID in `Api.handle`, enforce permissions
-before touching domain data, and update the contract and tests together.
+before binding. The public health route is explicit. Other registered routes
+default to `management`, which authenticates and checks credential scope.
+Add management handlers there, enforce Space and action permissions before
+touching domain data, and update the contract and tests together.
 Keep transport refusals and handler errors on the same JSON mapping.
 
 ## Verification

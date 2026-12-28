@@ -137,3 +137,30 @@ test "upgrade an existing migration 1 store with entry tables and intact history
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "version 2 spaces survive identity migration without automatic accounts" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v2.sqlite3")?
+        let before = {
+            let old = connect(path, READ_WRITE + CREATE)?
+            defer Connection.close(move old)
+            let _ = apply(mut old, migrations().slice(0, 2))?
+            sanguine.entries.create_space(mut old, "en", "index", sanguine.entries.Draft {
+                slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}",
+            })?
+        }
+        assert status(path)?.version == 2
+        assert (try open_and_close(path)) is .Err(.MigrationRequired(_))
+        let after = migrate(path)?
+        assert after.version >= 3
+        assert migrate(path)? == after
+        let db = Connection.open(path, .ReadOnly)?
+        defer Connection.close(move db)
+        assert sanguine.entries.read(mut db, before.key)? == before
+        assert db.query("SELECT 1 FROM principals", [])?.is_empty()
+        assert db.query("SELECT 1 FROM credentials", [])?.is_empty()
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

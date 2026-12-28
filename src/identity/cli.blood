@@ -1,0 +1,81 @@
+namespace sanguine
+
+@derive(cli.Command)
+priv enum AccessCommand {
+    /// Bootstrap a Space and print its ID.
+    CreateSpace { locale: str },
+    /// Add a user or service and print its principal ID.
+    Provision { space: str, kind: str, name: str },
+    /// Issue an identity or manage token. TTL is in seconds.
+    Issue { space: str, principal: str, scope: str, ttl: u64 },
+    /// Replace an active credential, retaining scope. TTL is in seconds.
+    Rotate { space: str, credential: str, ttl: u64 },
+    /// Permanently revoke a credential by ID.
+    Revoke { space: str, credential: str },
+    /// Permanently disable a principal and all its credentials.
+    Disable { space: str, principal: str },
+}
+
+priv fn apply_access(mut db: storage.Connection, action: AccessCommand) -> str
+    needs { storage.SQLite, identity.Digest, std.sys.Clock, std.sys.Random }
+    fails { storage.Error, identity.Error, entries.Error } {
+    match action {
+        .CreateSpace { locale } => {
+            let draft = entries.Draft {
+                slug: "", author_id: "local", created_ms: identity.now_ms(), schema_version: 1, content: "{}",
+            }
+            let root = entries.create_space(mut db, locale, "index", draft) catch {
+                entries.Error.InvalidDraft => fail identity.Error.Invalid,
+                _ => ?,
+            }
+            root.key.space_id.clone()
+        },
+        .Provision { space, kind, name } => identity.provision(mut db, space, kind, name)?,
+        .Issue { space, principal, scope, ttl } => std.json.encode(identity.issue(mut db, space, principal, scope, ttl)?),
+        .Rotate { space, credential, ttl } => std.json.encode(identity.rotate(mut db, space, credential, ttl)?),
+        .Revoke { space, credential } => {
+            identity.revoke(mut db, space, credential)?
+            "revoked"
+        },
+        .Disable { space, principal } => {
+            identity.disable(mut db, space, principal)?
+            "disabled"
+        },
+    }
+}
+
+priv fn administer(path: str, action: AccessCommand) -> u8
+    needs { storage.SQLite, identity.Digest, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let db = storage.Connection.open(path, .ReadWrite) catch {
+        error => {
+            std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+            return 1
+        },
+    }
+    defer storage.Connection.close(move db)
+    let output = apply_access(mut db, action) catch {
+        identity.Error.Invalid => {
+            std.sys.Stdio.eprintln("sanguine: check locale, name, kind (user/service), scope (identity/manage) and TTL (1..31536000 seconds)")
+            return 2
+        },
+        identity.Error.Unavailable => {
+            std.sys.Stdio.eprintln("sanguine: principal or credential unavailable in this Space")
+            return 1
+        },
+        identity.Error.Platform => {
+            std.sys.Stdio.eprintln("sanguine: platform credential operation failed")
+            return 1
+        },
+        storage.Error.Constraint => {
+            std.sys.Stdio.eprintln("sanguine: check Space and unique principal name")
+            return 1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("sanguine: database or Space creation failed")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$output\n")?
+    0
+}

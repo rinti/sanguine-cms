@@ -3,6 +3,54 @@
   "info": {"title": "Sanguine HTTP API", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8080"}],
   "paths": {
+    "/v1/manage/me": {
+      "get": {
+        "operationId": "currentIdentity",
+        "summary": "Read the principal and Space of the bearer credential",
+        "security": [{"bearer": []}],
+        "responses": {
+          "200": {
+            "description": "Authenticated identity, excluding token and digest",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Identity"}}}
+          },
+          "401": {
+            "description": "Missing, malformed or inactive bearer credential",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "WWW-Authenticate": {"required": true, "schema": {"const": "Bearer"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error"},
+          "429": {
+            "description": "Authentication failure budget exhausted",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "Retry-After": {"required": true, "schema": {"type": "integer", "const": 5}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}}}
+          },
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "currentIdentityHeaders",
+        "summary": "Check the credential without a response body",
+        "security": [{"bearer": []}],
+        "responses": {
+          "200": {
+            "description": "Authenticated",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}
+          },
+          "default": {
+            "description": "Same status and headers as GET without a response body",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}
+          }
+        }
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "health",
@@ -52,6 +100,9 @@
     }
   },
   "components": {
+    "securitySchemes": {
+      "bearer": {"type": "http", "scheme": "bearer", "bearerFormat": "opaque"}
+    },
     "headers": {
       "RequestId": {
         "required": true,
@@ -72,6 +123,20 @@
       }
     },
     "schemas": {
+      "Identity": {
+        "type": "object",
+        "required": ["space_id", "principal_id", "kind", "name", "credential_id", "scope", "expires_ms"],
+        "additionalProperties": false,
+        "properties": {
+          "space_id": {"type": "string"},
+          "principal_id": {"type": "string", "format": "uuid"},
+          "kind": {"enum": ["user", "service"]},
+          "name": {"type": "string"},
+          "credential_id": {"type": "string", "format": "uuid"},
+          "scope": {"enum": ["identity", "manage"]},
+          "expires_ms": {"type": "integer", "format": "int64", "description": "Exclusive Unix expiry in milliseconds"}
+        }
+      },
       "Failure": {
         "type": "object",
         "required": ["error"],
@@ -89,6 +154,8 @@
                   "invalid_utf8": 400,
                   "malformed_json": 400,
                   "unexpected_body": 400,
+                  "unauthorized": 401,
+                  "forbidden": 403,
                   "origin_denied": 403,
                   "not_found": 404,
                   "method_not_allowed": 405,
@@ -97,6 +164,7 @@
                   "target_too_long": 414,
                   "unsupported_media_type": 415,
                   "expectation_failed": 417,
+                  "rate_limited": 429,
                   "headers_too_large": 431,
                   "internal_error": 500,
                   "not_implemented": 501,

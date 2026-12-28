@@ -14,8 +14,9 @@ on arm64 with Apple Clang 21.0.0.
 
 The native build uses system SQLite 3 with JSON support and requires `sqlite3.h`
 (included in the tested macOS SDK, or install `libsqlite3-dev` on Debian).
-From the repository root, run `blood pkg fetch` once with network access to
-cache the HTTP dependencies pinned in `package.lock`. Keep that cache for
+The credential binding uses CommonCrypto on macOS and OpenSSL libcrypto
+on Linux (install `libssl-dev` on Debian). From the repository root, run `blood pkg fetch` once with network access to
+cache the HTTP and rate limiting packages pinned in `package.lock`. Keep that cache for
 offline builds. If the default cache becomes read-only, set `BLOOD_PKG_CACHE`
 to the populated package directory explicitly. The following commands then run
 offline.
@@ -76,7 +77,7 @@ subshell.
 `migrate` creates a missing file and applies all pending migrations in one
 transaction. Repeating it on a current database leaves the history unchanged.
 `status` opens an existing file read-only. Both print the installed and latest
-versions, for example `schema=2 latest=2 state=current`. An empty file reports
+versions, for example `schema=3 latest=3 state=current`. An empty file reports
 `state=pending`. A missing file on `status`, an inconsistent history, a newer
 schema or a database error produces a diagnostic on stderr and exit code 1.
 
@@ -101,6 +102,11 @@ so limit result sets in SQL.
 Migration 2 adds the Entry tree, immutable revision history and public path
 reservations. See the [Entry guide](docs/entries.md) for the domain API,
 transaction boundaries and a runnable in-memory example.
+
+## Editor and service credentials
+
+Migration 3 adds Space principals and credentials. See the [identity guide](docs/identity.md)
+for local setup, rotation, revocation and authenticated requests to `/v1/manage/me`.
 
 ## Module boundaries
 

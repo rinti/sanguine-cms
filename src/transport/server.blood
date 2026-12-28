@@ -113,8 +113,8 @@ priv fn listen(router: http.Router, cfg: sanguine.config.Config)
 }
 
 pub fn serve(cfg: sanguine.config.Config) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    provide { Api } {
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { Api(cfg.db_path) } {
         let router = http.compile_app() catch {
             _ => {
                 std.sys.Stdio.eprintln("sanguine: invalid route configuration")
