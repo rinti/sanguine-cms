@@ -34,6 +34,7 @@ blood build -o ./sanguine
 ```
 
 Use `./sanguine serve` to start the [loopback JSON API](docs/transport.md).
+See the [browser admin guide](docs/admin.md) to sign in at `/admin/`.
 
 ## Configuration
 

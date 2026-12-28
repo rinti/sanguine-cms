@@ -3,3 +3,8 @@
 /sanguine
 *.sqlite3
 *.sqlite3-*
+/admin/node_modules/
+/admin/dist/
+/admin/test-results/
+/admin/playwright-report/
+/admin/.env*

@@ -4,6 +4,7 @@ Start with the [build and configuration instructions](../README.md). Run command
 
 - [Loopback JSON API](transport.md) covers health, request limits, errors and real HTTP tests. See the [OpenAPI contract](openapi.json).
 - [Editor and service credentials](identity.md) covers local provisioning, bearer authentication and revocation.
+- [Browser admin](admin.md) covers local sign-in, session lifetime, static hosting and Playwright checks.
 - [Check a local installation](local-check.md) covers configuration and a disposable SQLite database.
 - [Storage and migrations](../README.md#sqlite) describes the storage boundary. The database commands are documented in the root README.
 - [Spaces, Entries and revisions](entries.md) covers the domain API, conflict handling and public path reservations.
