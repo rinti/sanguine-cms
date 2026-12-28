@@ -1,0 +1,129 @@
+namespace sanguine.transport
+
+priv fn refusal(status: u16) -> Fault {
+    match status {
+        413 => .TooLarge,
+        414 => .TargetTooLong,
+        417 => .ExpectationFailed,
+        431 => .HeadersTooLarge,
+        501 => .NotImplemented,
+        505 => .UnsupportedVersion,
+        _ => .BadRequest,
+    }
+}
+
+priv fn receive(mut peer: http.Socket, mut buffer: std.bytes.Bytes, limit: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    if std.sys.Clock.now() >= deadline { fail .Timeout }
+    let count = peer.read(mut buffer, limit, deadline) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail .Timeout,
+        _ => fail .BadRequest,
+    }
+    if count == 0 { fail .BadRequest }
+}
+
+priv fn chunks(mut peer: http.Socket, mut rx: std.bytes.Bytes, start: u64, limit: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    // Keep the head in rx. Bound framing overhead independently of decoded bytes.
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(rx.view_of()[start..rx.len()])
+    rx.truncate(start)
+    let decoder = http.ChunkedDecoder.new()
+    let remaining = 2 * limit + http.MAX_HEAD
+    loop {
+        let used = decoder.feed_bounded(wire.view_of(), mut rx, start + limit) catch {
+            http.BodyTooLarge { .. } => fail .TooLarge,
+            _ => fail .BadRequest,
+        }
+        if used > remaining { fail .TooLarge }
+        if decoder.is_done() { return }
+        remaining -= used
+        if remaining == 0 { fail .TooLarge }
+        wire.clear()
+        receive(mut peer, mut wire, remaining, deadline)?
+    }
+}
+
+priv fn read_request(mut peer: http.Socket, limit: u64, deadline: u64, mut mode: http.BodyMode) -> http.Request
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    let rx = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    loop {
+        receive(mut peer, mut rx, http.MAX_HEAD, deadline)?
+        match http.next_head(rx.view_of(), mut scan) {
+            .More => continue,
+            .Refused { status, .. } => fail refusal(status),
+            .Whole { head, end } => {
+                if head.method is .Head { mode = .HeadOnly }
+                if head.content_length > limit { fail .TooLarge }
+                if (try http.header(rx.view_of(), head, "Origin")).is_ok() { fail .OriginDenied }
+                if (try http.header(rx.view_of(), head, "Content-Encoding")).is_ok() { fail .UnsupportedMedia }
+                if head.expect_continue {
+                    peer.write_all("HTTP/1.1 100 Continue\r\n\r\n", deadline) catch { _ => fail .BadRequest }
+                }
+                if head.chunked {
+                    chunks(mut peer, mut rx, end, limit, deadline)?
+                } else {
+                    let total = end + head.content_length
+                    while rx.len() < total {
+                        receive(mut peer, mut rx, total - rx.len(), deadline)?
+                    }
+                    rx.truncate(total)
+                }
+                let span = std.bytes.Span { off: end.to_u32(), len: (rx.len() - end).to_u32() }
+                return http.Request { head, body_span: span, rx }
+            },
+        }
+    }
+}
+
+priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.config.Config, id: str)
+    needs { http.App, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let budget = cfg.request_timeout_ms * 1000000
+    let deadline = std.sys.Clock.now() + budget
+    let mode = http.BodyMode.Full
+    let reply = try {
+        let request = read_request(mut peer, cfg.max_body_bytes, deadline, mut mode)?
+        http.dispatch(router, mut request)
+    } catch {
+        fault => problem(fault),
+    }
+    let status = reply.status
+    let response = reply.with_header("X-Request-ID", id)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+    let tx = std.bytes.Bytes.new()
+    http.write_response(mut tx, move response, http.date_header(std.sys.Clock.wall()), true, mode)
+    std.sys.Stdio.eprintln("request_id=$id status=$status")
+    peer.write_all(tx.view_of(), std.sys.Clock.now() + budget) ?? ()
+}
+
+priv fn listen(router: http.Router, cfg: sanguine.config.Config)
+    needs { http.App, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno } {
+    let listener = std.sys.Net.listen(cfg.listen, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("listening http://${cfg.listen.text()}")
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        let peer = http.Socket.from_fd(move fd)?
+        defer http.Socket.close(move peer)
+        exchange(mut peer, router, cfg, std.Uuid.v4()?.text())
+    }
+}
+
+pub fn serve(cfg: sanguine.config.Config) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { Api } {
+        let router = http.compile_app() catch {
+            _ => {
+                std.sys.Stdio.eprintln("sanguine: invalid route configuration")
+                return 1
+            },
+        }
+        listen(router, cfg) catch {
+            _ => std.sys.Stdio.eprintln("sanguine: HTTP service failed on SANGUINE_LISTEN"),
+        }
+    }
+    1
+}

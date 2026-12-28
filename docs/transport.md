@@ -1,0 +1,90 @@
+# Loopback JSON API
+
+Build the [CLI](../README.md) and start it in a terminal.
+
+```sh
+SANGUINE_LISTEN=127.0.0.1:9090 SANGUINE_MAX_BODY_BYTES=4096 \
+  SANGUINE_REQUEST_TIMEOUT_MS=2000 ./sanguine serve
+```
+
+Wait for the listening address on stderr. In a second terminal, run the following command.
+
+```sh
+curl --noproxy '*' -i http://127.0.0.1:9090/v1/health
+```
+
+Expect HTTP 200, `Content-Type: application/json`, a fresh `X-Request-ID` and
+`{"status":"ok"}`. Stop with Ctrl-C. This public liveness check requires no
+credentials, opens no database and makes no assertion about migrations or
+storage availability. HEAD returns the same headers without a body. There
+are no management, delivery or preview routes yet.
+
+## Limits and access
+
+The [configuration table](../README.md#configuration) gives accepted ranges.
+The listener defaults to `127.0.0.1:8080` and also accepts IPv6 loopback.
+Invalid settings exit 2. Failure to bind or start exits 1. This is a serial
+HTTP/1.1 service with one request per connection. A slow client can delay
+the next client. Keep it behind a trusted TLS terminator. Blood is pre-alpha
+and this service uses cleartext loopback sockets.
+
+- Requests with an Origin header, including browser preflights, are denied.
+  Responses omit CORS grants and specify `Cache-Control: no-store`.
+- Request heads are limited to 8192 bytes and 32 fields. The decoded body
+  limit defaults to 1 MiB. A declared excess fails before reading the rest.
+  Chunked input is also capped at twice the configured body limit plus
+  8192 bytes on the wire, excluding the head.
+- The read deadline covers the entire head and body from the start of
+  request handling. The final write gets a separate budget of the same
+  length. Both default to 10 seconds. These deadlines do not interrupt
+  application code.
+- For matched routes, nonempty bodies require `application/json` with
+  optional UTF-8 charset and exactly one UTF-8 JSON value. Content-Encoding
+  is unsupported. Health accepts no body, so valid JSON also produces a
+  client error on that route.
+- The service generates a UUID v4 for each request and ignores client
+  request IDs. Correlate the response header with stderr. The request
+  log records only the generated ID and selected response status.
+
+## Failures and extension
+
+The [OpenAPI contract](openapi.json) maps error codes to HTTP statuses in
+`Failure.properties.error.properties.code.x-http-status`. For example, an
+unknown path returns 404 with `{"error":{"code":"not_found","path":""}}`.
+The path is a JSON Pointer into the body, such as `/parts/0/title`. Use the
+empty string for a request-wide error. Escape `~` as `~0` and `/` as `~1`
+inside a field name.
+
+| Status | Typical cause |
+| --- | --- |
+| 400 | Bad framing, invalid UTF-8, malformed JSON or unexpected body |
+| 403 | Origin header present |
+| 404 | Unknown route |
+| 405 | Known method unavailable on this route. Check the Allow header. |
+| 408 | Incomplete request by the deadline |
+| 413 | Body or chunked wire limit exceeded |
+| 415 | Unsupported media type, charset or encoding |
+
+Register each method and pattern with a unique ID in `Api.routes` in
+[src/transport/api.blood](../src/transport/api.blood). The router compiles
+before binding. Dispatch on the ID in `Api.handle`, enforce permissions
+before touching domain data, and update the contract and tests together.
+Keep transport refusals and handler errors on the same JSON mapping.
+
+## Verification
+
+Run the following after building. The integration suite needs Python 3.10+
+and permission to open IPv4 and IPv6 loopback sockets.
+
+```sh
+blood test src/transport/api_tests.blood
+python3 -B tests/test_transport.py -v
+```
+
+[The harness](../tests/local_http.py) starts the built CLI on a temporary
+port, captures output and stops the process on context exit. Use
+`with local_server() as server` from another test under `tests/`. Call
+`server.request("GET", "/v1/health")` for a reply with status, headers
+and a `json()` method. Use `server.raw(data)` for wire bytes. Override
+`SANGUINE_BINARY` to test a different build. Pass a disposable
+`database` path to reuse a fixture across restarts.

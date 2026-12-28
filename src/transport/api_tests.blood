@@ -1,0 +1,29 @@
+namespace sanguine.transport
+
+test "health is registered only for reads" {
+    provide { Api } {
+        assert http.call(.Get, "/v1/health").status == 200
+        assert http.call(.Post, "/v1/health").status == 405
+        assert http.call(.Get, "/health").status == 404
+    }
+}
+
+test "accept exactly one UTF-8 JSON document" {
+    validate_json(" \r\n [true, null, \"å\"] \t")?
+    for text in ["", " ", "{", "[]{}", "0 1", "null!"] {
+        assert (try validate_json(text)) is .Err(.MalformedJson)
+    }
+    assert (try validate_json([255])) is .Err(.InvalidUtf8)
+    assert json_type("Application/JSON; charset = \"UTF-8\"")
+    assert !json_type("application/jsonp")
+    assert !json_type("application/json; charset=latin1")
+}
+
+test "error fields are JSON pointers" {
+    let reply = problem(.BadRequest, "/parts/0/title")
+    let .Text(body) = reply.body else {
+        assert false
+        return
+    }
+    assert std.json.decode<Failure>(body)?.error.path == "/parts/0/title"
+}

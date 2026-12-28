@@ -54,6 +54,7 @@ test "help and version work even when config is invalid" {
             if arg == "--help" || arg == "-h" || arg == "help" {
                 assert output.contains("Usage: sanguine")
                 assert output.contains("config")
+                assert output.contains("serve")
             } else {
                 assert output == "0.1.0\n"
             }
@@ -64,7 +65,7 @@ test "help and version work even when config is invalid" {
 
 test "unknown command and unexpected operand are usage errors" {
     for arg in ["bogus", "config"] {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture, storage.SQLite } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, Services } {
             std.sys.Env.Test.push_arg(arg)
             if arg == "config" { std.sys.Env.Test.push_arg("extra") }
             assert run()? == 2
@@ -74,7 +75,9 @@ test "unknown command and unexpected operand are usage errors" {
     }
 }
 
-priv fn reject(name: str, values: Vec<str>) needs { storage.SQLite } fails { std.sys.IoError, std.Malformed } {
+priv fn reject(name: str, values: Vec<str>)
+    needs { storage.SQLite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
     for value in values {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             std.sys.Env.Test.set(name, value)
@@ -87,7 +90,7 @@ priv fn reject(name: str, values: Vec<str>) needs { storage.SQLite } fails { std
 }
 
 test "reject invalid ports, malformed and non-loopback addresses" {
-    provide { storage.SQLite } {
+    provide { Services } {
         reject("SANGUINE_LISTEN", [
             "", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "[::1]:65536",
             "127.0.0.1:-1", "127.0.0.1:abc", "127.0.0.1:65536", "127.0.0.1:80x",
@@ -97,7 +100,7 @@ test "reject invalid ports, malformed and non-loopback addresses" {
 }
 
 test "reject invalid database paths" {
-    provide { storage.SQLite } {
+    provide { Services } {
         reject("SANGUINE_DB_PATH", [
             "", "  ", ".", "..", "data/", "data/.", "data/..", "a\nb", "a\rb", "a\tb", ":memory:", "file:temp",
         ])?
@@ -105,7 +108,7 @@ test "reject invalid database paths" {
 }
 
 test "reject invalid body and timeout limits" {
-    provide { storage.SQLite } {
+    provide { Services } {
         for name in ["SANGUINE_MAX_BODY_BYTES", "SANGUINE_REQUEST_TIMEOUT_MS"] {
             reject(name, ["", "0", "-1", "+1", " 1", "1.5", "1s", "18446744073709551616"])?
         }
@@ -169,5 +172,14 @@ test "both database commands report a future schema on stderr" {
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("schema 9999 is newer")
             }
         }
+    }
+}
+
+test "serve rejects a public bind before opening a listener" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("serve")
+        std.sys.Env.Test.set("SANGUINE_LISTEN", "0.0.0.0:8080")
+        assert main()? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("SANGUINE_LISTEN")
     }
 }

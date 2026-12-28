@@ -14,8 +14,11 @@ on arm64 with Apple Clang 21.0.0.
 
 The native build uses system SQLite 3 with JSON support and requires `sqlite3.h`
 (included in the tested macOS SDK, or install `libsqlite3-dev` on Debian).
-With those prerequisites, the following commands run offline from the
-repository root.
+From the repository root, run `blood pkg fetch` once with network access to
+cache the HTTP dependencies pinned in `package.lock`. Keep that cache for
+offline builds. If the default cache becomes read-only, set `BLOOD_PKG_CACHE`
+to the populated package directory explicitly. The following commands then run
+offline.
 
 ```sh
 blood --version
@@ -28,6 +31,8 @@ blood build -o ./sanguine
 ./sanguine --help
 ./sanguine config
 ```
+
+Use `./sanguine serve` to start the [loopback JSON API](docs/transport.md).
 
 ## Configuration
 

@@ -2,6 +2,8 @@ namespace sanguine
 
 priv const VERSION: str = "0.1.0"
 
+priv layer Services = { storage.SQLite, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
 /// Sanguine headless CMS
 @derive(Copy, cli.Command)
 @cli.Command(
@@ -11,6 +13,8 @@ priv const VERSION: str = "0.1.0"
 priv enum Command {
     /// Validate and print database, listen and request settings.
     Config,
+    /// Serve the JSON API on the configured loopback address.
+    Serve,
     /// Create the database if needed and apply pending SQLite migrations.
     Migrate,
     /// Inspect the existing SQLite schema without changing it.
@@ -46,20 +50,23 @@ priv fn database(path: str, upgrade: bool) -> u8 needs { storage.SQLite, std.sys
     0
 }
 
-priv fn execute(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio, storage.SQLite } fails { std.sys.IoError } {
+priv fn execute(command: Command) -> u8
+    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
     match command {
         .Help => {
             let spec = cli.with_version(cli.describe<Command>("sanguine"), VERSION)
             std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Long))?
         },
         .Version => std.sys.Stdio.write_out("$VERSION\n")?,
-        .Config | .Migrate | .Status => {
+        .Config | .Serve | .Migrate | .Status => {
             let cfg = config.load() catch {
                 config.Invalid { message } => {
                     std.sys.Stdio.eprintln("sanguine: $message")
                     return 2
                 },
             }
+            if command is .Serve { return transport.serve(cfg) }
             if !(command is .Config) {
                 return database(cfg.db_path, command is .Migrate)?
             }
@@ -74,10 +81,12 @@ priv fn execute(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio, stor
     0
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, storage.SQLite } fails { std.sys.IoError } {
+priv fn run() -> u8
+    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
     cli.run_as<Command>("sanguine", VERSION, execute)?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    provide { storage.SQLite } { run()? }
+    provide { Services } { run()? }
 }

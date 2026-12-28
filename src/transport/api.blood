@@ -1,0 +1,94 @@
+namespace sanguine.transport
+
+@derive(Copy)
+priv enum Fault {
+    BadRequest, InvalidUtf8, MalformedJson, UnexpectedBody, OriginDenied,
+    NotFound, MethodNotAllowed, Timeout, TooLarge, TargetTooLong,
+    UnsupportedMedia, ExpectationFailed, HeadersTooLarge, Internal,
+    NotImplemented, UnsupportedVersion,
+}
+
+@derive(std.Json)
+priv struct Detail {
+    code: str,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct Failure {
+    error: Detail,
+}
+
+priv fn problem(fault: Fault, path: str = "") -> http.Response {
+    let (status, code): (u16, str) = match fault {
+        .BadRequest => (400, "bad_request"),
+        .InvalidUtf8 => (400, "invalid_utf8"),
+        .MalformedJson => (400, "malformed_json"),
+        .UnexpectedBody => (400, "unexpected_body"),
+        .OriginDenied => (403, "origin_denied"),
+        .NotFound => (404, "not_found"),
+        .MethodNotAllowed => (405, "method_not_allowed"),
+        .Timeout => (408, "request_timeout"),
+        .TooLarge => (413, "body_too_large"),
+        .TargetTooLong => (414, "target_too_long"),
+        .UnsupportedMedia => (415, "unsupported_media_type"),
+        .ExpectationFailed => (417, "expectation_failed"),
+        .HeadersTooLarge => (431, "headers_too_large"),
+        .Internal => (500, "internal_error"),
+        .NotImplemented => (501, "not_implemented"),
+        .UnsupportedVersion => (505, "unsupported_http_version"),
+    }
+    http.Response.json(status, Failure { error: Detail { code, path: path.clone() } })
+}
+
+priv fn json_type(value: str) -> bool {
+    let parts = std.text.ascii_lower_str(value).split(";")
+    if parts.is_empty() || parts[0].trim() != "application/json" { return false }
+    if parts.len() == 1 { return true }
+    if parts.len() != 2 { return false }
+    let param = parts[1].split("=")
+    if param.len() != 2 || param[0].trim() != "charset" { return false }
+    let charset = param[1].trim()
+    charset == "utf-8" || charset == "\"utf-8\""
+}
+
+priv fn validate_json(body: [u8]) fails { Fault } {
+    std.bytes.validate_utf8(body) catch { _ => fail .InvalidUtf8 }
+    let cursor = std.json.Cursor.new(body)
+    let doc = cursor.next_doc() catch { _ => fail .MalformedJson }
+    if doc.is_none() { fail .MalformedJson }
+    let extra = cursor.next_doc() catch { _ => fail .MalformedJson }
+    if extra.is_some() { fail .MalformedJson }
+}
+
+@derive(std.Json)
+priv struct Health {
+    status: str,
+}
+
+priv const HEALTH: u32 = 1
+
+priv layer Api: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Get, "/v1/health", HEALTH)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 405 {
+            return problem(.MethodNotAllowed).with_header("Allow", req.allow)
+        }
+        if req.match_status == 404 { return problem(.NotFound) }
+        let body = req.body_bytes()
+        if body.len() > 0 {
+            if !json_type(req.header("Content-Type") ?? "") { return problem(.UnsupportedMedia) }
+            validate_json(body) catch { fault => return problem(fault) }
+        }
+        match req.route_id {
+            HEALTH => {
+                if body.len() > 0 { return problem(.UnexpectedBody) }
+                http.Response.json(200, Health { status: "ok" })
+            },
+            _ => problem(.Internal),
+        }
+    }
+}
