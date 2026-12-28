@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Sanguine logo" width="260">
+</p>
+
 # sanguine-cms
 
 Sanguine is a headless CMS written in Blood. A Space contains Entries. A
