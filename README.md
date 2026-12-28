@@ -14,8 +14,10 @@ Blood installation, use `blood toolchain install 0.0.25` if that version is
 missing. Native builds need Clang 16 or newer. The tested host was macOS 27.0.1
 on arm64 with Apple Clang 21.0.0.
 
-Run these commands from the repository root. This bootstrap uses only the
-standard library and builds offline once the toolchain is installed.
+The native build links the system SQLite 3 library and requires `sqlite3.h`
+(included in the tested macOS SDK, or install `libsqlite3-dev` on Debian).
+With those prerequisites, the following commands run offline from the
+repository root.
 
 ```sh
 blood --version
@@ -51,13 +53,53 @@ Invalid configuration and unknown commands print a diagnostic to stderr and
 exit with status 2. `help` (`-h`, `--help`) and `version` (`-V`, `--version`)
 work independently of configuration.
 
+## SQLite
+
+Use an existing, writable parent directory for the database. For example,
+to try the commands in a fresh temporary directory, run the following in a
+subshell.
+
+```sh
+(
+  set -e
+  dir=$(mktemp -d)
+  export SANGUINE_DB_PATH="$dir/demo.sqlite3"
+  ./sanguine migrate
+  ./sanguine migrate
+  ./sanguine status
+)
+```
+
+`migrate` creates a missing file and applies all pending migrations in one
+transaction. Repeating it on a current database leaves the history unchanged.
+`status` opens an existing file read-only. Both print the installed and latest
+versions, for example `schema=1 latest=1 state=current`. An empty file reports
+`state=pending`. A missing file on `status`, an inconsistent history, a newer
+schema or a database error produces a diagnostic on stderr and exit code 1.
+
+Append consecutive versions to `src/storage/migrations.blood`, starting from
+the existing migration 1. Keep each statement separate and leave transaction
+control to the runner. It updates `schema_migrations` and SQLite's
+`user_version` alongside the changes. Application code uses
+`storage.Connection.open(path, .ReadWrite)` or `.ReadOnly`. Both require a
+current database.
+
+Every connection enforces foreign keys and waits up to 250 ms for a busy
+lock. Use `db.transaction` for related writes. It reserves the writer before
+the first read and rolls back on a propagated failure, including a failed
+commit. Retry a busy operation from the beginning. For edits based on earlier
+reads, include the expected version in the update and check the affected row
+count. Use trusted SQL with `?` parameters for data. The binding supports
+signed 64-bit integers, UTF-8 text and NULL. Queries materialize all rows,
+so limit result sets in SQL.
+
 ## Module boundaries
 
 `src/main.blood` handles commands, output and exit status. `src/config.blood`
 reads and validates settings once for the calling command. As the service grows,
 pass each module just the settings and capabilities it needs.
 
-| Planned module | Responsibility |
+| Module | Responsibility |
 | --- | --- |
 | Storage | Own SQLite connections, migrations, space-scoped queries and transactions. Persist changes and their events atomically. |
 | Domain | Enforce Space and Entry rules, permissions and revision transitions independently of HTTP and SQL. |

@@ -11,25 +11,57 @@ priv const VERSION: str = "0.1.0"
 priv enum Command {
     /// Validate and print database, listen and request settings.
     Config,
+    /// Create the database if needed and apply pending SQLite migrations.
+    Migrate,
+    /// Inspect the existing SQLite schema without changing it.
+    Status,
     /// Show command usage.
     Help,
     /// Print the Sanguine version.
     Version,
 }
 
-priv fn execute(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn diagnostic(error: storage.Error) -> str {
+    match error {
+        .UnknownSchema(n) => "database schema $n is newer than this binary supports",
+        .InvalidSchema => "unrecognized database or inconsistent migration history",
+        .MigrationRequired(_) => "database requires migration",
+        .Busy => "database is busy, retry the operation",
+        .SQLiteCode(14) => "cannot open database at SANGUINE_DB_PATH",
+        _ => "database operation failed ($error)",
+    }
+}
+
+priv fn database(path: str, upgrade: bool) -> u8 needs { storage.SQLite, std.sys.Stdio } fails { std.sys.IoError } {
+    let schema = try {
+        if upgrade { storage.migrate(path)? } else { storage.status(path)? }
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+            return 1
+        },
+    }
+    let state = if schema.version == schema.latest { "current" } else { "pending" }
+    std.sys.Stdio.write_out("schema=${schema.version} latest=${schema.latest} state=$state\n")?
+    0
+}
+
+priv fn execute(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio, storage.SQLite } fails { std.sys.IoError } {
     match command {
         .Help => {
             let spec = cli.with_version(cli.describe<Command>("sanguine"), VERSION)
             std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Long))?
         },
         .Version => std.sys.Stdio.write_out("$VERSION\n")?,
-        .Config => {
+        .Config | .Migrate | .Status => {
             let cfg = config.load() catch {
                 config.Invalid { message } => {
                     std.sys.Stdio.eprintln("sanguine: $message")
                     return 2
                 },
+            }
+            if !(command is .Config) {
+                return database(cfg.db_path, command is .Migrate)?
             }
             std.sys.Stdio.write_out(std.text.join([
                 "SANGUINE_DB_PATH=${cfg.db_path}",
@@ -42,10 +74,10 @@ priv fn execute(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio } fai
     0
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, storage.SQLite } fails { std.sys.IoError } {
     cli.run_as<Command>("sanguine", VERSION, execute)?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    run()?
+    provide { storage.SQLite } { run()? }
 }

@@ -4,4 +4,14 @@ Package {
     toolchain: "0.0.25"
     entry: "sanguine.main"
     caps: [.Env, .Stdio]
+    test_caps: [.Fs]
+    ffi: Ffi {
+        symbols: [
+            "sanguine_open", "sanguine_prepare", "sanguine_bind_text", "sanguine_copy_text",
+            "sqlite3_close_v2", "sqlite3_finalize", "sqlite3_step", "sqlite3_changes",
+            "sqlite3_bind_parameter_count", "sqlite3_bind_int64", "sqlite3_bind_null",
+            "sqlite3_column_count", "sqlite3_column_type", "sqlite3_column_int64", "sqlite3_column_bytes",
+        ]
+        common: Link { c_sources: ["src/storage/sqlite.c"], libs: ["sqlite3"] }
+    }
 }

@@ -1,0 +1,111 @@
+namespace sanguine.storage
+
+test "bound values round trip and failed multi-write rolls back" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let _ = migrate(path)?
+        let injected = "O'Brien 雪'); DROP TABLE sample; --"
+        {
+            let db = Connection.open(path, .ReadWrite)?
+            defer Connection.close(move db)
+            let _ = db.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, label TEXT)", [])?
+            assert db.execute("INSERT INTO sample VALUES (?, ?)", [.Integer(1), .Text(injected.clone())])? == 1
+            let result = try db.transaction { mut tx =>
+                let _ = tx.execute("INSERT INTO sample VALUES (?, ?)", [.Integer(2), .Null])?
+                let _ = tx.execute("INSERT INTO sample VALUES (?, ?)", [.Integer(1), .Text("")])?
+            }
+            assert result is .Err(.Constraint)
+        }
+
+        let reopened = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move reopened)
+        let rows = reopened.query("SELECT id, label FROM sample WHERE label = ?", [.Text(injected.clone())])?
+        assert rows.len() == 1
+        assert rows[0][1] == Value.Text(injected)
+        assert reopened.query("SELECT id FROM sample", [])?.len() == 1
+    }
+}
+
+test "exact parameter counts, one statement and typed text including embedded NUL" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = connect(dir.join("data.sqlite3")?, READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let values: Vec<Value> = [.Null, .Integer(-4000000000), .Text(""), .Text("a\0b")]
+        let rows = db.query("SELECT ?, ?, ?, ?", values)?
+        assert rows[0] == values
+        assert (try db.query("SELECT ?", [])) is .Err(.InvalidStatement)
+        assert (try db.query("SELECT 1", [.Null])) is .Err(.InvalidStatement)
+        assert (try db.query("SELECT 1; SELECT 2", [])) is .Err(_)
+        assert (try db.query("SELECT 1\0; SELECT 2", [])) is .Err(.InvalidStatement)
+        assert (try db.execute("SELECT 1", [])) is .Err(.InvalidStatement)
+        assert (try db.query("CREATE TABLE unexpected (id INTEGER)", [])) is .Err(.InvalidStatement)
+        assert db.query("SELECT name FROM sqlite_master", [])?.is_empty()
+        assert (try db.query("SELECT CAST(X'FF' AS TEXT)", [])) is .Err(.InvalidValue)
+    }
+}
+
+test "each connection enforces foreign keys and rolls back a failed commit" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let _ = migrate(path)?
+        let db = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move db)
+        let _ = db.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)", [])?
+        let _ = db.execute("CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)", [])?
+        assert (try db.execute("INSERT INTO child VALUES (?)", [.Integer(42)])) is .Err(.Constraint)
+        let second = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move second)
+        let result = try second.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO parent VALUES (?)", [.Integer(1)])?
+            let _ = tx.execute("INSERT INTO child VALUES (?)", [.Integer(42)])?
+        }
+        assert result is .Err(.Constraint)
+        assert second.query("SELECT id FROM parent", [])?.is_empty()
+        assert db.query("SELECT parent_id FROM child", [])?.is_empty()
+        second.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO parent VALUES (?)", [.Integer(42)])?
+            let _ = tx.execute("INSERT INTO child VALUES (?)", [.Integer(42)])?
+        }?
+        assert db.query("SELECT parent_id FROM child", [])?.len() == 1
+    }
+}
+
+@timeout(ms: 5000)
+test "competing writers time out, reject a stale update and retry without losing either increment" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let _ = migrate(path)?
+        let first = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move first)
+        let second = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move second)
+        let timeout = second.query("PRAGMA busy_timeout", [])?
+        assert timeout[0][0] == Value.Integer(BUSY_MS.to_i64())
+        let _ = first.execute("CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)", [])?
+        let _ = first.execute("INSERT INTO counter VALUES (1, 0)", [])?
+        let update = "UPDATE counter SET n = n + 1 WHERE id = ? AND n = ?"
+        let original = second.query("SELECT n FROM counter WHERE id = ?", [.Integer(1)])?
+        let stale: Vec<Value> = [.Integer(1), original[0][0].clone()]
+        let blocked = first.transaction { mut writer =>
+            let _ = writer.execute(update, stale)?
+            try second.transaction { mut other => other.execute(update, stale)? }
+        }?
+        assert blocked is .Err(.Busy)
+        assert second.execute(update, stale)? == 0
+        let changed = second.transaction { mut writer =>
+            let rows = writer.query("SELECT n FROM counter WHERE id = ?", [.Integer(1)])?
+            writer.execute(update, [.Integer(1), rows[0][0].clone()])?
+        }?
+        assert changed == 1
+        let final_rows = first.query("SELECT n FROM counter WHERE id = ?", [.Integer(1)])?
+        assert final_rows[0][0] == Value.Integer(2)
+    }
+}

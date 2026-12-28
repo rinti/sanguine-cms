@@ -64,7 +64,7 @@ test "help and version work even when config is invalid" {
 
 test "unknown command and unexpected operand are usage errors" {
     for arg in ["bogus", "config"] {
-        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, storage.SQLite } {
             std.sys.Env.Test.push_arg(arg)
             if arg == "config" { std.sys.Env.Test.push_arg("extra") }
             assert run()? == 2
@@ -74,7 +74,7 @@ test "unknown command and unexpected operand are usage errors" {
     }
 }
 
-priv fn reject(name: str, values: Vec<str>) fails { std.sys.IoError, std.Malformed } {
+priv fn reject(name: str, values: Vec<str>) needs { storage.SQLite } fails { std.sys.IoError, std.Malformed } {
     for value in values {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
             std.sys.Env.Test.set(name, value)
@@ -87,25 +87,31 @@ priv fn reject(name: str, values: Vec<str>) fails { std.sys.IoError, std.Malform
 }
 
 test "reject invalid ports, malformed and non-loopback addresses" {
-    reject("SANGUINE_LISTEN", [
-        "", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "[::1]:65536",
-        "127.0.0.1:-1", "127.0.0.1:abc", "127.0.0.1:65536", "127.0.0.1:80x",
-        "127.0.0.1:18446744073709551616", "0.0.0.0:80", "[::]:80", "example.org:80",
-    ])?
+    provide { storage.SQLite } {
+        reject("SANGUINE_LISTEN", [
+            "", "127.0.0.1", "127.0.0.1:", "127.0.0.1:0", "[::1]:65536",
+            "127.0.0.1:-1", "127.0.0.1:abc", "127.0.0.1:65536", "127.0.0.1:80x",
+            "127.0.0.1:18446744073709551616", "0.0.0.0:80", "[::]:80", "example.org:80",
+        ])?
+    }
 }
 
 test "reject invalid database paths" {
-    reject("SANGUINE_DB_PATH", [
-        "", "  ", ".", "..", "data/", "data/.", "data/..", "a\nb", "a\rb", "a\tb", ":memory:", "file:temp",
-    ])?
+    provide { storage.SQLite } {
+        reject("SANGUINE_DB_PATH", [
+            "", "  ", ".", "..", "data/", "data/.", "data/..", "a\nb", "a\rb", "a\tb", ":memory:", "file:temp",
+        ])?
+    }
 }
 
 test "reject invalid body and timeout limits" {
-    for name in ["SANGUINE_MAX_BODY_BYTES", "SANGUINE_REQUEST_TIMEOUT_MS"] {
-        reject(name, ["", "0", "-1", "+1", " 1", "1.5", "1s", "18446744073709551616"])?
+    provide { storage.SQLite } {
+        for name in ["SANGUINE_MAX_BODY_BYTES", "SANGUINE_REQUEST_TIMEOUT_MS"] {
+            reject(name, ["", "0", "-1", "+1", " 1", "1.5", "1s", "18446744073709551616"])?
+        }
+        reject("SANGUINE_MAX_BODY_BYTES", ["67108865"])?
+        reject("SANGUINE_REQUEST_TIMEOUT_MS", ["300001"])?
     }
-    reject("SANGUINE_MAX_BODY_BYTES", ["67108865"])?
-    reject("SANGUINE_REQUEST_TIMEOUT_MS", ["300001"])?
 }
 
 test "invalid UTF-8 cannot silently select a default database" {
@@ -114,5 +120,54 @@ test "invalid UTF-8 cannot silently select a default database" {
         std.sys.Env.Test.push_arg("config")
         assert main()? == 2
         assert std.sys.Stdio.Capture.stderr_text()?.contains("SANGUINE_DB_PATH")
+    }
+}
+
+test "status never creates a file and both commands use the configured path" {
+    provide { std.sys.Host, storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("space name.sqlite3")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+            std.sys.Env.Test.push_arg("status")
+            assert run()? == 1
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot open database")
+        }
+        assert !std.sys.Fs.exists(path)?
+        for command in ["migrate", "migrate", "status"] {
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                std.sys.Env.Test.push_arg(command)
+                assert run()? == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("state=current")
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            }
+        }
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "both database commands report a future schema on stderr" {
+    provide { std.sys.Host, storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("future.sqlite3")?
+        let _ = storage.migrate(path)?
+        {
+            let db = storage.Connection.open(path, .ReadWrite)?
+            defer storage.Connection.close(move db)
+            let _ = db.execute("PRAGMA user_version = 9999", [])?
+        }
+        for command in ["status", "migrate"] {
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                std.sys.Env.Test.push_arg(command)
+                assert run()? == 1
+                assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("schema 9999 is newer")
+            }
+        }
     }
 }

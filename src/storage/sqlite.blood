@@ -1,0 +1,161 @@
+namespace sanguine.storage
+
+@derive(Copy)
+@repr(C)
+pub struct Output { priv address: u64 }
+
+@derive(Copy)
+@repr(transparent)
+pub struct Handle { priv address: u64 }
+
+pub extern service SQLite {
+    fn open(path: std.ffi.CStr, flags: i32, timeout_ms: i32, mut out: Output) -> i32 = "sanguine_open"
+    fn close(db: Handle) -> i32 = "sqlite3_close_v2"
+    fn prepare(db: Handle, sql: std.ffi.CStr, mut out: Output) -> i32 = "sanguine_prepare"
+    fn finalize(stmt: Handle) -> i32 = "sqlite3_finalize"
+    fn step(stmt: Handle) -> i32 = "sqlite3_step"
+    fn changes(db: Handle) -> i32 = "sqlite3_changes"
+    fn parameters(stmt: Handle) -> i32 = "sqlite3_bind_parameter_count"
+    fn bind_int(stmt: Handle, index: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_text(stmt: Handle, index: i32, value: [u8]) -> i32 = "sanguine_bind_text"
+    fn bind_null(stmt: Handle, index: i32) -> i32 = "sqlite3_bind_null"
+    fn columns(stmt: Handle) -> i32 = "sqlite3_column_count"
+    fn kind(stmt: Handle, index: i32) -> i32 = "sqlite3_column_type"
+    fn integer(stmt: Handle, index: i32) -> i64 = "sqlite3_column_int64"
+    fn bytes(stmt: Handle, index: i32) -> i32 = "sqlite3_column_bytes"
+    fn copy_text(stmt: Handle, index: i32, mut dst: [u8]) -> i32 = "sanguine_copy_text"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Busy,
+    Constraint,
+    SQLiteCode(i32),
+    InvalidStatement,
+    InvalidValue,
+    UnknownSchema(i64),
+    InvalidSchema,
+    MigrationRequired(Status),
+}
+
+priv fn check(code: i32) fails { Error } {
+    match code {
+        0 => (),
+        5 | 6 => fail .Busy,
+        19 => fail .Constraint,
+        _ => fail .SQLiteCode(code),
+    }
+}
+
+pub linear struct Connection {
+    priv handle: Handle,
+}
+
+priv const READ_ONLY: i32 = 1
+priv const READ_WRITE: i32 = 2
+priv const CREATE: i32 = 4
+priv const BUSY_MS: i32 = 250
+
+priv fn connect(path: str, flags: i32) -> Connection needs { SQLite } fails { Error } {
+    let out = Output { address: 0 }
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .InvalidValue }
+        check(SQLite.open(name, flags, BUSY_MS, mut out))?
+    }
+    Connection { handle: Handle { address: out.address } }
+}
+
+pub fn Connection.close(move db: Connection) needs { SQLite } {
+    let Connection { handle } = move db
+    let _ = SQLite.close(handle)
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Null,
+    Integer(i64),
+    Text(str),
+}
+
+priv fn prepare(db: Connection, sql: str, params: Vec<Value>) -> Handle needs { SQLite } fails { Error } {
+    let out = Output { address: 0 }
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(sql) catch { std.Malformed { .. } => fail .InvalidStatement }
+        check(SQLite.prepare(db.handle, text, mut out))?
+    }
+    let stmt = Handle { address: out.address }
+    errdefer { let _ = SQLite.finalize(stmt) }
+    if SQLite.parameters(stmt).to_u64() != params.len() { fail .InvalidStatement }
+    for i in 0..params.len() {
+        let index = (i + 1).to_i32()
+        let code = match params[i] {
+            .Null => SQLite.bind_null(stmt, index),
+            .Integer(n) => SQLite.bind_int(stmt, index, n),
+            .Text(s) => SQLite.bind_text(stmt, index, s),
+        }
+        check(code)?
+    }
+    stmt
+}
+
+priv fn column(stmt: Handle, index: i32) -> Value needs { SQLite } fails { Error } {
+    match SQLite.kind(stmt, index) {
+        1 => .Integer(SQLite.integer(stmt, index)),
+        3 => {
+            let len = SQLite.bytes(stmt, index).to_u64()
+            let data = Vec.filled<u8>(len, 0)
+            let dst = data.items.slice_mut(0, len)
+            check(SQLite.copy_text(stmt, index, mut dst))?
+            .Text(data.to_str() catch { std.Malformed { .. } => fail .InvalidValue })
+        },
+        5 => .Null,
+        _ => fail .InvalidValue,
+    }
+}
+
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+
+/// Run one statement without result columns. The count is meaningful for DML only.
+pub fn Connection.execute(mut db: Connection, sql: str, params: Vec<Value>) -> i32 needs { SQLite } fails { Error } {
+    let stmt = prepare(db, sql, params)?
+    defer { let _ = SQLite.finalize(stmt) }
+    if SQLite.columns(stmt) != 0 { fail .InvalidStatement }
+    let code = SQLite.step(stmt)
+    if code != DONE { check(code)? }
+    SQLite.changes(db.handle)
+}
+
+/// Return owned values. Bound result sizes in the caller's SQL.
+pub fn Connection.query(mut db: Connection, sql: str, params: Vec<Value>) -> Vec<Vec<Value>> needs { SQLite } fails { Error } {
+    let stmt = prepare(db, sql, params)?
+    defer { let _ = SQLite.finalize(stmt) }
+    let count = SQLite.columns(stmt).to_u64()
+    if count == 0 { fail .InvalidStatement }
+    let rows: Vec<Vec<Value>> = []
+    loop {
+        let code = SQLite.step(stmt)
+        if code == DONE { break }
+        if code != ROW { check(code)? }
+        let row: Vec<Value> = []
+        for i in 0..count {
+            row.push(column(stmt, i.to_i32())?)
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+/// Reserve the writer before reading. Propagated failures, including failed commits,
+/// unwind the entire transaction.
+pub fn Connection.transaction<T>(mut db: Connection, work: (mut Connection) -> T fails E) -> T needs { SQLite } fails { Error, E } {
+    atomic(mut db, "BEGIN IMMEDIATE", work)?
+}
+
+priv fn atomic<T>(mut db: Connection, begin: str, work: (mut Connection) -> T fails E) -> T needs { SQLite } fails { Error, E } {
+    let _ = db.execute(begin, [])?
+    errdefer { let _ = try db.execute("ROLLBACK", []) }
+    let result = work(mut db)?
+    let _ = db.execute("COMMIT", [])?
+    result
+}

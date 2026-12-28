@@ -1,0 +1,116 @@
+namespace sanguine.storage
+
+test "migrate twice then reopen with the same numbered history" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let latest = migrations().len().to_i64()
+        assert latest >= 1
+        let expected = Status { version: latest, latest }
+        assert migrate(path)? == expected
+        assert migrate(path)? == expected
+        assert status(path)? == expected
+        let db = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move db)
+        let history = db.query("SELECT version FROM schema_migrations ORDER BY version", [])?
+        assert history.len() == latest.to_u64()
+        assert history[0][0] == Value.Integer(1)
+    }
+}
+
+test "failed upgrade rolls back all pending DDL, data and version changes on disk" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let before = migrate(path)?
+        let plan = migrations()
+        plan.push(Migration {
+            version: before.version + 1,
+            name: "fixture",
+            statements: ["CREATE TABLE fixture (id INTEGER PRIMARY KEY)", "INSERT INTO fixture VALUES (1)"],
+        })
+        plan.push(Migration {
+            version: before.version + 2,
+            name: "duplicate key",
+            statements: ["INSERT INTO fixture VALUES (1)"],
+        })
+        let db = Connection.open(path, .ReadWrite)?
+        let result = try apply(mut db, plan)
+        Connection.close(move db)
+        assert result is .Err(.Constraint)
+        assert status(path)? == before
+        let reopened = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move reopened)
+        assert reopened.query("SELECT name FROM sqlite_master WHERE name = ?", [.Text("fixture")])?.is_empty()
+    }
+}
+
+priv fn open_and_close(path: str) needs { SQLite } fails { Error } {
+    let db = Connection.open(path, .ReadWrite)?
+    Connection.close(move db)
+}
+
+test "all entry points reject future schemas without downgrading" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("future.sqlite3")?
+        let _ = migrate(path)?
+        let db = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move db)
+        let _ = db.execute("PRAGMA user_version = 9999", [])?
+        assert (try status(path)) is .Err(.UnknownSchema(9999))
+        assert (try migrate(path)) is .Err(.UnknownSchema(9999))
+        assert (try open_and_close(path)) is .Err(.UnknownSchema(9999))
+        let header = db.query("PRAGMA user_version", [])?
+        assert header[0][0] == Value.Integer(9999)
+    }
+}
+
+test "status reports pending on an empty file and application open requires migration" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("empty.sqlite3")?
+        let db = connect(path, READ_WRITE + CREATE)?
+        Connection.close(move db)
+        assert status(path)?.version == 0
+        assert (try open_and_close(path)) is .Err(.MigrationRequired(_))
+        let _ = migrate(path)?
+        open_and_close(path)?
+    }
+}
+
+test "refuse unrelated tables and inconsistent migration history" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let db = connect(path, READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = db.execute("CREATE TABLE unrelated (id INTEGER)", [])?
+        assert (try migrate(path)) is .Err(.InvalidSchema)
+        let _ = db.execute("DROP TABLE unrelated", [])?
+        let _ = migrate(path)?
+        let _ = db.execute("UPDATE schema_migrations SET name = ? WHERE version = ?", [.Text("other"), .Integer(1)])?
+        assert (try status(path)) is .Err(.InvalidSchema)
+        assert (try migrate(path)) is .Err(.InvalidSchema)
+        assert (try open_and_close(path)) is .Err(.InvalidSchema)
+    }
+}
+
+test "read-only open allows inspection but refuses writes" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("data.sqlite3")?
+        let before = migrate(path)?
+        let db = Connection.open(path, .ReadOnly)?
+        defer Connection.close(move db)
+        assert db.query("SELECT version FROM schema_migrations", [])?.len() == before.version.to_u64()
+        assert (try db.execute("DELETE FROM schema_migrations", [])) is .Err(.SQLiteCode(8))
+        assert status(path)? == before
+    }
+}

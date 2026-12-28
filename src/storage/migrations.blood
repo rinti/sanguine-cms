@@ -1,0 +1,99 @@
+namespace sanguine.storage
+
+priv struct Migration {
+    priv version: i64,
+    priv name: str,
+    priv statements: Vec<str>,
+}
+
+// Append only. One statement per element, with transaction control owned by migrate.
+priv fn migrations() -> Vec<Migration> {
+    [
+        Migration {
+            version: 1,
+            name: "migration history",
+            statements: [
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+            ],
+        },
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct Status {
+    pub version: i64,
+    pub latest: i64,
+}
+
+// Read the header and ledger in the same snapshot. A zero version can only
+// bootstrap an empty file, never adopt an unrelated database.
+priv fn inspect(mut db: Connection, plan: Vec<Migration>) -> Status needs { SQLite } fails { Error } {
+    let header = db.query("PRAGMA user_version", [])?
+    let .Integer(version) = header[0][0] else { fail .InvalidSchema }
+    let latest = plan.len().to_i64()
+    if version > latest { fail .UnknownSchema(version) }
+    if version < 0 { fail .InvalidSchema }
+    if version == 0 {
+        if !db.query("SELECT 1 FROM sqlite_master LIMIT 1", [])?.is_empty() {
+            fail .InvalidSchema
+        }
+    } else {
+        let history = db.query("SELECT version, name FROM schema_migrations ORDER BY version LIMIT ?", [.Integer(version + 1)])?
+        if history.len() != version.to_u64() { fail .InvalidSchema }
+        for i in 0..history.len() {
+            if history[i][0] != Value.Integer(plan[i].version) || history[i][1] != Value.Text(plan[i].name.clone()) {
+                fail .InvalidSchema
+            }
+        }
+    }
+    Status { version, latest }
+}
+
+priv fn apply(mut db: Connection, plan: Vec<Migration>) -> Status needs { SQLite } fails { Error } {
+    db.transaction { mut tx =>
+        let before = inspect(mut tx, plan)?
+        for i in 0..plan.len() {
+            let step = plan[i]
+            if step.version != (i + 1).to_i64() { fail Error.InvalidSchema }
+            if step.version <= before.version { continue }
+            for sql in step.statements {
+                let _ = tx.execute(sql, [])?
+            }
+            let _ = tx.execute("INSERT INTO schema_migrations (version, name) VALUES (?, ?)", [
+                .Integer(step.version), .Text(step.name.clone()),
+            ])?
+            // PRAGMA assignments cannot take parameters. Only a checked source integer is used.
+            let _ = tx.execute("PRAGMA user_version = ${step.version}", [])?
+        }
+        inspect(mut tx, plan)?
+    }?
+}
+
+pub fn migrate(path: str) -> Status needs { SQLite } fails { Error } {
+    let db = connect(path, READ_WRITE + CREATE)?
+    defer Connection.close(move db)
+    apply(mut db, migrations())?
+}
+
+@derive(Copy)
+pub enum Access { ReadOnly, ReadWrite }
+
+/// Application connections require a current schema even for read-only access.
+pub fn Connection.open(path: str, access: Access) -> Connection needs { SQLite } fails { Error } {
+    let flags = match access { .ReadOnly => READ_ONLY, .ReadWrite => READ_WRITE }
+    let db = connect(path, flags)?
+    errdefer Connection.close(move db)
+    let current = atomic(mut db, "BEGIN") { mut tx => inspect(mut tx, migrations())? }?
+    if current.version != current.latest { fail .MigrationRequired(current) }
+    move db
+}
+
+pub fn status(path: str) -> Status needs { SQLite } fails { Error } {
+    let db = Connection.open(path, .ReadOnly) catch {
+        Error.MigrationRequired(pending) => return pending,
+        _ => ?,
+    }
+    Connection.close(move db)
+    let latest = migrations().len().to_i64()
+    Status { version: latest, latest }
+}
