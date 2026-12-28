@@ -44,7 +44,7 @@ priv fn chunks(mut peer: http.Socket, mut rx: std.bytes.Bytes, start: u64, limit
     }
 }
 
-priv fn read_request(mut peer: http.Socket, limit: u64, deadline: u64, mut mode: http.BodyMode) -> http.Request
+priv fn read_head(mut peer: http.Socket, deadline: u64) -> (std.bytes.Bytes, http.RequestHead, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
     let rx = std.bytes.Bytes.new()
     let scan: u64 = 0
@@ -54,44 +54,58 @@ priv fn read_request(mut peer: http.Socket, limit: u64, deadline: u64, mut mode:
             .More => continue,
             .Refused { status, .. } => fail refusal(status),
             .Whole { head, end } => {
-                if head.method is .Head { mode = .HeadOnly }
-                if head.content_length > limit { fail .TooLarge }
                 if (try http.header(rx.view_of(), head, "Origin")).is_ok() { fail .OriginDenied }
                 if (try http.header(rx.view_of(), head, "Content-Encoding")).is_ok() { fail .UnsupportedMedia }
-                if head.expect_continue {
-                    peer.write_all("HTTP/1.1 100 Continue\r\n\r\n", deadline) catch { _ => fail .BadRequest }
-                }
-                if head.chunked {
-                    chunks(mut peer, mut rx, end, limit, deadline)?
-                } else {
-                    let total = end + head.content_length
-                    while rx.len() < total {
-                        receive(mut peer, mut rx, total - rx.len(), deadline)?
-                    }
-                    rx.truncate(total)
-                }
-                let span = std.bytes.Span { off: end.to_u32(), len: (rx.len() - end).to_u32() }
-                return http.Request { head, body_span: span, rx }
+                return (rx, head, end)
             },
         }
     }
 }
 
-priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.config.Config, id: str)
-    needs { http.App, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn finish_buffered_request(mut peer: http.Socket, move rx: std.bytes.Bytes, head: http.RequestHead, end: u64,
+    limit: u64, deadline: u64, mut mode: http.BodyMode) -> http.Request
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
+    if head.method is .Head { mode = .HeadOnly }
+    if head.content_length > limit { fail .TooLarge }
+    if head.expect_continue {
+        peer.write_all("HTTP/1.1 100 Continue\r\n\r\n", deadline) catch { _ => fail .BadRequest }
+    }
+    if head.chunked {
+        chunks(mut peer, mut rx, end, limit, deadline)?
+    } else {
+        let total = end + head.content_length
+        while rx.len() < total {
+            receive(mut peer, mut rx, total - rx.len(), deadline)?
+        }
+        rx.truncate(total)
+    }
+    let span = std.bytes.Span { off: end.to_u32(), len: (rx.len() - end).to_u32() }
+    http.Request { head, body_span: span, rx }
+}
+
+priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.config.Config,
+    failures: ratelimit.AtomicLimiter, id: str)
+    needs { http.App, sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let budget = cfg.request_timeout_ms * 1000000
     let deadline = std.sys.Clock.now() + budget
     let mode = http.BodyMode.Full
     let reply = try {
-        let request = read_request(mut peer, cfg.max_body_bytes, deadline, mut mode)?
-        http.dispatch(router, mut request)
+        let (rx, head, end) = read_head(mut peer, deadline)?
+        if is_asset_upload_head(rx.view_of(), head) {
+            stream_asset_upload(mut peer, move rx, head, end, cfg, failures, id, deadline)?
+        } else {
+            let request = finish_buffered_request(mut peer, move rx, head, end, cfg.max_body_bytes, deadline, mut mode)?
+            http.dispatch(router, mut request)
+        }
     } catch {
         fault => problem(fault),
     }
     let status = reply.status
     let response = reply.with_header("X-Request-ID", id)
-        .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
+    if response.header("Cache-Control").is_none() {
+        response = response.with_header("Cache-Control", "no-store")
+    }
     let tx = std.bytes.Bytes.new()
     http.write_response(mut tx, move response, http.date_header(std.sys.Clock.wall()), true, mode)
     std.sys.Stdio.eprintln("request_id=$id status=$status")
@@ -99,7 +113,7 @@ priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.confi
 }
 
 priv fn listen(router: http.Router, cfg: sanguine.config.Config, failures: ratelimit.AtomicLimiter)
-    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno } {
     let listener = std.sys.Net.listen(cfg.listen, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -109,15 +123,15 @@ priv fn listen(router: http.Router, cfg: sanguine.config.Config, failures: ratel
         let peer = http.Socket.from_fd(move fd)?
         defer http.Socket.close(move peer)
         let id = std.Uuid.v4()?.text()
-        provide { Api(cfg.db_path, id, failures) } {
-            exchange(mut peer, router, cfg, id)
+        provide { Api(cfg.db_path, cfg.media_dir, cfg.max_upload_bytes, id, failures) } {
+            exchange(mut peer, router, cfg, failures, id)
         }
     }
 }
 
 pub fn serve(cfg: sanguine.config.Config) -> u8
-    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let router = provide { Api(cfg.db_path, "", failure_budget()) } {
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let router = provide { Api(cfg.db_path, cfg.media_dir, cfg.max_upload_bytes, "", failure_budget()) } {
         http.compile_app() catch {
             _ => {
                 std.sys.Stdio.eprintln("sanguine: invalid route configuration")

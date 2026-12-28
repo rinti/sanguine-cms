@@ -1,0 +1,527 @@
+namespace sanguine.transport
+
+priv const FOLDERS_LIST: u32 = 11
+priv const FOLDERS_CREATE: u32 = 12
+priv const ASSETS_LIST: u32 = 13
+priv const ASSETS_UPLOAD: u32 = 14
+priv const ASSET_GET: u32 = 15
+priv const ASSET_PATCH: u32 = 16
+priv const ASSET_ARCHIVE: u32 = 17
+priv const ASSET_CONTENT: u32 = 18
+
+priv const STREAM_CHUNK_BYTES: u64 = 65536
+
+priv struct UploadQuery {
+    folder_id: str,
+    filename: str,
+    alt_text: str,
+    attribution: str,
+}
+
+priv struct FolderCreateBody {
+    name: str,
+    parent_id: Option<str>,
+}
+
+priv fn map_media_error(err: sanguine.media.Error) -> Fault {
+    match err {
+        .Invalid => .BadRequest,
+        .Forbidden => .Forbidden,
+        .Missing => .NotFound,
+        .Conflict => .Conflict,
+        .UnsupportedMedia => .UnsupportedMedia,
+        .TooLarge => .TooLarge,
+        .Storage => .Internal,
+    }
+}
+
+priv fn parse_query_str(raw_bytes: [u8]) -> Vec<(str, str)> fails { Fault } {
+    let raw = std.text.from_utf8_slice(raw_bytes) catch { _ => fail .BadRequest }
+    http.parse_query_pairs(raw) catch { _ => fail .BadRequest }
+}
+
+priv fn parse_i64_strict(value: str) -> i64 fails { Fault } {
+    if value.is_empty() || value.starts_with("+") { fail .BadRequest }
+    std.num.parse_i64(value) catch { _ => fail .BadRequest }
+}
+
+priv fn parse_upload_query(raw_bytes: [u8]) -> UploadQuery fails { Fault } {
+    let pairs = parse_query_str(raw_bytes)?
+    let folder_id: Option<str> = .None
+    let filename: Option<str> = .None
+    let alt_text = ""
+    let attribution = ""
+    let seen_alt = false
+    let seen_attr = false
+    for pair in pairs {
+        let (k, v) = pair
+        match k {
+            "folder_id" => {
+                if folder_id.is_some() { fail .BadRequest }
+                folder_id = .Some(v.clone())
+            },
+            "filename" => {
+                if filename.is_some() { fail .BadRequest }
+                filename = .Some(v.clone())
+            },
+            "alt_text" => {
+                if seen_alt { fail .BadRequest }
+                seen_alt = true
+                alt_text = v.clone()
+            },
+            "attribution" => {
+                if seen_attr { fail .BadRequest }
+                seen_attr = true
+                attribution = v.clone()
+            },
+            _ => fail .BadRequest,
+        }
+    }
+    let .Some(fid) = folder_id else { fail .BadRequest }
+    let .Some(fname) = filename else { fail .BadRequest }
+    if fid.is_empty() { fail .BadRequest }
+    if alt_text.len() > 2000 || attribution.len() > 1000 { fail .BadRequest }
+    for c in alt_text.chars() { if c < 32 || c == 127 { fail .BadRequest } }
+    for c in attribution.chars() { if c < 32 || c == 127 { fail .BadRequest } }
+    UploadQuery { folder_id: fid, filename: fname, alt_text, attribution }
+}
+
+priv fn decode_folder_create(body: [u8]) -> FolderCreateBody fails { Fault } {
+    if body.is_empty() { fail .BadRequest }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .MalformedJson }
+    let .Some(obj) = doc else { fail .MalformedJson }
+    let kind = obj.kind() catch { _ => fail .BadRequest }
+    if !(kind is .Object) { fail .BadRequest }
+    let name: Option<str> = .None
+    let parent_id: Option<str> = .None
+    let seen_parent = false
+    loop {
+        let next = obj.next_field() catch { _ => fail .BadRequest }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .BadRequest }
+        match key {
+            "name" => {
+                if name.is_some() { fail .BadRequest }
+                name = .Some(field.value.as_str() catch { _ => fail .BadRequest })
+            },
+            "parent_id" => {
+                if seen_parent { fail .BadRequest }
+                seen_parent = true
+                let vk = field.value.kind() catch { _ => fail .BadRequest }
+                match vk {
+                    .Null => parent_id = .None,
+                    .Str => parent_id = .Some(field.value.as_str() catch { _ => fail .BadRequest }),
+                    _ => fail .BadRequest,
+                }
+            },
+            _ => fail .BadRequest,
+        }
+    }
+    let .Some(n) = name else { fail .BadRequest }
+    FolderCreateBody { name: n, parent_id }
+}
+
+priv fn decode_asset_patch(body: [u8]) -> sanguine.media.AssetUpdate fails { Fault } {
+    if body.is_empty() { fail .BadRequest }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .MalformedJson }
+    let .Some(obj) = doc else { fail .MalformedJson }
+    let kind = obj.kind() catch { _ => fail .BadRequest }
+    if !(kind is .Object) { fail .BadRequest }
+    let version: Option<i64> = .None
+    let alt_text: Option<str> = .None
+    let attribution: Option<str> = .None
+    let filename: Option<str> = .None
+    let folder_id: Option<str> = .None
+    loop {
+        let next = obj.next_field() catch { _ => fail .BadRequest }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .BadRequest }
+        match key {
+            "version" => {
+                if version.is_some() { fail .BadRequest }
+                version = .Some(field.value.as_i64() catch { _ => fail .BadRequest })
+            },
+            "alt_text" => {
+                if alt_text.is_some() { fail .BadRequest }
+                alt_text = .Some(field.value.as_str() catch { _ => fail .BadRequest })
+            },
+            "attribution" => {
+                if attribution.is_some() { fail .BadRequest }
+                attribution = .Some(field.value.as_str() catch { _ => fail .BadRequest })
+            },
+            "filename" => {
+                if filename.is_some() { fail .BadRequest }
+                filename = .Some(field.value.as_str() catch { _ => fail .BadRequest })
+            },
+            "folder_id" => {
+                if folder_id.is_some() { fail .BadRequest }
+                folder_id = .Some(field.value.as_str() catch { _ => fail .BadRequest })
+            },
+            _ => fail .BadRequest,
+        }
+    }
+    let .Some(v) = version else { fail .BadRequest }
+    sanguine.media.AssetUpdate { version: v, alt_text, attribution, filename, folder_id }
+}
+
+priv fn decode_version_body(body: [u8]) -> i64 fails { Fault } {
+    if body.is_empty() { fail .BadRequest }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .MalformedJson }
+    let .Some(obj) = doc else { fail .MalformedJson }
+    let kind = obj.kind() catch { _ => fail .BadRequest }
+    if !(kind is .Object) { fail .BadRequest }
+    let version: Option<i64> = .None
+    loop {
+        let next = obj.next_field() catch { _ => fail .BadRequest }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .BadRequest }
+        match key {
+            "version" => {
+                if version.is_some() { fail .BadRequest }
+                version = .Some(field.value.as_i64() catch { _ => fail .BadRequest })
+            },
+            _ => fail .BadRequest,
+        }
+    }
+    let .Some(v) = version else { fail .BadRequest }
+    v
+}
+
+priv fn media_request(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    req: http.Request, media_dir: str, max_upload_bytes: u64, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Fault, sanguine.media.Error, sanguine.storage.Error } {
+    match req.route_id {
+        FOLDERS_LIST => {
+            let pairs = parse_query_str(req.query())?
+            let parent_id: Option<str> = .None
+            let limit: i64 = 50
+            let offset: i64 = 0
+            let seen_limit = false
+            let seen_offset = false
+            for pair in pairs {
+                let (k, v) = pair
+                match k {
+                    "parent_id" => {
+                        if parent_id.is_some() { fail Fault.BadRequest }
+                        parent_id = .Some(v.clone())
+                    },
+                    "limit" => {
+                        if seen_limit { fail Fault.BadRequest }
+                        seen_limit = true
+                        limit = parse_i64_strict(v)?
+                    },
+                    "offset" => {
+                        if seen_offset { fail Fault.BadRequest }
+                        seen_offset = true
+                        offset = parse_i64_strict(v)?
+                    },
+                    _ => fail Fault.BadRequest,
+                }
+            }
+            http.Response.json(200, sanguine.media.list_folders(mut db, actor, parent_id, limit, offset)?)
+        },
+        FOLDERS_CREATE => {
+            let input = decode_folder_create(req.body_bytes())?
+            http.Response.json(201, sanguine.media.create_folder(mut db, actor, input.name, input.parent_id, request_id)?)
+        },
+        ASSETS_LIST => {
+            let pairs = parse_query_str(req.query())?
+            let folder_id: Option<str> = .None
+            let query: Option<str> = .None
+            let include_archived = false
+            let limit: i64 = 50
+            let offset: i64 = 0
+            let seen_inc = false
+            let seen_limit = false
+            let seen_offset = false
+            for pair in pairs {
+                let (k, v) = pair
+                match k {
+                    "folder_id" => {
+                        if folder_id.is_some() { fail Fault.BadRequest }
+                        folder_id = .Some(v.clone())
+                    },
+                    "q" => {
+                        if query.is_some() { fail Fault.BadRequest }
+                        query = .Some(v.clone())
+                    },
+                    "include_archived" => {
+                        if seen_inc { fail Fault.BadRequest }
+                        seen_inc = true
+                        if v == "true" { include_archived = true }
+                        else if v == "false" { include_archived = false }
+                        else { fail Fault.BadRequest }
+                    },
+                    "limit" => {
+                        if seen_limit { fail Fault.BadRequest }
+                        seen_limit = true
+                        limit = parse_i64_strict(v)?
+                    },
+                    "offset" => {
+                        if seen_offset { fail Fault.BadRequest }
+                        seen_offset = true
+                        offset = parse_i64_strict(v)?
+                    },
+                    _ => fail Fault.BadRequest,
+                }
+            }
+            http.Response.json(200, sanguine.media.list_assets(mut db, actor, folder_id, query, include_archived, limit, offset)?)
+        },
+        ASSETS_UPLOAD => {
+            // In-memory fallback used by http.call unit tests. Live sockets use stream_asset_upload.
+            let q = parse_upload_query(req.query())?
+            let declared = req.header("Content-Type") ?? ""
+            if !sanguine.media.allowed_mime(sanguine.media.normalize_mime(declared)) { fail Fault.UnsupportedMedia }
+            sanguine.media.verify_upload_target(mut db, actor, q.folder_id)?
+            let staged = sanguine.media.stage_bytes(media_dir, req.body_bytes(), declared, max_upload_bytes)?
+            errdefer sanguine.media.remove_quiet(staged.blob_path)
+            let created = sanguine.media.commit_asset(
+                mut db, actor, sanguine.media.NewAsset {
+                    folder_id: q.folder_id, filename: q.filename, alt_text: q.alt_text, attribution: q.attribution,
+                }, staged, request_id
+            )?
+            http.Response.json(201, created)
+        },
+        ASSET_GET => {
+            let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
+            http.Response.json(200, sanguine.media.get_asset(mut db, actor, asset_id)?)
+        },
+        ASSET_PATCH => {
+            let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
+            let patch = decode_asset_patch(req.body_bytes())?
+            http.Response.json(200, sanguine.media.update_asset(mut db, actor, asset_id, patch, request_id)?)
+        },
+        ASSET_ARCHIVE => {
+            let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
+            let version = decode_version_body(req.body_bytes())?
+            http.Response.json(200, sanguine.media.archive_asset(mut db, actor, asset_id, version, request_id)?)
+        },
+        ASSET_CONTENT => {
+            let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
+            let dl = sanguine.media.download_asset(mut db, actor, media_dir, asset_id, max_upload_bytes)?
+            let disposition = sanguine.media.content_disposition(dl.filename)
+            http.Response.bytes(200, move dl.bytes)
+                .with_content_type(dl.mime_type)
+                .with_header("Content-Disposition", disposition)
+                .with_header("Cache-Control", "private, no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+        },
+        _ => problem(.NotFound),
+    }
+}
+
+priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sanguine.identity.Identity,
+    req: http.Request, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Fault } {
+    let readonly = req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
+        req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT
+    let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
+    let db = sanguine.storage.Connection.open(path, access) catch { _ => fail .Internal }
+    defer sanguine.storage.Connection.close(move db)
+    let work = try {
+        if readonly {
+            if !sanguine.identity.active(mut db, actor)? {
+                return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
+            }
+            media_request(mut db, actor, req, media_dir, max_upload_bytes, request_id)?
+        } else {
+            db.transaction { mut tx =>
+                if !sanguine.identity.active(mut tx, actor)? {
+                    return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
+                }
+                media_request(mut tx, actor, req, media_dir, max_upload_bytes, request_id)?
+            }?
+        }
+    } catch {
+        Fault.BadRequest => fail .BadRequest,
+        Fault.InvalidUtf8 => fail .InvalidUtf8,
+        Fault.MalformedJson => fail .MalformedJson,
+        Fault.UnexpectedBody => fail .UnexpectedBody,
+        Fault.Unauthorized => fail .Unauthorized,
+        Fault.Forbidden => fail .Forbidden,
+        Fault.NotFound => fail .NotFound,
+        Fault.Conflict => fail .Conflict,
+        Fault.TooLarge => fail .TooLarge,
+        Fault.UnsupportedMedia => fail .UnsupportedMedia,
+        sanguine.media.Error.Invalid => fail .BadRequest,
+        sanguine.media.Error.Forbidden => fail .Forbidden,
+        sanguine.media.Error.Missing => fail .NotFound,
+        sanguine.media.Error.Conflict => fail .Conflict,
+        sanguine.media.Error.UnsupportedMedia => fail .UnsupportedMedia,
+        sanguine.media.Error.TooLarge => fail .TooLarge,
+        _ => fail .Internal,
+    }
+    work
+}
+
+priv fn write_stream_chunk(fd: std.os.Fd, mut hasher: sanguine.media.Hasher, data: [u8])
+    needs { std.sys.Fs, sanguine.identity.Digest } fails { Fault } {
+    if data.is_empty() { return }
+    std.sys.Fs.write_all(fd, data) catch { _ => fail .Internal }
+    hasher.update(data) catch { _ => fail .Internal }
+}
+
+priv fn stream_fixed_to_fd(mut peer: http.Socket, initial: [u8], content_length: u64,
+    fd: std.os.Fd, mut hasher: sanguine.media.Hasher, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, sanguine.identity.Digest } fails { Fault } {
+    let written: u64 = 0
+    if !initial.is_empty() {
+        let take = if initial.len() > content_length { content_length } else { initial.len() }
+        write_stream_chunk(fd, mut hasher, initial[0..take])?
+        written += take
+    }
+    let buf = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    while written < content_length {
+        let remain = content_length - written
+        let want = if remain < STREAM_CHUNK_BYTES { remain } else { STREAM_CHUNK_BYTES }
+        buf.clear()
+        receive(mut peer, mut buf, want, deadline)?
+        let got = buf.len()
+        let take = if got > remain { remain } else { got }
+        write_stream_chunk(fd, mut hasher, buf.view_of()[0..take])?
+        written += take
+    }
+    written
+}
+
+priv fn stream_chunked_to_fd(mut peer: http.Socket, initial: [u8], max_bytes: u64,
+    fd: std.os.Fd, mut hasher: sanguine.media.Hasher, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, sanguine.identity.Digest } fails { Fault } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(initial)
+    let decoded = std.bytes.Bytes.with_capacity(STREAM_CHUNK_BYTES)
+    let decoder = http.ChunkedDecoder.new()
+    let written: u64 = 0
+    let remaining_wire = 2 * max_bytes + http.MAX_HEAD
+    loop {
+        let room = max_bytes - written
+        decoded.clear()
+        let used = decoder.feed_bounded(wire.view_of(), mut decoded, room) catch {
+            http.BodyTooLarge { .. } => fail .TooLarge,
+            _ => fail .BadRequest,
+        }
+        if decoded.len() > 0 {
+            write_stream_chunk(fd, mut hasher, decoded.view_of())?
+            written += decoded.len()
+        }
+        if used > remaining_wire { fail .TooLarge }
+        if decoder.is_done() { return written }
+        remaining_wire -= used
+        if remaining_wire == 0 { fail .TooLarge }
+        if used < wire.len() {
+            let tail = std.bytes.Bytes.new()
+            tail.push_bytes(wire.view_of()[used..wire.len()])
+            wire = move tail
+        } else {
+            wire.clear()
+        }
+        let read_cap = if remaining_wire < STREAM_CHUNK_BYTES { remaining_wire } else { STREAM_CHUNK_BYTES }
+        receive(mut peer, mut wire, read_cap, deadline)?
+    }
+}
+
+priv fn is_asset_upload_head(rx: [u8], head: http.RequestHead) -> bool {
+    if !(head.method is .Post) { return false }
+    let start = head.target.off.to_u64()
+    let path_end = start + head.path_len.to_u64()
+    if path_end > rx.len() { return false }
+    let path = std.text.from_utf8_slice(rx[start..path_end]) ?? ""
+    path == "/v1/manage/assets"
+}
+
+/// Stream POST /v1/manage/assets directly from the socket to a temp file, fsync, rename, and commit.
+priv fn stream_asset_upload(mut peer: http.Socket, move rx: std.bytes.Bytes, head: http.RequestHead, end: u64,
+    cfg: sanguine.config.Config, failures: ratelimit.AtomicLimiter, request_id: str, deadline: u64) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { Fault } {
+    if !head.chunked && head.content_length > cfg.max_upload_bytes { fail .TooLarge }
+    let empty_span = std.bytes.Span { off: end.to_u32(), len: 0 }
+    let req = http.Request { head, body_span: empty_span, rx, route_id: ASSETS_UPLOAD }
+
+    let actor = authorize(cfg.db_path, req, failures) catch {
+        Fault.Limited => return problem(.Limited).with_header("Retry-After", "5"),
+        Fault.Unauthorized => return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer"),
+        fault => fail fault,
+    }
+
+    let q = parse_upload_query(req.query())?
+    let declared = req.header("Content-Type") ?? ""
+    if !sanguine.media.allowed_mime(sanguine.media.normalize_mime(declared)) { fail .UnsupportedMedia }
+
+    // Pre-flight active check and folder permission check before touching disk.
+    {
+        let db = sanguine.storage.Connection.open(cfg.db_path, .ReadOnly) catch { _ => fail .Internal }
+        defer sanguine.storage.Connection.close(move db)
+        let active = sanguine.identity.active(mut db, actor) catch { _ => fail .Internal }
+        if !active {
+            return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
+        }
+        try {
+            sanguine.media.verify_upload_target(mut db, actor, q.folder_id)?
+        } catch {
+            sanguine.media.Error.Invalid => fail .BadRequest,
+            sanguine.media.Error.Forbidden => fail .Forbidden,
+            sanguine.media.Error.Missing => fail .NotFound,
+            _ => fail .Internal,
+        }
+    }
+
+    if head.expect_continue {
+        peer.write_all("HTTP/1.1 100 Continue\r\n\r\n", deadline) catch { _ => fail .BadRequest }
+    }
+
+    sanguine.media.ensure_dirs(cfg.media_dir) catch { err => fail map_media_error(err) }
+    let tmp = sanguine.media.temp_path(cfg.media_dir) catch { err => fail map_media_error(err) }
+    let staged = {
+        errdefer sanguine.media.remove_quiet(tmp)
+        let hasher = sanguine.media.Hasher.new() catch { err => fail map_media_error(err) }
+        let fd = std.sys.Fs.open(tmp, .ReadWriteCreateNew) catch { _ => fail .Internal }
+        let (written, sha256) = try {
+            let rx_view = req.rx.view_of()
+            let initial = rx_view[end..rx_view.len()]
+            let n = if head.chunked {
+                stream_chunked_to_fd(mut peer, initial, cfg.max_upload_bytes, fd, mut hasher, deadline)?
+            } else {
+                stream_fixed_to_fd(mut peer, initial, head.content_length, fd, mut hasher, deadline)?
+            }
+            if n == 0 { fail Fault.BadRequest }
+            let digest = hasher.finish() catch { err => fail map_media_error(err) }
+            (n, digest)
+        } catch {
+            fault => {
+                std.sys.Fs.close_quiet(move fd)
+                fail fault
+            },
+        }
+        sanguine.media.finalize_staged(cfg.media_dir, tmp, move fd, written, sha256, declared) catch {
+            err => fail map_media_error(err),
+        }
+    }
+
+    // Any DB error, revoked credential or lost folder permission unlinks the renamed blob.
+    errdefer sanguine.media.remove_quiet(staged.blob_path)
+    let db = sanguine.storage.Connection.open(cfg.db_path, .ReadWrite) catch { _ => fail .Internal }
+    defer sanguine.storage.Connection.close(move db)
+    let created = db.transaction { mut tx =>
+        if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+        sanguine.media.commit_asset(
+            mut tx, actor, sanguine.media.NewAsset {
+                folder_id: q.folder_id.clone(), filename: q.filename.clone(),
+                alt_text: q.alt_text.clone(), attribution: q.attribution.clone(),
+            }, staged, request_id
+        )?
+    } catch {
+        Fault.Unauthorized => return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer"),
+        sanguine.media.Error.Invalid => fail .BadRequest,
+        sanguine.media.Error.Forbidden => fail .Forbidden,
+        sanguine.media.Error.Missing => fail .NotFound,
+        sanguine.media.Error.Conflict => fail .Conflict,
+        _ => fail .Internal,
+    }
+    http.Response.json(201, created)
+}

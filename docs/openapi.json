@@ -230,6 +230,254 @@
         }
       }
     },
+    "/v1/manage/folders": {
+      "get": {
+        "operationId": "listFolders",
+        "summary": "List media folders authorized for media access in the authenticated Space",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "parent_id", "in": "query", "required": false, "schema": {"type": "string", "minLength": 1}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized folder page",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FolderPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listFoldersHeaders",
+        "summary": "Check access to the media folder listing without a response body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      },
+      "post": {
+        "operationId": "createFolder",
+        "summary": "Create a Space-scoped media folder with parent authorization and cycle prevention",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FolderCreate"}}}},
+        "responses": {
+          "201": {
+            "description": "Folder created",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Folder"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/assets": {
+      "get": {
+        "operationId": "listAssets",
+        "summary": "List authorized media assets filtered by folder, search text, and archive status",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "folder_id", "in": "query", "required": false, "schema": {"type": "string", "minLength": 1}},
+          {"name": "q", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 256}},
+          {"name": "include_archived", "in": "query", "required": false, "schema": {"type": "boolean", "default": false}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized asset page",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssetPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listAssetsHeaders",
+        "summary": "Check access to the media asset listing without a response body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      },
+      "post": {
+        "operationId": "uploadAsset",
+        "summary": "Stream a bounded binary upload into an authorized folder with magic-byte sniffing",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "folder_id", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1}},
+          {"name": "filename", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1}},
+          {"name": "alt_text", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 2000}},
+          {"name": "attribution", "in": "query", "required": false, "schema": {"type": "string", "maxLength": 1000}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "image/png": {"schema": {"type": "string", "format": "binary"}},
+            "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+            "image/webp": {"schema": {"type": "string", "format": "binary"}},
+            "application/pdf": {"schema": {"type": "string", "format": "binary"}}
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Asset uploaded and persisted",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Asset"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "408": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/Error"},
+          "415": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/assets/{id}": {
+      "get": {
+        "operationId": "getAsset",
+        "summary": "Read metadata for a single authorized media asset",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Asset metadata",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Asset"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getAssetHeaders",
+        "summary": "Check access to a media asset without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      },
+      "patch": {
+        "operationId": "updateAsset",
+        "summary": "Update asset alt_text, attribution, filename, or folder_id guarded by expected version",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssetUpdate"}}}},
+        "responses": {
+          "200": {
+            "description": "Updated asset metadata",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Asset"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/assets/{id}/archive": {
+      "post": {
+        "operationId": "archiveAsset",
+        "summary": "Archive an active media asset guarded by expected version",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssetArchive"}}}},
+        "responses": {
+          "200": {
+            "description": "Archived asset metadata",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Asset"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/assets/{id}/content": {
+      "get": {
+        "operationId": "downloadAssetContent",
+        "summary": "Download authorized raw asset bytes with attachment and nosniff headers",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Raw asset bytes",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "X-Content-Type-Options": {"required": true, "schema": {"const": "nosniff"}},
+              "Content-Disposition": {"required": true, "schema": {"type": "string"}},
+              "Cache-Control": {"required": true, "schema": {"const": "private, no-store"}}
+            },
+            "content": {
+              "image/png": {"schema": {"type": "string", "format": "binary"}},
+              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+              "image/webp": {"schema": {"type": "string", "format": "binary"}},
+              "application/pdf": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "downloadAssetContentHeaders",
+        "summary": "Check asset download headers without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "health",
@@ -451,6 +699,98 @@
           "version": {"type": "integer", "minimum": 0, "format": "int64"},
           "add": {"type": "boolean"},
           "value": {"$ref": "#/components/schemas/Grant"}
+        }
+      },
+      "Folder": {
+        "type": "object",
+        "required": ["id", "space_id", "parent_id", "name", "created_by", "created_ms", "updated_ms"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "parent_id": {"type": ["string", "null"]},
+          "name": {"type": "string"},
+          "created_by": {"type": "string"},
+          "created_ms": {"type": "integer", "format": "int64"},
+          "updated_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "FolderPage": {
+        "type": "object",
+        "required": ["items", "limit", "offset", "has_more"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/Folder"}},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "offset": {"type": "integer", "minimum": 0, "format": "int64"},
+          "has_more": {"type": "boolean"}
+        }
+      },
+      "FolderCreate": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "parent_id": {"type": ["string", "null"]}
+        }
+      },
+      "Asset": {
+        "type": "object",
+        "required": [
+          "id", "space_id", "folder_id", "filename", "mime_type", "byte_size",
+          "sha256", "width", "height", "alt_text", "attribution", "version",
+          "archived_at", "created_by", "created_ms", "updated_ms"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "folder_id": {"type": "string"},
+          "filename": {"type": "string"},
+          "mime_type": {"enum": ["image/png", "image/jpeg", "image/webp", "application/pdf"]},
+          "byte_size": {"type": "integer", "minimum": 1, "format": "int64"},
+          "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
+          "width": {"type": ["integer", "null"], "minimum": 1},
+          "height": {"type": ["integer", "null"], "minimum": 1},
+          "alt_text": {"type": "string"},
+          "attribution": {"type": "string"},
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "archived_at": {"type": ["integer", "null"], "format": "int64"},
+          "created_by": {"type": "string"},
+          "created_ms": {"type": "integer", "format": "int64"},
+          "updated_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "AssetPage": {
+        "type": "object",
+        "required": ["items", "limit", "offset", "has_more"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/Asset"}},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "offset": {"type": "integer", "minimum": 0, "format": "int64"},
+          "has_more": {"type": "boolean"}
+        }
+      },
+      "AssetUpdate": {
+        "type": "object",
+        "required": ["version"],
+        "additionalProperties": false,
+        "properties": {
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "alt_text": {"type": "string", "maxLength": 2000},
+          "attribution": {"type": "string", "maxLength": 1000},
+          "filename": {"type": "string", "minLength": 1, "maxLength": 255},
+          "folder_id": {"type": "string", "minLength": 1}
+        }
+      },
+      "AssetArchive": {
+        "type": "object",
+        "required": ["version"],
+        "additionalProperties": false,
+        "properties": {
+          "version": {"type": "integer", "minimum": 1, "format": "int64"}
         }
       },
       "Failure": {

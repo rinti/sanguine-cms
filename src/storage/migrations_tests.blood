@@ -237,3 +237,20 @@ test "version 4 upgrade preserves policy without inventing audit history" {
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "version 5 upgrade adds media folders and assets while preserving asset_folders compatibility" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 5))?
+        let _ = legacy_space(mut db)?
+        let _ = db.execute("INSERT INTO asset_folders VALUES ('s','legacy-folder',NULL)", [])?
+        assert apply(mut db, migrations())?.version >= 6
+        let tables = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('folders','assets')", [])?
+        assert tables.len() == 2
+        let existing = db.query("SELECT id FROM asset_folders WHERE space_id='s'", [])?
+        assert existing.len() == 1
+        assert existing[0][0] == Value.Text("legacy-folder")
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

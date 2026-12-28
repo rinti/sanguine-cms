@@ -22,6 +22,7 @@ export interface ToolAnnotations {
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type AuthRequirement = "none" | "manage" | "delivery";
+export type ToolRequestKind = "json" | "query" | "binary-upload" | "binary-download";
 
 export interface ToolDefinition {
   readonly name: string;
@@ -30,6 +31,9 @@ export interface ToolDefinition {
   readonly method: HttpMethod;
   readonly path: string;
   readonly auth: AuthRequirement;
+  readonly requestKind?: ToolRequestKind;
+  readonly pathParams?: readonly string[];
+  readonly queryParams?: readonly string[];
   readonly inputSchema: JsonSchema;
   readonly annotations: ToolAnnotations;
 }
@@ -92,6 +96,13 @@ const READ_ONLY_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
+  openWorldHint: false,
+};
+
+const MUTATING_NON_DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
   openWorldHint: false,
 };
 
@@ -368,6 +379,283 @@ export const TOOLS: readonly ToolDefinition[] = [
     },
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
+  {
+    name: "sanguine_list_folders",
+    description: "List media folders authorized for media access in the authenticated Space.",
+    operationId: "listFolders",
+    method: "GET",
+    path: "/v1/manage/folders",
+    auth: "manage",
+    requestKind: "query",
+    queryParams: ["parent_id", "limit", "offset"],
+    inputSchema: {
+      type: "object",
+      required: [],
+      additionalProperties: false,
+      properties: {
+        parent_id: {
+          type: "string",
+          minLength: 1,
+          description: "Optional parent folder ID filter.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum folders to return (1 to 100).",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Nonnegative pagination offset.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_create_folder",
+    description: "Create a Space-scoped media folder with optional parent_id, authorization checks, and cycle prevention.",
+    operationId: "createFolder",
+    method: "POST",
+    path: "/v1/manage/folders",
+    auth: "manage",
+    requestKind: "json",
+    inputSchema: {
+      type: "object",
+      required: ["name"],
+      additionalProperties: false,
+      properties: {
+        name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          description: "Folder display name.",
+        },
+        parent_id: {
+          type: "string",
+          minLength: 1,
+          description: "Optional parent folder ID within the same Space.",
+        },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_list_assets",
+    description: "List authorized media assets filtered by folder_id, search query q, include_archived, limit, and offset.",
+    operationId: "listAssets",
+    method: "GET",
+    path: "/v1/manage/assets",
+    auth: "manage",
+    requestKind: "query",
+    queryParams: ["folder_id", "q", "include_archived", "limit", "offset"],
+    inputSchema: {
+      type: "object",
+      required: [],
+      additionalProperties: false,
+      properties: {
+        folder_id: {
+          type: "string",
+          minLength: 1,
+          description: "Optional authorized folder ID filter.",
+        },
+        q: {
+          type: "string",
+          maxLength: 256,
+          description: "Optional case-insensitive search text across filename, alt_text, and attribution.",
+        },
+        include_archived: {
+          type: "boolean",
+          description: "Include archived assets when true (default false).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum assets to return (1 to 100).",
+        },
+        offset: {
+          type: "integer",
+          minimum: 0,
+          description: "Nonnegative pagination offset.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_upload_asset",
+    description: "Upload a private image (PNG, JPEG, WebP) or PDF encoded as base64 into an authorized folder with byte-level MIME verification.",
+    operationId: "uploadAsset",
+    method: "POST",
+    path: "/v1/manage/assets",
+    auth: "manage",
+    requestKind: "binary-upload",
+    queryParams: ["folder_id", "filename", "alt_text", "attribution"],
+    inputSchema: {
+      type: "object",
+      required: ["folder_id", "filename", "content_type", "content_base64"],
+      additionalProperties: false,
+      properties: {
+        folder_id: {
+          type: "string",
+          minLength: 1,
+          description: "Destination folder ID with media permission.",
+        },
+        filename: {
+          type: "string",
+          minLength: 1,
+          maxLength: 255,
+          description: "Display filename (sanitized server-side).",
+        },
+        content_type: {
+          type: "string",
+          minLength: 1,
+          description: "Declared MIME type (allowed: image/png, image/jpeg, image/webp, application/pdf).",
+        },
+        content_base64: {
+          type: "string",
+          minLength: 1,
+          description: "Base64-encoded binary file bytes.",
+        },
+        alt_text: {
+          type: "string",
+          maxLength: 2000,
+          description: "Optional alternative text.",
+        },
+        attribution: {
+          type: "string",
+          maxLength: 1000,
+          description: "Optional attribution or credit text.",
+        },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_asset",
+    description: "Read metadata for a single authorized media asset by ID.",
+    operationId: "getAsset",
+    method: "GET",
+    path: "/v1/manage/assets/{id}",
+    auth: "manage",
+    requestKind: "query",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "Asset ID within the authenticated Space.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_update_asset",
+    description: "Update alt_text, attribution, filename, or folder_id on an active asset guarded by expected version.",
+    operationId: "updateAsset",
+    method: "PATCH",
+    path: "/v1/manage/assets/{id}",
+    auth: "manage",
+    requestKind: "json",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "version"],
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "Asset ID within the authenticated Space.",
+        },
+        version: {
+          type: "integer",
+          minimum: 1,
+          description: "Expected current asset version for optimistic concurrency.",
+        },
+        alt_text: {
+          type: "string",
+          maxLength: 2000,
+          description: "Updated alternative text.",
+        },
+        attribution: {
+          type: "string",
+          maxLength: 1000,
+          description: "Updated attribution text.",
+        },
+        filename: {
+          type: "string",
+          minLength: 1,
+          maxLength: 255,
+          description: "Updated display filename (sanitized server-side).",
+        },
+        folder_id: {
+          type: "string",
+          minLength: 1,
+          description: "Destination folder ID (requires media permission on both source and destination).",
+        },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_archive_asset",
+    description: "Archive an active media asset guarded by expected version.",
+    operationId: "archiveAsset",
+    method: "POST",
+    path: "/v1/manage/assets/{id}/archive",
+    auth: "manage",
+    requestKind: "json",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "version"],
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "Asset ID within the authenticated Space.",
+        },
+        version: {
+          type: "integer",
+          minimum: 1,
+          description: "Expected current asset version for optimistic concurrency.",
+        },
+      },
+    },
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_download_asset_content",
+    description: "Download authorized raw bytes for a media asset as base64 along with Content-Type and Content-Disposition.",
+    operationId: "downloadAssetContent",
+    method: "GET",
+    path: "/v1/manage/assets/{id}/content",
+    auth: "manage",
+    requestKind: "binary-download",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          description: "Asset ID within the authenticated Space.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
 ];
 
 export const RESOURCES: readonly ResourceDefinition[] = [
@@ -393,6 +681,12 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     uri: "sanguine://spaces",
     name: "Accessible Spaces",
     description: "Space IDs bound to the configured manage credential from GET /v1/manage/spaces.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "sanguine://folders",
+    name: "Authorized Media Folders",
+    description: "Authorized media folders from GET /v1/manage/folders.",
     mimeType: "application/json",
   },
 ];

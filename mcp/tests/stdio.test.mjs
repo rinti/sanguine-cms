@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 10);
+  assert.equal(toolsList.result.tools.length, 18);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -290,13 +290,16 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(byName.get("sanguine_edit_grant").annotations.readOnlyHint, false);
   assert.equal(byName.get("sanguine_edit_grant").annotations.destructiveHint, true);
   assert.equal(byName.get("sanguine_edit_grant").annotations.idempotentHint, false);
+  assert.equal(byName.get("sanguine_upload_asset").annotations.readOnlyHint, false);
+  assert.equal(byName.get("sanguine_archive_asset").annotations.destructiveHint, true);
+  assert.equal(byName.get("sanguine_download_asset_content").annotations.readOnlyHint, true);
 
   // List resources
   const resourcesList = await client.request("resources/list");
   assert.equal(resourcesList.error, undefined);
   assert.deepEqual(
     resourcesList.result.resources.map((r) => r.uri),
-    ["sanguine://openapi", "sanguine://health", "sanguine://me", "sanguine://spaces"],
+    ["sanguine://openapi", "sanguine://health", "sanguine://me", "sanguine://spaces", "sanguine://folders"],
   );
 
   // Health, identity, spaces tools
@@ -487,6 +490,121 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const resSpaces = await client.request("resources/read", { uri: "sanguine://spaces" });
   assert.equal(resSpaces.error, undefined);
   assert.deepEqual(JSON.parse(resSpaces.result.contents[0].text), [srv.space]);
+
+  const resFolders = await client.request("resources/read", { uri: "sanguine://folders" });
+  assert.equal(resFolders.error, undefined);
+  assert.deepEqual(JSON.parse(resFolders.result.contents[0].text).items, []);
+
+  // Media workflow over MCP: create folders -> upload PNG & PDF -> list -> get -> patch -> stale 409 -> download -> archive
+  const rootFolder = await client.callTool("sanguine_create_folder", { name: "Editorial" });
+  assert.equal(rootFolder.isError, false);
+  const childFolder = await client.callTool("sanguine_create_folder", {
+    name: "Documents",
+    parent_id: rootFolder.payload.id,
+  });
+  assert.equal(childFolder.isError, false);
+  assert.equal(childFolder.payload.parent_id, rootFolder.payload.id);
+
+  const listedFolders = await client.callTool("sanguine_list_folders", { limit: 50, offset: 0 });
+  assert.equal(listedFolders.isError, false);
+  assert.equal(listedFolders.payload.items.length, 2);
+
+  // Real 1x1 PNG fixture (67 bytes) and minimal PDF fixture
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const pdfBytes = Buffer.from("%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n", "utf8");
+
+  const uploadedPng = await client.callTool("sanguine_upload_asset", {
+    folder_id: rootFolder.payload.id,
+    filename: "../../etc/passwd",
+    content_type: "image/png",
+    content_base64: pngBytes.toString("base64"),
+    alt_text: "Tiny pixel",
+    attribution: "Sanguine",
+  });
+  assert.equal(uploadedPng.isError, false);
+  assert.equal(uploadedPng.payload.filename, "passwd");
+  assert.equal(uploadedPng.payload.width, 1);
+  assert.equal(uploadedPng.payload.height, 1);
+  assert.equal(uploadedPng.payload.version, 1);
+
+  const uploadedPdf = await client.callTool("sanguine_upload_asset", {
+    folder_id: childFolder.payload.id,
+    filename: "guide.pdf",
+    content_type: "application/pdf",
+    content_base64: pdfBytes.toString("base64"),
+  });
+  assert.equal(uploadedPdf.isError, false);
+  assert.equal(uploadedPdf.payload.mime_type, "application/pdf");
+  assert.equal(uploadedPdf.payload.width, null);
+  assert.equal(uploadedPdf.payload.height, null);
+
+  // Mismatched MIME and SVG rejected with 415
+  const mismatched = await client.callTool("sanguine_upload_asset", {
+    folder_id: rootFolder.payload.id,
+    filename: "spoof.png",
+    content_type: "image/png",
+    content_base64: pdfBytes.toString("base64"),
+  });
+  assert.equal(mismatched.isError, true);
+  assert.equal(mismatched.payload.error.status, 415);
+
+  const svgRejected = await client.callTool("sanguine_upload_asset", {
+    folder_id: rootFolder.payload.id,
+    filename: "xss.svg",
+    content_type: "image/svg+xml",
+    content_base64: Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'/>").toString("base64"),
+  });
+  assert.equal(svgRejected.isError, true);
+  assert.equal(svgRejected.payload.error.status, 415);
+
+  // List, get, update, stale conflict, download, archive
+  const assetList = await client.callTool("sanguine_list_assets", { q: "Tiny", limit: 20, offset: 0 });
+  assert.equal(assetList.isError, false);
+  assert.equal(assetList.payload.items.length, 1);
+  assert.equal(assetList.payload.items[0].id, uploadedPng.payload.id);
+
+  const fetchedAsset = await client.callTool("sanguine_get_asset", { id: uploadedPng.payload.id });
+  assert.equal(fetchedAsset.isError, false);
+  assert.equal(fetchedAsset.payload.sha256, uploadedPng.payload.sha256);
+
+  const patchedAsset = await client.callTool("sanguine_update_asset", {
+    id: uploadedPng.payload.id,
+    version: 1,
+    alt_text: "Updated alt",
+    attribution: "Updated credit",
+    filename: "pixel.png",
+    folder_id: childFolder.payload.id,
+  });
+  assert.equal(patchedAsset.isError, false);
+  assert.equal(patchedAsset.payload.version, 2);
+  assert.equal(patchedAsset.payload.folder_id, childFolder.payload.id);
+
+  const staleAssetPatch = await client.callTool("sanguine_update_asset", {
+    id: uploadedPng.payload.id,
+    version: 1,
+    alt_text: "Stale",
+  });
+  assert.equal(staleAssetPatch.isError, true);
+  assert.equal(staleAssetPatch.payload.error.status, 409);
+
+  const downloaded = await client.callTool("sanguine_download_asset_content", {
+    id: uploadedPng.payload.id,
+  });
+  assert.equal(downloaded.isError, false);
+  assert.equal(downloaded.payload.content_type, "image/png");
+  assert.match(downloaded.payload.content_disposition, /^attachment;/);
+  assert.deepEqual(Buffer.from(downloaded.payload.content_base64, "base64"), pngBytes);
+
+  const archivedAsset = await client.callTool("sanguine_archive_asset", {
+    id: uploadedPng.payload.id,
+    version: 2,
+  });
+  assert.equal(archivedAsset.isError, false);
+  assert.equal(archivedAsset.payload.version, 3);
+  assert.ok(typeof archivedAsset.payload.archived_at === "number");
 
   const resUnknown = await client.request("resources/read", { uri: "sanguine://missing" });
   assert.equal(resUnknown.error.code, -32002);

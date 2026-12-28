@@ -1,0 +1,257 @@
+namespace sanguine.media
+
+priv fn tiny_png() -> Vec<u8> {
+    // Valid 2x3 8-bit RGB PNG (signature + IHDR + minimal IDAT + IEND).
+    [
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 2, 0, 0, 0, 3, 8, 2, 0, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+}
+
+priv fn tiny_jpeg() -> Vec<u8> {
+    // Valid SOI + APP0 + SOF0 (width=40, height=25) + EOI.
+    [
+        255, 216,
+        255, 224, 0, 6, 74, 70, 73, 70,
+        255, 192, 0, 11, 8, 0, 25, 0, 40, 1, 1, 17, 0,
+        255, 217,
+    ]
+}
+
+priv fn tiny_webp_vp8l() -> Vec<u8> {
+    // RIFF + size(20) + WEBP + VP8L + size(5) + 0x2f + packed(w=16 -> 15, h=12 -> 11).
+    let bits: u32 = 15 | (11 << 14)
+    [
+        82, 73, 70, 70, 20, 0, 0, 0,
+        87, 69, 66, 80,
+        86, 80, 56, 76, 5, 0, 0, 0,
+        47,
+        (bits & 255).to_u8(),
+        ((bits >> 8) & 255).to_u8(),
+        ((bits >> 16) & 255).to_u8(),
+        ((bits >> 24) & 255).to_u8(),
+    ]
+}
+
+priv fn tiny_webp_vp8x() -> Vec<u8> {
+    // RIFF + size(22) + WEBP + VP8X + size(10) + flags(4B) + w-1(3B=639) + h-1(3B=479).
+    [
+        82, 73, 70, 70, 22, 0, 0, 0,
+        87, 69, 66, 80,
+        86, 80, 56, 88, 10, 0, 0, 0,
+        0, 0, 0, 0,
+        127, 2, 0,
+        223, 1, 0,
+    ]
+}
+
+priv fn tiny_pdf() -> Vec<u8> {
+    std.bytes.of_str("%PDF-1.7\n%fixture\n%%EOF\n")
+}
+
+priv fn draft(slug: str, user: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft { slug: slug.clone(), author_id: user.clone(), created_ms: 1, schema_version: 1, content: "{}" }
+}
+
+priv fn actor(space: str, id: str, scope: str = "manage") -> sanguine.identity.Identity {
+    sanguine.identity.Identity {
+        space_id: space.clone(),
+        principal_id: id.clone(),
+        kind: "user",
+        name: "fixture",
+        credential_id: "cred",
+        scope: scope.clone(),
+        expires_ms: 9999999999999,
+    }
+}
+
+test "magic sniffing parses PNG, JPEG, WebP and PDF and rejects mismatches and active formats" {
+    provide { std.sys.Host, sanguine.identity.Digest } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+
+        let png = stage_bytes(root, tiny_png(), "image/png", 1024)?
+        assert png.mime_type == "image/png"
+        assert png.width == .Some(2)
+        assert png.height == .Some(3)
+        assert png.sha256.len() == 64
+
+        let jpg = stage_bytes(root, tiny_jpeg(), "IMAGE/JPEG; charset=binary", 1024)?
+        assert jpg.mime_type == "image/jpeg"
+        assert jpg.width == .Some(40)
+        assert jpg.height == .Some(25)
+
+        let vp8l = stage_bytes(root, tiny_webp_vp8l(), "image/webp", 1024)?
+        assert vp8l.width == .Some(16)
+        assert vp8l.height == .Some(12)
+
+        let vp8x = stage_bytes(root, tiny_webp_vp8x(), "image/webp", 1024)?
+        assert vp8x.width == .Some(640)
+        assert vp8x.height == .Some(480)
+
+        let pdf = stage_bytes(root, tiny_pdf(), "application/pdf", 1024)?
+        assert pdf.mime_type == "application/pdf"
+        assert pdf.width.is_none()
+        assert pdf.height.is_none()
+
+        // Mismatched declared vs sniffed bytes -> UnsupportedMedia and temp cleaned up.
+        assert (try stage_bytes(root, tiny_pdf(), "image/png", 1024)) is .Err(.UnsupportedMedia)
+        assert (try stage_bytes(root, tiny_png(), "application/pdf", 1024)) is .Err(.UnsupportedMedia)
+
+        // Active formats rejected regardless of declared header.
+        let svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>")
+        let html = std.bytes.of_str("<!DOCTYPE html><html><script>alert(1)</script></html>")
+        let elf: Vec<u8> = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert (try stage_bytes(root, svg, "image/svg+xml", 1024)) is .Err(.UnsupportedMedia)
+        assert (try stage_bytes(root, svg, "image/png", 1024)) is .Err(.UnsupportedMedia)
+        assert (try stage_bytes(root, html, "text/html", 1024)) is .Err(.UnsupportedMedia)
+        assert (try stage_bytes(root, html, "application/pdf", 1024)) is .Err(.UnsupportedMedia)
+        assert (try stage_bytes(root, elf, "application/octet-stream", 1024)) is .Err(.UnsupportedMedia)
+
+        // Size limit enforced.
+        assert (try stage_bytes(root, tiny_png(), "image/png", 10)) is .Err(.TooLarge)
+
+        // Zero temp files left behind.
+        let tmp_entries = std.sys.Fs.list(std.path.join(root, ".tmp"))?
+        assert tmp_entries.is_empty()
+    }
+}
+
+test "filename sanitization removes traversal, path components and control bytes" {
+    assert sanitize_filename("../../etc/passwd") == "passwd"
+    assert sanitize_filename("..\\..\\windows\\system32\\cmd.exe") == "cmd.exe"
+    assert sanitize_filename("/abs/dir/hero.png") == "hero.png"
+    assert sanitize_filename("bad\r\n\"name;x.png") == "bad_name_x.png"
+    assert sanitize_filename("...hidden.png") == "hidden.png"
+    assert sanitize_filename("../..") == ""
+    assert content_disposition("../../etc/passwd") == "attachment; filename=\"passwd\""
+    assert content_disposition("bad\"\r\nname.png") == "attachment; filename=\"bad_name.png\""
+}
+
+test "folder hierarchy, media permissions, optimistic updates, archive and atomic audit events" {
+    provide { std.sys.Host, sanguine.storage.SQLite, sanguine.identity.Digest } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let media_dir = dir.join("media")?
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let home = sanguine.entries.create_space(mut db, "en", "index", draft("", "local"))?
+        let other = sanguine.entries.create_space(mut db, "en", "index", draft("", "local"))?
+        let space = home.key.space_id
+        let owner_id = sanguine.identity.provision(mut db, space, "user", "Owner")?
+        let editor_id = sanguine.identity.provision(mut db, space, "user", "Editor")?
+        let outsider_id = sanguine.identity.provision(mut db, other.key.space_id, "user", "Outsider")?
+        sanguine.policy.first_admin(mut db, space, owner_id)?
+        sanguine.policy.first_admin(mut db, other.key.space_id, outsider_id)?
+
+        let owner = actor(space, owner_id)
+        let editor = actor(space, editor_id)
+        let outsider = actor(other.key.space_id, outsider_id)
+
+        // Editor cannot create root folder without Space media right.
+        assert (try { let _ = create_folder(mut db, editor, "Blocked", .None)?; false }
+            catch { Error.Forbidden => true, _ => ? })
+
+        let root_folder = create_folder(mut db, owner, "Photos", .None, "req-1")?
+        let secret_folder = create_folder(mut db, owner, "Private", .None, "req-2")?
+        let sub_folder = create_folder(mut db, owner, "2026", .Some(root_folder.id.clone()), "req-3")?
+        assert sub_folder.parent_id == .Some(root_folder.id.clone())
+
+        // Duplicate sibling name rejected.
+        assert (try { let _ = create_folder(mut db, owner, "Photos", .None)?; false }
+            catch { Error.Conflict => true, _ => ? })
+
+        // Grant editor `media` ONLY on root_folder (inherited by sub_folder, NOT secret_folder).
+        let _ = sanguine.policy.update(mut db, owner,
+            sanguine.policy.Scope { kind: "folder", id: root_folder.id.clone() }, 1,
+            .Permission(sanguine.policy.Grant { subject: "principal", id: editor_id.clone(), action: "media" }, true))?
+
+        let visible_folders = list_folders(mut db, editor, .None, 50, 0)?
+        assert visible_folders.items.len() == 2
+
+        // Unauthorized folder returns identical Missing (404) as unknown/cross-Space folder.
+        assert (try { verify_upload_target(mut db, editor, secret_folder.id)?; false }
+            catch { Error.Missing => true, _ => ? })
+        assert (try { verify_upload_target(mut db, editor, "nonexistent")?; false }
+            catch { Error.Missing => true, _ => ? })
+        assert (try { verify_upload_target(mut db, outsider, root_folder.id)?; false }
+            catch { Error.Missing => true, _ => ? })
+
+        // Upload PNG into sub_folder via editor.
+        let staged = stage_bytes(media_dir, tiny_png(), "image/png", 1048576)?
+        let uploaded = commit_asset(mut db, editor, NewAsset {
+            folder_id: sub_folder.id.clone(), filename: "../../etc/passwd", alt_text: "Alt", attribution: "Credit",
+        }, staged, "req-4")?
+        assert uploaded.filename == "passwd"
+        assert uploaded.width == .Some(2)
+        assert uploaded.height == .Some(3)
+        assert uploaded.version == 1
+
+        // Upload PDF into secret_folder via owner.
+        let staged_pdf = stage_bytes(media_dir, tiny_pdf(), "application/pdf", 1048576)?
+        let secret_asset = commit_asset(mut db, owner, NewAsset {
+            folder_id: secret_folder.id.clone(), filename: "secret.pdf", alt_text: "Top secret", attribution: "",
+        }, staged_pdf, "req-5")?
+
+        // Editor only sees assets in authorized folders; direct read/download of secret_asset is Missing (404).
+        let listed = list_assets(mut db, editor, .None, .None, false, 50, 0)?
+        assert listed.items.len() == 1
+        assert listed.items[0].id == uploaded.id
+        assert (try { let _ = get_asset(mut db, editor, secret_asset.id)?; false }
+            catch { Error.Missing => true, _ => ? })
+        assert (try { let _ = download_asset(mut db, editor, media_dir, secret_asset.id, 1048576)?; false }
+            catch { Error.Missing => true, _ => ? })
+
+        // Move into unauthorized destination fails Missing (404); move to authorized root_folder succeeds.
+        assert (try {
+            let _ = update_asset(mut db, editor, uploaded.id,
+                AssetUpdate { version: 1, folder_id: .Some(secret_folder.id.clone()) })?
+            false
+        } catch { Error.Missing => true, _ => ? })
+        let moved = update_asset(mut db, editor, uploaded.id, AssetUpdate {
+            version: 1,
+            alt_text: .Some("Updated alt"),
+            attribution: .Some("New credit"),
+            filename: .Some("hero.png"),
+            folder_id: .Some(root_folder.id.clone()),
+        }, "req-6")?
+        assert moved.version == 2
+        assert moved.folder_id == root_folder.id
+        assert moved.filename == "hero.png"
+
+        // Stale version returns Conflict (409).
+        assert (try {
+            let _ = update_asset(mut db, editor, uploaded.id,
+                AssetUpdate { version: 1, alt_text: .Some("Stale") })?
+            false
+        } catch { Error.Conflict => true, _ => ? })
+
+        // Download returns exact bytes.
+        let dl = download_asset(mut db, editor, media_dir, uploaded.id, 1048576)?
+        assert dl.mime_type == "image/png"
+        assert dl.bytes == tiny_png()
+
+        // Archive with stale version fails Conflict; archive with current version succeeds and hides from default list.
+        assert (try { let _ = archive_asset(mut db, editor, uploaded.id, 1)?; false }
+            catch { Error.Conflict => true, _ => ? })
+        let archived = archive_asset(mut db, editor, uploaded.id, 2, "req-7")?
+        assert archived.version == 3
+        assert archived.archived_at.is_some()
+        assert list_assets(mut db, editor, .None, .None, false, 50, 0)?.items.is_empty()
+        assert list_assets(mut db, editor, .None, .None, true, 50, 0)?.items.len() == 1
+
+        // Every media mutation recorded an audit_events + outbox entry atomically.
+        let events = db.query("""
+            SELECT action FROM audit_events WHERE space_id=? AND action IN
+            ('folder.create','asset.create','asset.move','asset.archive') ORDER BY occurred_ms, event_id
+            """, [.Text(space.clone())])?
+        assert events.len() == 7
+        let outbox = db.query("SELECT 1 FROM outbox WHERE space_id=?", [.Text(space.clone())])?
+        assert outbox.len() >= 7
+    }
+}

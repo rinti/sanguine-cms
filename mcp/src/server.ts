@@ -58,6 +58,43 @@ function negotiateProtocolVersion(requested: unknown): string {
   return DEFAULT_PROTOCOL_VERSION;
 }
 
+function decodeStrictBase64(encoded: string): Uint8Array | null {
+  const normalized = encoded.replace(/\s+/g, "");
+  if (normalized.length === 0 || normalized.length % 4 !== 0) {
+    return null;
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {
+    return null;
+  }
+  const bytes = Buffer.from(normalized, "base64");
+  if (bytes.length === 0) {
+    return null;
+  }
+  return bytes;
+}
+
+function buildResolvedPath(tool: ToolDefinition, args: Record<string, unknown>): string {
+  let resolved = tool.path;
+  for (const param of tool.pathParams ?? []) {
+    const val = String(args[param] ?? "");
+    resolved = resolved.replace(`{${param}}`, encodeURIComponent(val));
+  }
+  if (tool.queryParams && tool.queryParams.length > 0) {
+    const qs = new URLSearchParams();
+    for (const key of tool.queryParams) {
+      const value = args[key];
+      if (value !== undefined) {
+        qs.set(key, String(value));
+      }
+    }
+    const query = qs.toString();
+    if (query.length > 0) {
+      resolved = `${resolved}?${query}`;
+    }
+  }
+  return resolved;
+}
+
 export class McpServer {
   readonly #config: Config;
   readonly #client: SanguineHttpClient;
@@ -257,12 +294,70 @@ export class McpServer {
       });
     }
 
-    const result = await this.#client.request({
-      method: tool.method,
-      path: tool.path,
-      auth: tool.auth,
-      body: tool.method === "GET" ? undefined : validation.value,
-    });
+    const validated = validation.value;
+    const resolvedPath = buildResolvedPath(tool, validated);
+    const kind = tool.requestKind ?? (tool.method === "GET" ? "query" : "json");
+
+    let result;
+    if (kind === "binary-upload") {
+      const rawBytes = decodeStrictBase64(String(validated.content_base64 ?? ""));
+      if (!rawBytes) {
+        return this.#ok(id, {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  error: {
+                    code: "invalid_arguments",
+                    path: "/content_base64",
+                    message: "Expected non-empty valid base64 payload",
+                  },
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        });
+      }
+      result = await this.#client.request({
+        method: tool.method,
+        path: resolvedPath,
+        auth: tool.auth,
+        rawBody: rawBytes,
+        contentType: String(validated.content_type ?? ""),
+      });
+    } else if (kind === "binary-download") {
+      result = await this.#client.request({
+        method: tool.method,
+        path: resolvedPath,
+        auth: tool.auth,
+        responseMode: "binary",
+      });
+    } else if (kind === "query") {
+      result = await this.#client.request({
+        method: tool.method,
+        path: resolvedPath,
+        auth: tool.auth,
+      });
+    } else {
+      const bodyPayload: Record<string, unknown> = {};
+      const pathSet = new Set(tool.pathParams ?? []);
+      const querySet = new Set(tool.queryParams ?? []);
+      for (const [k, v] of Object.entries(validated)) {
+        if (!pathSet.has(k) && !querySet.has(k)) {
+          bodyPayload[k] = v;
+        }
+      }
+      result = await this.#client.request({
+        method: tool.method,
+        path: resolvedPath,
+        auth: tool.auth,
+        body: bodyPayload,
+      });
+    }
 
     if (!result.ok) {
       return this.#ok(id, {
@@ -337,6 +432,9 @@ export class McpServer {
 
       case "sanguine://spaces":
         return this.#readApiResource(id, uri, "/v1/manage/spaces", "manage");
+
+      case "sanguine://folders":
+        return this.#readApiResource(id, uri, "/v1/manage/folders", "manage");
 
       default:
         return this.#err(id, ERR_RESOURCE_NOT_FOUND, `Resource not found: ${uri}`, { uri });

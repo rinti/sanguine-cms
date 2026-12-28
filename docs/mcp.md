@@ -102,6 +102,14 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_edit_group` | `editGroup` | `POST /v1/manage/policy/groups` | `false` | `true` | `false` | Create a group by name (`add: true`) or delete an empty group by ID (`add: false`) with optimistic `version`. |
 | `sanguine_edit_membership` | `editMembership` | `POST /v1/manage/policy/members` | `false` | `true` | `false` | Add or remove `{ group_id, principal_id }` at `scope` with optimistic `version`. |
 | `sanguine_edit_grant` | `editGrant` | `POST /v1/manage/policy/grants` | `false` | `true` | `false` | Grant or revoke `{ subject, id, action }` at `scope` with optimistic `version`. |
+| `sanguine_list_folders` | `listFolders` | `GET /v1/manage/folders` | `true` | `false` | `true` | List authorized media folders with optional `parent_id`, `limit` and `offset`. |
+| `sanguine_create_folder` | `createFolder` | `POST /v1/manage/folders` | `false` | `false` | `false` | Create a media folder with `name` and optional `parent_id`. |
+| `sanguine_list_assets` | `listAssets` | `GET /v1/manage/assets` | `true` | `false` | `true` | List authorized media assets filtered by `folder_id`, `q`, `include_archived`, `limit` and `offset`. |
+| `sanguine_upload_asset` | `uploadAsset` | `POST /v1/manage/assets` | `false` | `false` | `false` | Upload a base64-encoded PNG, JPEG, WebP or PDF into `folder_id` with magic-byte verification. |
+| `sanguine_get_asset` | `getAsset` | `GET /v1/manage/assets/{id}` | `true` | `false` | `true` | Read metadata for one authorized media asset. |
+| `sanguine_update_asset` | `updateAsset` | `PATCH /v1/manage/assets/{id}` | `false` | `false` | `false` | Update `alt_text`, `attribution`, `filename` or `folder_id` guarded by expected `version`. |
+| `sanguine_archive_asset` | `archiveAsset` | `POST /v1/manage/assets/{id}/archive` | `false` | `true` | `false` | Archive an active media asset guarded by expected `version`. |
+| `sanguine_download_asset_content` | `downloadAssetContent` | `GET /v1/manage/assets/{id}/content` | `true` | `false` | `true` | Download authorized raw asset bytes (returned as base64 with `content_type` and `content_disposition`). |
 
 ### Tool errors
 
@@ -127,6 +135,7 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://health` | `GET /v1/health` | None | Live liveness status JSON. |
 | `sanguine://me` | `GET /v1/manage/me` | `SANGUINE_API_TOKEN` | Authenticated principal and Space metadata. |
 | `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
+| `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
 
 Unknown resource URIs return JSON-RPC error `-32002`.
 

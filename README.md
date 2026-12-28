@@ -50,8 +50,10 @@ Only unset variables use defaults. Supply UTF-8 values.
 | Variable | Default | Accepted values |
 | --- | --- | --- |
 | `SANGUINE_DB_PATH` | `sanguine.sqlite3` | Absolute path or path relative to the working directory. Use a nonblank filename. Directory endings, ASCII control characters, `:memory:` and `file:` URIs are rejected. |
+| `SANGUINE_MEDIA_DIR` | `sanguine-media` (sibling of `SANGUINE_DB_PATH`) | Local directory path for private blobs. Blank paths, control characters, traversal (`..`), `:memory:` and `file:` URIs are rejected. |
 | `SANGUINE_LISTEN` | `127.0.0.1:8080` | Loopback address `127.0.0.1` or `[::1]` with a decimal port from 1 to 65535. |
 | `SANGUINE_MAX_BODY_BYTES` | `1048576` | 1 to 67108864 bytes (64 MiB), decimal digits only. |
+| `SANGUINE_MAX_UPLOAD_BYTES` | `10485760` | 1 to 104857600 bytes (100 MiB), decimal digits only. |
 | `SANGUINE_REQUEST_TIMEOUT_MS` | `10000` | 1 to 300000 milliseconds, decimal digits only. |
 
 ```sh
@@ -83,7 +85,7 @@ subshell.
 `migrate` creates a missing file and applies all pending migrations in one
 transaction. Repeating it on a current database leaves the history unchanged.
 `status` opens an existing file read-only. Both print the installed and latest
-versions, for example `schema=5 latest=5 state=current`. An empty file reports
+versions, for example `schema=6 latest=6 state=current`. An empty file reports
 `state=pending`. A missing file on `status`, an inconsistent history, a newer
 schema or a database error produces a diagnostic on stderr and exit code 1.
 
@@ -124,6 +126,12 @@ Use the [policy guide](docs/policy.md) to bootstrap an administrator and delegat
 Migration 5 records audit events and enqueues jobs with domain writes.
 See [audit events and durable jobs](docs/events.md) for local worker commands,
 idempotency keys and terminal failure inspection.
+
+## Private media library
+
+Migration 6 adds Space-scoped media folders and private assets with bounded
+streaming uploads, magic-byte sniffing, and authorized downloads. See the
+[private media guide](docs/media.md).
 
 ## Module boundaries
 

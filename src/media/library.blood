@@ -1,0 +1,712 @@
+namespace sanguine.media
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Invalid,
+    Forbidden,
+    Missing,
+    Conflict,
+    UnsupportedMedia,
+    TooLarge,
+    Storage,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Folder {
+    pub id: str,
+    pub space_id: str,
+    pub parent_id: Option<str>,
+    pub name: str,
+    pub created_by: str,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+@derive(std.Json)
+pub struct FolderPage {
+    pub items: Vec<Folder>,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Asset {
+    pub id: str,
+    pub space_id: str,
+    pub folder_id: str,
+    pub filename: str,
+    pub mime_type: str,
+    pub byte_size: i64,
+    pub sha256: str,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub alt_text: str,
+    pub attribution: str,
+    pub version: i64,
+    pub archived_at: Option<i64>,
+    pub created_by: str,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+@derive(std.Json)
+pub struct AssetPage {
+    pub items: Vec<Asset>,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+pub struct NewAsset {
+    pub folder_id: str,
+    pub filename: str,
+    pub alt_text: str = "",
+    pub attribution: str = "",
+}
+
+pub struct AssetUpdate {
+    pub version: i64,
+    pub alt_text: Option<str> = .None,
+    pub attribution: Option<str> = .None,
+    pub filename: Option<str> = .None,
+    pub folder_id: Option<str> = .None,
+}
+
+pub struct StagedBlob {
+    pub storage_key: str,
+    pub blob_path: str,
+    pub mime_type: str,
+    pub byte_size: i64,
+    pub sha256: str,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+pub struct Download {
+    pub mime_type: str,
+    pub filename: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct Hasher {
+    priv state: Vec<u8>,
+}
+
+pub fn Hasher.new() -> Hasher needs { sanguine.identity.Digest } fails { Error } {
+    let state = Vec.filled<u8>(256, 0)
+    let slice = state.items.slice_mut(0, 256)
+    if sanguine.identity.Digest.sha256_init(mut slice) != 1 { fail .Storage }
+    Hasher { state }
+}
+
+pub fn Hasher.update(mut h: Hasher, data: [u8]) needs { sanguine.identity.Digest } fails { Error } {
+    let slice = h.state.items.slice_mut(0, 256)
+    if sanguine.identity.Digest.sha256_update(mut slice, data) != 1 { fail .Storage }
+}
+
+pub fn Hasher.finish(mut h: Hasher) -> str needs { sanguine.identity.Digest } fails { Error } {
+    let out = Vec.filled<u8>(32, 0)
+    let state = h.state.items.slice_mut(0, 256)
+    let dst = out.items.slice_mut(0, 32)
+    if sanguine.identity.Digest.sha256_final(mut state, mut dst) != 1 { fail .Storage }
+    std.enc.hex_str(out)
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { _ => fail .Storage }
+    id.text()
+}
+
+pub fn ensure_dirs(media_dir: str) needs { std.sys.Fs } fails { Error } {
+    let blobs = std.path.join(media_dir, "blobs")
+    let tmp = std.path.join(media_dir, ".tmp")
+    std.sys.Fs.make_dir_all(blobs) catch { _ => fail .Storage }
+    std.sys.Fs.make_dir_all(tmp) catch { _ => fail .Storage }
+}
+
+pub fn temp_path(media_dir: str) -> str needs { std.sys.Random } fails { Error } {
+    let name = "${new_id()?}.part"
+    std.path.join(std.path.join(media_dir, ".tmp"), name)
+}
+
+priv fn valid_storage_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let lower_hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !lower_hex && b != 45 { return false }
+    }
+    true
+}
+
+pub fn blob_path(media_dir: str, storage_key: str) -> str fails { Error } {
+    if !valid_storage_key(storage_key) { fail .Storage }
+    std.path.join(std.path.join(media_dir, "blobs"), storage_key)
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Inspect a streamed temp file, fsync it, and atomically rename it into SANGUINE_MEDIA_DIR/blobs/.
+pub fn finalize_staged(media_dir: str, tmp_path: str, move fd: std.os.Fd, byte_size: u64,
+    sha256: str, declared_mime: str) -> StagedBlob
+    needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    errdefer remove_quiet(tmp_path)
+    let probed = {
+        defer std.sys.Fs.close_quiet(move fd)
+        let info = inspect_file(fd, byte_size, declared_mime)?
+        std.sys.Fs.sync(fd, .Stable) catch { _ => fail .Storage }
+        info
+    }
+    let key = new_id()?
+    let dst = blob_path(media_dir, key)?
+    std.sys.Fs.rename(tmp_path, dst) catch { _ => fail .Storage }
+    StagedBlob {
+        storage_key: key,
+        blob_path: dst,
+        mime_type: probed.mime_type,
+        byte_size: byte_size.to_i64(),
+        sha256: sha256.clone(),
+        width: probed.width,
+        height: probed.height,
+    }
+}
+
+/// Stage an in-memory payload through the same temp-file + fsync + rename pipeline (used by tests).
+pub fn stage_bytes(media_dir: str, data: [u8], declared_mime: str, max_bytes: u64) -> StagedBlob
+    needs { std.sys.Fs, std.sys.Random, sanguine.identity.Digest } fails { Error } {
+    if data.len() == 0 { fail .Invalid }
+    if data.len() > max_bytes { fail .TooLarge }
+    ensure_dirs(media_dir)?
+    let tmp = temp_path(media_dir)?
+    errdefer remove_quiet(tmp)
+    let hasher = Hasher.new()?
+    let fd = std.sys.Fs.open(tmp, .ReadWriteCreateNew) catch { _ => fail .Storage }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, data) catch { _ => fail Error.Storage }
+        hasher.update(data)?
+        hasher.finish()?
+    } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        },
+    }
+    finalize_staged(media_dir, tmp, move fd, data.len(), wrote, declared_mime)?
+}
+
+priv fn text(value: sanguine.storage.Value) -> str fails { sanguine.storage.Error } {
+    let .Text(s) = value else { fail .InvalidValue }
+    s.clone()
+}
+
+priv fn opt_text(value: sanguine.storage.Value) -> Option<str> fails { sanguine.storage.Error } {
+    match value {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail .InvalidValue,
+    }
+}
+
+priv fn integer(value: sanguine.storage.Value) -> i64 fails { sanguine.storage.Error } {
+    let .Integer(n) = value else { fail .InvalidValue }
+    n
+}
+
+priv fn opt_int(value: sanguine.storage.Value) -> Option<i64> fails { sanguine.storage.Error } {
+    match value {
+        .Null => .None,
+        .Integer(n) => .Some(n),
+        _ => fail .InvalidValue,
+    }
+}
+
+priv fn bounds(limit: i64, offset: i64) fails { Error } {
+    if limit < 1 || limit > 100 || offset < 0 { fail .Invalid }
+}
+
+priv fn check_text(value: str, max_len: u64) fails { Error } {
+    if value.len() > max_len { fail .Invalid }
+    for c in value.chars() {
+        if c < 32 || c == 127 { fail .Invalid }
+    }
+}
+
+priv fn check_folder_name(name: str) fails { Error } {
+    if name.is_empty() || name.trim() != name || name.len() > 128 { fail .Invalid }
+    if name == "." || name == ".." { fail .Invalid }
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == 47 || c == 92 { fail .Invalid }
+    }
+}
+
+/// True only when the folder exists in the caller's Space and the caller holds `media`.
+pub fn can_access_folder(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, folder_id: str) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    if actor.scope != "manage" || folder_id.is_empty() { return false }
+    let exists = !db.query("SELECT 1 FROM asset_folders WHERE space_id=? AND id=?",
+        [.Text(actor.space_id.clone()), .Text(folder_id.clone())])?.is_empty()
+    if !exists { return false }
+    let caps = sanguine.policy.effective(mut db, actor.space_id, actor.principal_id,
+        sanguine.policy.Scope { kind: "folder", id: folder_id.clone() })?
+    caps.actions.contains("media")
+}
+
+pub fn verify_upload_target(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, folder_id: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if folder_id.is_empty() { fail .Invalid }
+    if !can_access_folder(mut db, actor, folder_id)? { fail .Missing }
+}
+
+priv fn folder_from_row(row: Vec<sanguine.storage.Value>) -> Folder fails { sanguine.storage.Error } {
+    Folder {
+        id: text(row[0])?,
+        space_id: text(row[1])?,
+        parent_id: opt_text(row[2])?,
+        name: text(row[3])?,
+        created_by: text(row[4])?,
+        created_ms: integer(row[5])?,
+        updated_ms: integer(row[6])?,
+    }
+}
+
+priv fn asset_from_row(row: Vec<sanguine.storage.Value>) -> Asset fails { sanguine.storage.Error } {
+    Asset {
+        id: text(row[0])?,
+        space_id: text(row[1])?,
+        folder_id: text(row[2])?,
+        filename: text(row[3])?,
+        mime_type: text(row[4])?,
+        byte_size: integer(row[5])?,
+        sha256: text(row[6])?,
+        width: opt_int(row[7])?,
+        height: opt_int(row[8])?,
+        alt_text: text(row[9])?,
+        attribution: text(row[10])?,
+        version: integer(row[11])?,
+        archived_at: opt_int(row[12])?,
+        created_by: text(row[13])?,
+        created_ms: integer(row[14])?,
+        updated_ms: integer(row[15])?,
+    }
+}
+
+pub fn list_folders(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    parent_id: Option<str> = .None, limit: i64 = 50, offset: i64 = 0) -> FolderPage
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    bounds(limit, offset)?
+    let parent_param = sanguine.storage.Value.Null
+    let filter_parent: i64 = 0
+    if parent_id is .Some(pid) {
+        if !can_access_folder(mut db, actor, pid)? { fail .Missing }
+        parent_param = .Text(pid.clone())
+        filter_parent = 1
+    }
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id=g.space_id AND p.id=g.principal_id AND p.disabled=0
+            JOIN policy_nodes n ON n.space_id=g.space_id AND n.kind='folder'
+            WHERE g.space_id=?1 AND g.principal_id=?2 AND (
+                (g.kind='space' AND g.target=?1 AND g.action IN ('admin','media')) OR
+                (g.kind='folder' AND g.target=n.id AND g.action='media'))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id=?1 AND n.kind='folder' AND n.parent_id=a.id
+        )
+        SELECT af.id, af.space_id, af.parent_id, coalesce(f.name, af.id),
+               coalesce(f.created_by, ''), coalesce(f.created_ms, 0), coalesce(f.updated_ms, 0)
+        FROM allowed a
+        JOIN asset_folders af ON af.space_id=?1 AND af.id=a.id
+        LEFT JOIN folders f ON f.space_id=af.space_id AND f.id=af.id
+        WHERE (?3 = 0 OR af.parent_id = ?4)
+        ORDER BY coalesce(f.name, af.id) ASC, af.id ASC
+        LIMIT ?5 OFFSET ?6
+        """, [
+        .Text(actor.space_id.clone()), .Text(actor.principal_id.clone()),
+        .Integer(filter_parent), move parent_param,
+        .Integer(limit + 1), .Integer(offset),
+    ])?
+    let has_more = rows.len() > limit.to_u64()
+    let count = if has_more { limit.to_u64() } else { rows.len() }
+    let items: Vec<Folder> = []
+    for i in 0..count {
+        items.push(folder_from_row(rows[i])?)
+    }
+    FolderPage { items, limit, offset, has_more }
+}
+
+priv fn check_parent_acyclic(mut db: sanguine.storage.Connection, space: str, folder_id: str, parent_id: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if folder_id == parent_id { fail .Conflict }
+    let rows = db.query("""
+        WITH RECURSIVE chain(id, parent_id, depth) AS (
+            SELECT id, parent_id, 1 FROM asset_folders WHERE space_id=?1 AND id=?2
+            UNION ALL
+            SELECT af.id, af.parent_id, c.depth + 1
+            FROM chain c JOIN asset_folders af ON af.space_id=?1 AND af.id=c.parent_id
+            WHERE c.depth < 65
+        )
+        SELECT id, depth FROM chain
+        """, [.Text(space.clone()), .Text(parent_id.clone())])?
+    if rows.is_empty() { fail .Missing }
+    let seen: Vec<str> = []
+    for row in rows {
+        let cur = text(row[0])?
+        let depth = integer(row[1])?
+        if cur == folder_id || seen.contains(cur) || depth > 64 { fail .Conflict }
+        seen.push(move cur)
+    }
+}
+
+pub fn create_folder(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    name: str, parent_id: Option<str> = .None, request_id: str = "") -> Folder
+    needs { sanguine.storage.SQLite, std.sys.Random, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    check_folder_name(name)?
+    let id = new_id()?
+    db.transaction { mut tx =>
+        let parent_val = sanguine.storage.Value.Null
+        let scope_kind = "space"
+        let scope_id = actor.space_id.clone()
+        let dest_parent = ""
+        if parent_id is .Some(pid) {
+            if pid.is_empty() { fail Error.Invalid }
+            if !can_access_folder(mut tx, actor, pid)? { fail Error.Missing }
+            check_parent_acyclic(mut tx, actor.space_id, id, pid)?
+            parent_val = .Text(pid.clone())
+            scope_kind = "folder"
+            scope_id = pid.clone()
+            dest_parent = pid.clone()
+        } else {
+            let caps = sanguine.policy.effective(mut tx, actor.space_id, actor.principal_id,
+                sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+            if !caps.actions.contains("media") { fail Error.Forbidden }
+        }
+        let dup_parent = match parent_id {
+            .Some(pid) => sanguine.storage.Value.Text(pid.clone()),
+            .None => sanguine.storage.Value.Null,
+        }
+        let existing = tx.query("""
+            SELECT 1 FROM asset_folders af
+            LEFT JOIN folders f ON f.space_id=af.space_id AND f.id=af.id
+            WHERE af.space_id=?1 AND af.parent_id IS ?2 AND coalesce(f.name, af.id)=?3
+            LIMIT 1
+            """, [.Text(actor.space_id.clone()), move dup_parent, .Text(name.clone())])?
+        if !existing.is_empty() { fail Error.Conflict }
+        let now = sanguine.storage.now_ms()
+        let _ = tx.execute("INSERT INTO asset_folders(space_id, id, parent_id) VALUES (?, ?, ?)", [
+            .Text(actor.space_id.clone()), .Text(id.clone()), move parent_val,
+        ])?
+        let _ = tx.execute("""
+            INSERT INTO folders(space_id, id, name, created_by, created_ms, updated_ms)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """, [
+            .Text(actor.space_id.clone()), .Text(id.clone()), .Text(name.clone()),
+            .Text(actor.principal_id.clone()), .Integer(now), .Integer(now),
+        ])?
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "folder.create",
+            target_kind: "folder",
+            target_id: id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: move scope_kind,
+            scope_id: move scope_id,
+            destination_parent_id: move dest_parent,
+        })?
+        Folder {
+            id: id.clone(),
+            space_id: actor.space_id.clone(),
+            parent_id: parent_id.clone(),
+            name: name.clone(),
+            created_by: actor.principal_id.clone(),
+            created_ms: now,
+            updated_ms: now,
+        }
+    }?
+}
+
+pub fn commit_asset(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    input: NewAsset, staged: StagedBlob, request_id: str = "") -> Asset
+    needs { sanguine.storage.SQLite, std.sys.Random, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if input.folder_id.is_empty() { fail .Invalid }
+    check_text(input.alt_text, 2000)?
+    check_text(input.attribution, 1000)?
+    let filename = sanitize_filename(input.filename)
+    if filename.is_empty() {
+        filename = "asset${default_extension(staged.mime_type)}"
+    }
+    let id = new_id()?
+    db.transaction { mut tx =>
+        if !can_access_folder(mut tx, actor, input.folder_id)? { fail Error.Missing }
+        let now = sanguine.storage.now_ms()
+        let width_val = match staged.width { .Some(w) => sanguine.storage.Value.Integer(w), .None => sanguine.storage.Value.Null }
+        let height_val = match staged.height { .Some(h) => sanguine.storage.Value.Integer(h), .None => sanguine.storage.Value.Null }
+        let _ = tx.execute("""
+            INSERT INTO assets(
+                space_id, id, folder_id, storage_key, filename, mime_type, byte_size, sha256,
+                width, height, alt_text, attribution, version, archived_at, created_by, created_ms, updated_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?)
+            """, [
+            .Text(actor.space_id.clone()), .Text(id.clone()), .Text(input.folder_id.clone()),
+            .Text(staged.storage_key.clone()), .Text(filename.clone()), .Text(staged.mime_type.clone()),
+            .Integer(staged.byte_size), .Text(staged.sha256.clone()),
+            move width_val, move height_val,
+            .Text(input.alt_text.clone()), .Text(input.attribution.clone()),
+            .Text(actor.principal_id.clone()), .Integer(now), .Integer(now),
+        ])?
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "asset.create",
+            target_kind: "asset",
+            target_id: id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "folder",
+            scope_id: input.folder_id.clone(),
+            destination_parent_id: input.folder_id.clone(),
+        })?
+        Asset {
+            id: id.clone(),
+            space_id: actor.space_id.clone(),
+            folder_id: input.folder_id.clone(),
+            filename: filename.clone(),
+            mime_type: staged.mime_type.clone(),
+            byte_size: staged.byte_size,
+            sha256: staged.sha256.clone(),
+            width: staged.width,
+            height: staged.height,
+            alt_text: input.alt_text.clone(),
+            attribution: input.attribution.clone(),
+            version: 1,
+            archived_at: .None,
+            created_by: actor.principal_id.clone(),
+            created_ms: now,
+            updated_ms: now,
+        }
+    }?
+}
+
+pub fn list_assets(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    folder_id: Option<str> = .None, query: Option<str> = .None,
+    include_archived: bool = false, limit: i64 = 50, offset: i64 = 0) -> AssetPage
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    bounds(limit, offset)?
+    let folder_val = sanguine.storage.Value.Null
+    let filter_folder: i64 = 0
+    if folder_id is .Some(fid) {
+        if !can_access_folder(mut db, actor, fid)? { fail .Missing }
+        folder_val = .Text(fid.clone())
+        filter_folder = 1
+    }
+    let q_text = ""
+    if query is .Some(q) {
+        check_text(q, 256)?
+        q_text = q.trim()
+    }
+    let inc: i64 = if include_archived { 1 } else { 0 }
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id=g.space_id AND p.id=g.principal_id AND p.disabled=0
+            JOIN policy_nodes n ON n.space_id=g.space_id AND n.kind='folder'
+            WHERE g.space_id=?1 AND g.principal_id=?2 AND (
+                (g.kind='space' AND g.target=?1 AND g.action IN ('admin','media')) OR
+                (g.kind='folder' AND g.target=n.id AND g.action='media'))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id=?1 AND n.kind='folder' AND n.parent_id=a.id
+        )
+        SELECT a.id, a.space_id, a.folder_id, a.filename, a.mime_type, a.byte_size, a.sha256,
+               a.width, a.height, a.alt_text, a.attribution, a.version, a.archived_at,
+               a.created_by, a.created_ms, a.updated_ms
+        FROM assets a
+        JOIN allowed f ON f.id=a.folder_id
+        WHERE a.space_id=?1
+          AND (?3 = 0 OR a.folder_id = ?4)
+          AND (?5 = 1 OR a.archived_at IS NULL)
+          AND (?6 = '' OR instr(lower(a.filename), lower(?6)) > 0
+               OR instr(lower(a.alt_text), lower(?6)) > 0
+               OR instr(lower(a.attribution), lower(?6)) > 0)
+        ORDER BY a.created_ms DESC, a.id ASC
+        LIMIT ?7 OFFSET ?8
+        """, [
+        .Text(actor.space_id.clone()), .Text(actor.principal_id.clone()),
+        .Integer(filter_folder), move folder_val,
+        .Integer(inc), .Text(q_text),
+        .Integer(limit + 1), .Integer(offset),
+    ])?
+    let has_more = rows.len() > limit.to_u64()
+    let count = if has_more { limit.to_u64() } else { rows.len() }
+    let items: Vec<Asset> = []
+    for i in 0..count {
+        items.push(asset_from_row(rows[i])?)
+    }
+    AssetPage { items, limit, offset, has_more }
+}
+
+priv fn load_asset_and_key(mut db: sanguine.storage.Connection, space: str, asset_id: str) -> (Asset, str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if asset_id.is_empty() { fail .Missing }
+    let rows = db.query("""
+        SELECT id, space_id, folder_id, filename, mime_type, byte_size, sha256,
+               width, height, alt_text, attribution, version, archived_at,
+               created_by, created_ms, updated_ms, storage_key
+        FROM assets WHERE space_id=? AND id=?
+        """, [.Text(space.clone()), .Text(asset_id.clone())])?
+    if rows.is_empty() { fail .Missing }
+    (asset_from_row(rows[0])?, text(rows[0][16])?)
+}
+
+pub fn get_asset(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, asset_id: str) -> Asset
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    let (asset, _) = load_asset_and_key(mut db, actor.space_id, asset_id)?
+    if !can_access_folder(mut db, actor, asset.folder_id)? { fail .Missing }
+    asset
+}
+
+pub fn update_asset(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    asset_id: str, patch: AssetUpdate, request_id: str = "") -> Asset
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if patch.version < 1 { fail .Invalid }
+    if patch.alt_text is .Some(alt) { check_text(alt, 2000)? }
+    if patch.attribution is .Some(attr) { check_text(attr, 1000)? }
+    let clean_name: Option<str> = .None
+    if patch.filename is .Some(raw) {
+        let safe = sanitize_filename(raw)
+        if safe.is_empty() { fail .Invalid }
+        clean_name = .Some(safe)
+    }
+    db.transaction { mut tx =>
+        let (current, _) = load_asset_and_key(mut tx, actor.space_id, asset_id)?
+        if !can_access_folder(mut tx, actor, current.folder_id)? { fail Error.Missing }
+        let next_folder = current.folder_id.clone()
+        let moved = false
+        if patch.folder_id is .Some(dest) {
+            if dest.is_empty() { fail Error.Invalid }
+            if dest != current.folder_id {
+                if !can_access_folder(mut tx, actor, dest)? { fail Error.Missing }
+                next_folder = dest.clone()
+                moved = true
+            }
+        }
+        if current.archived_at.is_some() || current.version != patch.version { fail Error.Conflict }
+        let next_name = match clean_name { .Some(v) => v.clone(), .None => current.filename.clone() }
+        let next_alt = match patch.alt_text { .Some(v) => v.clone(), .None => current.alt_text.clone() }
+        let next_attr = match patch.attribution { .Some(v) => v.clone(), .None => current.attribution.clone() }
+        let now = sanguine.storage.now_ms()
+        let count = tx.execute("""
+            UPDATE assets
+            SET folder_id=?, filename=?, alt_text=?, attribution=?, version=version+1, updated_ms=?
+            WHERE space_id=? AND id=? AND version=? AND archived_at IS NULL
+            """, [
+            .Text(next_folder.clone()), .Text(next_name.clone()),
+            .Text(next_alt.clone()), .Text(next_attr.clone()), .Integer(now),
+            .Text(actor.space_id.clone()), .Text(asset_id.clone()), .Integer(patch.version),
+        ])?
+        if count != 1 { fail Error.Conflict }
+        let event = sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: if moved { "asset.move" } else { "asset.update" },
+            target_kind: "asset",
+            target_id: asset_id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "folder",
+            scope_id: next_folder.clone(),
+            source_parent_id: if moved { current.folder_id.clone() } else { "" },
+            destination_parent_id: if moved { next_folder.clone() } else { "" },
+        }
+        tx.record(actor.space_id, event)?
+        Asset {
+            id: current.id,
+            space_id: current.space_id,
+            folder_id: next_folder,
+            filename: next_name,
+            mime_type: current.mime_type,
+            byte_size: current.byte_size,
+            sha256: current.sha256,
+            width: current.width,
+            height: current.height,
+            alt_text: next_alt,
+            attribution: next_attr,
+            version: current.version + 1,
+            archived_at: .None,
+            created_by: current.created_by,
+            created_ms: current.created_ms,
+            updated_ms: now,
+        }
+    }?
+}
+
+pub fn archive_asset(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    asset_id: str, expected_version: i64, request_id: str = "") -> Asset
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if expected_version < 1 { fail .Invalid }
+    db.transaction { mut tx =>
+        let (current, _) = load_asset_and_key(mut tx, actor.space_id, asset_id)?
+        if !can_access_folder(mut tx, actor, current.folder_id)? { fail Error.Missing }
+        if current.archived_at.is_some() || current.version != expected_version { fail Error.Conflict }
+        let now = sanguine.storage.now_ms()
+        let count = tx.execute("""
+            UPDATE assets
+            SET archived_at=?, version=version+1, updated_ms=?
+            WHERE space_id=? AND id=? AND version=? AND archived_at IS NULL
+            """, [
+            .Integer(now), .Integer(now),
+            .Text(actor.space_id.clone()), .Text(asset_id.clone()), .Integer(expected_version),
+        ])?
+        if count != 1 { fail Error.Conflict }
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "asset.archive",
+            target_kind: "asset",
+            target_id: asset_id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "folder",
+            scope_id: current.folder_id.clone(),
+        })?
+        Asset {
+            id: current.id,
+            space_id: current.space_id,
+            folder_id: current.folder_id,
+            filename: current.filename,
+            mime_type: current.mime_type,
+            byte_size: current.byte_size,
+            sha256: current.sha256,
+            width: current.width,
+            height: current.height,
+            alt_text: current.alt_text,
+            attribution: current.attribution,
+            version: current.version + 1,
+            archived_at: .Some(now),
+            created_by: current.created_by,
+            created_ms: current.created_ms,
+            updated_ms: now,
+        }
+    }?
+}
+
+pub fn download_asset(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    media_dir: str, asset_id: str, max_bytes: u64) -> Download
+    needs { sanguine.storage.SQLite, std.sys.Fs } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    let (asset, key) = load_asset_and_key(mut db, actor.space_id, asset_id)?
+    if !can_access_folder(mut db, actor, asset.folder_id)? { fail .Missing }
+    let path = blob_path(media_dir, key)?
+    let cap = if asset.byte_size.to_u64() > max_bytes { asset.byte_size.to_u64() } else { max_bytes }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, cap) catch { _ => fail .Storage }
+    Download {
+        mime_type: asset.mime_type,
+        filename: asset.filename,
+        bytes: std.bytes.Bytes.into_vec(move data),
+    }
+}

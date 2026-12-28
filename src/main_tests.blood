@@ -6,8 +6,10 @@ test "config prints the defaults" {
         assert main()? == 0
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("SANGUINE_DB_PATH=sanguine.sqlite3\n")
+        assert output.contains("SANGUINE_MEDIA_DIR=sanguine-media\n")
         assert output.contains("SANGUINE_LISTEN=127.0.0.1:8080\n")
         assert output.contains("SANGUINE_MAX_BODY_BYTES=1048576\n")
+        assert output.contains("SANGUINE_MAX_UPLOAD_BYTES=10485760\n")
         assert output.contains("SANGUINE_REQUEST_TIMEOUT_MS=10000\n")
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
     }
@@ -17,14 +19,18 @@ test "config honors environment overrides" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.push_arg("config")
         std.sys.Env.Test.set("SANGUINE_DB_PATH", "/tmp/team space.sqlite3")
+        std.sys.Env.Test.set("SANGUINE_MEDIA_DIR", "/tmp/team media")
         std.sys.Env.Test.set("SANGUINE_LISTEN", "[::1]:65535")
         std.sys.Env.Test.set("SANGUINE_MAX_BODY_BYTES", "67108864")
+        std.sys.Env.Test.set("SANGUINE_MAX_UPLOAD_BYTES", "104857600")
         std.sys.Env.Test.set("SANGUINE_REQUEST_TIMEOUT_MS", "1")
         assert main()? == 0
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("SANGUINE_DB_PATH=/tmp/team space.sqlite3\n")
+        assert output.contains("SANGUINE_MEDIA_DIR=/tmp/team media\n")
         assert output.contains("SANGUINE_LISTEN=[::1]:65535\n")
         assert output.contains("SANGUINE_MAX_BODY_BYTES=67108864\n")
+        assert output.contains("SANGUINE_MAX_UPLOAD_BYTES=104857600\n")
         assert output.contains("SANGUINE_REQUEST_TIMEOUT_MS=1\n")
     }
 }
@@ -76,7 +82,7 @@ test "unknown command and unexpected operand are usage errors" {
 }
 
 priv fn reject(name: str, values: Vec<str>)
-    needs { storage.SQLite, identity.Digest, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { storage.SQLite, identity.Digest, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, std.Malformed } {
     for value in values {
         provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
@@ -107,13 +113,29 @@ test "reject invalid database paths" {
     }
 }
 
-test "reject invalid body and timeout limits" {
+test "reject invalid body, upload and timeout limits" {
     provide { Services } {
-        for name in ["SANGUINE_MAX_BODY_BYTES", "SANGUINE_REQUEST_TIMEOUT_MS"] {
+        for name in ["SANGUINE_MAX_BODY_BYTES", "SANGUINE_MAX_UPLOAD_BYTES", "SANGUINE_REQUEST_TIMEOUT_MS"] {
             reject(name, ["", "0", "-1", "+1", " 1", "1.5", "1s", "18446744073709551616"])?
         }
         reject("SANGUINE_MAX_BODY_BYTES", ["67108865"])?
+        reject("SANGUINE_MAX_UPLOAD_BYTES", ["104857601"])?
         reject("SANGUINE_REQUEST_TIMEOUT_MS", ["300001"])?
+    }
+}
+
+test "reject invalid media directories and default to a sibling of the database" {
+    provide { Services } {
+        reject("SANGUINE_MEDIA_DIR", [
+            "", "  ", ".", "..", "../media", "a/../b", "a\\..\\b", "data/.", "data/..", "/",
+            "a\nb", "a\rb", "a\tb", ":memory:", "file:media",
+        ])?
+    }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("SANGUINE_DB_PATH", "/tmp/site/cms.sqlite3")
+        let cfg = config.load()?
+        assert cfg.media_dir == "/tmp/site/sanguine-media"
+        assert cfg.max_upload_bytes == 10485760
     }
 }
 

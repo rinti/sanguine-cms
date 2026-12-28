@@ -11,7 +11,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
-            "sanguine_sha256",
+            "sanguine_sha256", "sanguine_sha256_init", "sanguine_sha256_update", "sanguine_sha256_final",
             "sanguine_open", "sanguine_prepare", "sanguine_bind_text", "sanguine_copy_text",
             "sqlite3_close_v2", "sqlite3_finalize", "sqlite3_step", "sqlite3_changes",
             "sqlite3_bind_parameter_count", "sqlite3_bind_int64", "sqlite3_bind_null",

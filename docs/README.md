@@ -11,3 +11,4 @@ Start with the [build and configuration instructions](../README.md). Run command
 - [Storage and migrations](../README.md#sqlite) describes the storage boundary. The database commands are documented in the root README.
 - [Spaces, Entries and revisions](entries.md) covers the domain API, conflict handling and public path reservations.
 - [Audit events and durable jobs](events.md) covers atomic writes, worker leases, retries and local failure inspection.
+- [Private media library](media.md) covers `SANGUINE_MEDIA_DIR`, bounded streaming uploads, magic-byte sniffing, folder permissions and authorized downloads.

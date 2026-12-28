@@ -23,11 +23,21 @@ export type HttpResult<T = unknown> =
       readonly error: HttpErrorPayload;
     };
 
+export interface BinaryPayload {
+  readonly content_type: string;
+  readonly content_disposition: string;
+  readonly byte_size: number;
+  readonly content_base64: string;
+}
+
 export interface HttpRequestOptions {
   readonly method: HttpMethod;
   readonly path: string;
   readonly auth: AuthRequirement;
   readonly body?: unknown;
+  readonly rawBody?: Uint8Array;
+  readonly contentType?: string;
+  readonly responseMode?: "json" | "binary";
 }
 
 type FetchLike = typeof fetch;
@@ -66,8 +76,9 @@ export class SanguineHttpClient {
   }
 
   async request<T = unknown>(options: HttpRequestOptions): Promise<HttpResult<T>> {
+    const responseMode = options.responseMode ?? "json";
     const headers: Record<string, string> = {
-      Accept: "application/json",
+      Accept: responseMode === "binary" ? "*/*" : "application/json",
     };
 
     if (options.auth === "manage") {
@@ -96,10 +107,15 @@ export class SanguineHttpClient {
       headers.Authorization = `Bearer ${this.#config.deliveryToken}`;
     }
 
-    let encodedBody: string | undefined;
-    if (options.method !== "GET" && options.body !== undefined) {
+    let requestBody: BodyInit | undefined;
+    if (options.rawBody !== undefined) {
+      if (options.contentType) {
+        headers["Content-Type"] = options.contentType;
+      }
+      requestBody = Buffer.from(options.rawBody);
+    } else if (options.method !== "GET" && options.body !== undefined) {
       headers["Content-Type"] = "application/json";
-      encodedBody = JSON.stringify(options.body);
+      requestBody = JSON.stringify(options.body);
     }
 
     const url = `${this.#config.apiUrl}${options.path}`;
@@ -109,7 +125,7 @@ export class SanguineHttpClient {
       response = await this.#fetch(url, {
         method: options.method,
         headers,
-        body: encodedBody,
+        body: requestBody,
         redirect: "error",
         signal: AbortSignal.timeout(this.#config.requestTimeoutMs),
       });
@@ -138,6 +154,37 @@ export class SanguineHttpClient {
 
     const requestId = response.headers.get("x-request-id") ?? undefined;
     const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+
+    if (response.ok && responseMode === "binary") {
+      let bytes: Buffer;
+      try {
+        bytes = Buffer.from(await response.arrayBuffer());
+      } catch (error) {
+        const rawMessage = error instanceof Error ? error.message : "Failed to read binary response body";
+        return {
+          ok: false,
+          error: {
+            code: "network_error",
+            path: "",
+            status: response.status,
+            ...(requestId !== undefined ? { request_id: requestId } : {}),
+            message: redactText(rawMessage, this.#config.secrets),
+          },
+        };
+      }
+      const payload: BinaryPayload = {
+        content_type: response.headers.get("content-type") ?? "application/octet-stream",
+        content_disposition: response.headers.get("content-disposition") ?? "",
+        byte_size: bytes.length,
+        content_base64: bytes.toString("base64"),
+      };
+      return {
+        ok: true,
+        status: response.status,
+        ...(requestId !== undefined ? { requestId } : {}),
+        data: payload as T,
+      };
+    }
 
     let rawText: string;
     try {

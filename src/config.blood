@@ -2,8 +2,10 @@ namespace sanguine.config
 
 pub struct Config {
     pub db_path: str,
+    pub media_dir: str,
     pub listen: std.sys.SocketAddr,
     pub max_body_bytes: u64,
+    pub max_upload_bytes: u64,
     pub request_timeout_ms: u64,
 }
 
@@ -38,10 +40,39 @@ priv fn valid_path(path: str) -> bool {
     !name.trim().is_empty()
 }
 
+priv fn valid_dir_path(path: str) -> bool {
+    if path.trim().is_empty() || path == ":memory:" || path.starts_with("file:") {
+        return false
+    }
+    for c in path.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    for part in path.split("/") {
+        for piece in part.split("\\") {
+            if piece == ".." { return false }
+        }
+    }
+    let .Some(name) = std.path.file_name_view(path) else { return false }
+    !name.trim().is_empty()
+}
+
+priv fn default_media_dir(db_path: str) -> str {
+    let parent = std.path.parent(db_path) ?? ""
+    if parent.is_empty() || parent == "." {
+        return "sanguine-media"
+    }
+    std.path.join(parent, "sanguine-media")
+}
+
 pub fn load() -> Config needs { std.sys.Env } fails { Invalid } {
     let db_path = setting("SANGUINE_DB_PATH", "sanguine.sqlite3")?
     if !valid_path(db_path) {
         fail Invalid { message: "SANGUINE_DB_PATH must name a database file" }
+    }
+
+    let media_dir = setting("SANGUINE_MEDIA_DIR", default_media_dir(db_path))?
+    if !valid_dir_path(media_dir) {
+        fail Invalid { message: "SANGUINE_MEDIA_DIR must name a local directory without traversal or control characters" }
     }
 
     let address = setting("SANGUINE_LISTEN", "127.0.0.1:8080")?
@@ -53,8 +84,10 @@ pub fn load() -> Config needs { std.sys.Env } fails { Invalid } {
 
     Config {
         db_path,
+        media_dir,
         listen,
         max_body_bytes: limit("SANGUINE_MAX_BODY_BYTES", "1048576", 67108864)?,
+        max_upload_bytes: limit("SANGUINE_MAX_UPLOAD_BYTES", "10485760", 104857600)?,
         request_timeout_ms: limit("SANGUINE_REQUEST_TIMEOUT_MS", "10000", 300000)?,
     }
 }
