@@ -1,10 +1,12 @@
-import { ArrowRight, CircleUserRound, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
+import { ArrowRight, CircleUserRound, Images, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
 import { useState } from "react"
 import { Link, NavLink, Navigate, Route, Routes } from "react-router"
 import { Access } from "./access"
-import type { Policy } from "./policy"
 import type { Identity } from "./api"
 import { Action, Brand, Heading, Ribbon } from "./components"
+import { Media } from "./media"
+import type { MediaClient } from "./media-api"
+import type { Policy } from "./policy"
 
 function SessionDetails({ user }: { user: Identity }) {
   const expires = new Date(user.expires_ms)
@@ -25,6 +27,13 @@ function Dashboard({ user }: { user: Identity }) {
       <h2>Signed in as <bdi>{user.name}</bdi></h2>
       <SessionDetails user={user} />
       <Link to="/identity">View my identity <ArrowRight /></Link>
+    </section>
+    <section>
+      <h2>Media library</h2>
+      {user.scope === "manage" ? <>
+        <p>Browse authorized folders, upload private images and PDFs, and manage asset metadata.</p>
+        <Link to="/media">Open media <ArrowRight /></Link>
+      </> : <p>Use a personal manage credential to browse or upload private media.</p>}
     </section>
     <section>
       <h2>Space access</h2>
@@ -61,8 +70,9 @@ function IdentityPage({ user, busy, refresh }: {
   </>
 }
 
-export function Workspace({ user, policy, busy, refresh, logout }: {
+export function Workspace({ user, policy, media, busy, refresh, logout }: {
   policy: Policy
+  media: MediaClient
   user: Identity
   busy: boolean
   refresh: () => Promise<void>
@@ -76,6 +86,7 @@ export function Workspace({ user, policy, busy, refresh, logout }: {
       <nav aria-label="Workspace">
         <NavLink to="/" end><LayoutDashboard />Dashboard</NavLink>
         <NavLink to="/identity"><CircleUserRound />My identity</NavLink>
+        {user.scope === "manage" && <NavLink to="/media"><Images />Media</NavLink>}
         {user.scope === "manage" && <NavLink to="/access"><ShieldCheck />Access</NavLink>}
       </nav>
       <button onClick={() => logout()}><LogOut />Sign out</button>
@@ -88,6 +99,10 @@ export function Workspace({ user, policy, busy, refresh, logout }: {
         <Routes>
           <Route index element={<Dashboard user={user} />} />
           <Route path="identity" element={<IdentityPage user={user} busy={busy} refresh={refresh} />} />
+          <Route path="media" element={user.scope === "manage"
+            ? <Media key={`${user.space_id}:${user.principal_id}`} user={user} media={media} policy={policy} />
+            : <><Heading>Media</Heading><section><h2>Manage credential required</h2>
+              <p>Sign out and use a personal manage credential to browse or upload media.</p></section></>} />
           <Route path="access" element={user.scope === "manage"
             ? <Access user={user} policy={policy} />
             : <><Heading>Access</Heading><section><h2>Manage credential required</h2>

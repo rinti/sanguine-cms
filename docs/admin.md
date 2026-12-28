@@ -51,7 +51,7 @@ The dashboard displays your name, Space ID, credential scope and local
 expiry time. **My identity** opens `/admin/identity` and shows your principal
 ID. **Refresh identity** repeats the authenticated `GET /v1/manage/me`.
 Both `identity` and `manage` allow this lookup. The admin rejects service
-identities. Only `manage` opens **Access** at `/admin/access`. Editorial
+identities. Only `manage` opens **Media** at `/admin/media` and **Access** at `/admin/access`. Editorial
 permissions depend on [policy grants](policy.md).
 
 Each credential selects exactly one Space. At sign-in and identity refresh,
@@ -74,6 +74,52 @@ A failed identity lookup returns to sign-in. For a rejected credential, check th
 you used the personal token and request a replacement if needed. After
 too many failed attempts wait five seconds before retrying. For connection
 errors check that both servers are running and the database is migrated.
+
+## Browse and upload media
+
+With a personal `manage` credential, open **Media** at `/admin/media` to work
+with the [private media library](media.md). By default, blobs are stored beside
+`SANGUINE_DB_PATH` unless `SANGUINE_MEDIA_DIR` is set.
+
+Try the following as Alice in the disposable workspace.
+
+1. Open **Media** and choose **Create first folder** (or **New folder**).
+   Create a top-level folder such as `Editorial` and, optionally, a subfolder
+   inside it. Use the folder tree or breadcrumbs to switch folders.
+2. Upload a valid PNG, JPEG, WebP or PDF into the active folder using
+   **Choose files** or by dragging and dropping onto the upload zone. Watch
+   live upload progress or choose **Cancel upload** to abort an in-flight
+   upload and continue uploading afterward.
+3. Select an uploaded asset to open **Asset details**. Edit **Alt text** and
+   **Attribution** (the **Unsaved changes** badge tracks dirty edits) and
+   choose **Save metadata**. Choose **Download** to retrieve the original bytes
+   through an authorized request.
+4. Choose **Archive asset** to open the confirmation dialog. Pressing Escape or
+   choosing **Cancel** closes the dialog and returns focus to **Archive asset**.
+   Choosing **Confirm archive** archives the asset and removes it from the
+   active listing.
+
+Private image thumbnails, PDF document previews and downloads are fetched with
+the in-memory `Authorization: Bearer` header and rendered through `Blob` object
+URLs (`URL.createObjectURL`). Bearer tokens never appear in `<img src>`,
+`<a href>`, `<object data>`, query strings or browser storage. All created
+object URLs are revoked on unmount, page change, folder switch, Space switch or
+sign-out. Unauthenticated requests to `/v1/manage/assets/{id}/content` fail
+with `401`.
+
+The library enforces [folder media permissions](media.md#permissions-and-anti-enumeration):
+
+- Users with `identity` scope do not see **Media** in the navigation rail and
+  receive a manage-credential notice at `/admin/media`.
+- Users with `manage` scope and no accessible folders see an actionable
+  permission message with a refresh action and a link to **Access**.
+- Opening an inaccessible or unknown `?folder=` target displays an access-denied
+  state without exposing upload controls or folder contents.
+- Server rejections report explicit errors for unsupported or mismatched file
+  types (`415`), files exceeding `SANGUINE_MAX_UPLOAD_BYTES` (`413`) and denied
+  writes (`403`).
+- Concurrent metadata or archive edits guarded by expected `version` report a
+  `409` version conflict with a **Reload latest version** action.
 
 ## Manage access
 
@@ -130,14 +176,15 @@ and history fallback as development. Both servers are for local testing.
 For static hosting, mount the **contents** of `admin/dist/` at `/admin/`.
 Serve existing files there and fall back to `/admin/index.html` for
 admin page navigations. Route `/v1/` separately to Blood on the same origin,
-preserving Authorization, JSON status codes and `Cache-Control: no-store`.
-Blood denies requests carrying an Origin header. Vite removes it only when
-the Host and Origin match its own `http://127.0.0.1` listener and port.
-Use that exact address. Configure the static host proxy to verify the
-public Host and Origin against the configured site, reject foreign origins
-and strip the verified same-origin header before forwarding browser POSTs.
-Keep the API on loopback behind a trusted TLS terminator. Exclude credentials
-from proxy logging. Blood never serves the UI.
+preserving Authorization, `GET`/`POST`/`PATCH` methods, streaming binary upload
+bodies up to `SANGUINE_MAX_UPLOAD_BYTES`, JSON status codes and
+`Cache-Control: no-store`. Blood denies requests carrying an Origin header.
+Vite removes it only when the Host and Origin match its own `http://127.0.0.1`
+listener and port. Use that exact address. Configure the static host proxy to
+verify the public Host and Origin against the configured site, reject foreign
+origins and strip the verified same-origin header before forwarding browser
+writes. Keep the API on loopback behind a trusted TLS terminator. Exclude
+credentials from proxy logging. Blood never serves the UI.
 
 To verify with installed Google Chrome, stop preview and run in `admin/`.
 
@@ -146,8 +193,13 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 ```
 
 The tests rebuild, launch their own loopback servers and temporary
-databases, and exercise desktop and phone layouts in headless Chrome.
+databases, and exercise desktop and 360px phone layouts in headless Chrome.
 They cover two Spaces, delegation, stale writes, revocation, the last
-administrator, pagination and recovery after a failed refresh.
+administrator, pagination, recovery after a failed refresh, PNG and PDF
+uploads, rejected active or mismatched file types (`415`), oversized uploads
+(`413`), aborted upload recovery, inaccessible folders, `alt_text` and
+`attribution` persistence across reload, version conflicts, archive
+confirmation, authorized downloads, unauthenticated byte rejection and `Blob`
+object URL revocation.
 With Playwright's Chromium installed, omit `PLAYWRIGHT_CHANNEL`. Set
 `SANGUINE_BINARY` to an absolute path to use a different CLI build.

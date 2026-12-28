@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { currentIdentity, SignInError, type Identity } from "./api"
+import { mediaClient, type MediaClient } from "./media-api"
 import { policyClient, type Policy } from "./policy"
 
 const expired = "Your session expired. Sign in with a new personal credential."
@@ -8,7 +9,7 @@ export function useSession() {
   const credential = useRef("")
   const pending = useRef<AbortController | null>(null)
   const active = useRef<AbortController | null>(null)
-  const [session, setSession] = useState<{ identity: Identity, policy: Policy } | null>(null)
+  const [session, setSession] = useState<{ identity: Identity, policy: Policy, media: MediaClient } | null>(null)
   const [switching, setSwitching] = useState(false)
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
@@ -65,8 +66,10 @@ export function useSession() {
       credential.current = token
       active.current?.abort()
       active.current = request
-      const policy = policyClient(token, request.signal, () => end("Invalid or expired credential. Sign in again."))
-      setSession({ identity: user, policy })
+      const onUnauthorized = () => end("Invalid or expired credential. Sign in again.")
+      const policy = policyClient(token, request.signal, onUnauthorized)
+      const media = mediaClient(token, request.signal, onUnauthorized)
+      setSession({ identity: user, policy, media })
       pending.current = null
       setBusy(false)
     } catch (error) {

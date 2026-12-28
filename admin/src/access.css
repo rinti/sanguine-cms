@@ -55,8 +55,8 @@ header button { margin-left: auto; min-height: 2.5rem }
 .access dialog p { margin: 1rem 0 1.5rem }
 
 @media (max-width: 800px) {
-  nav:has(a:nth-child(3)) { grid-template-columns: repeat(3, minmax(0, 1fr)) }
-  nav:has(a:nth-child(3)) a { flex-direction: column; font-size: .85rem; padding-inline: .1rem }
+  nav:has(a:nth-child(3)):not(:has(a:nth-child(4))) { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+  nav:has(a:nth-child(3)):not(:has(a:nth-child(4))) a { flex-direction: column; font-size: .85rem; padding-inline: .1rem }
   header { gap: .4rem; padding-block: .75rem }
   header > div { flex: 1 1 12rem }
 }

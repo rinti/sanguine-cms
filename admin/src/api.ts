@@ -50,13 +50,19 @@ export async function currentIdentity(token: string, signal: AbortSignal): Promi
   return { kind, name, space_id, principal_id, scope, expires_ms }
 }
 
-export function managementRequest(token: string, signal: AbortSignal, path: string, body?: object) {
+export function managementRequest(
+  token: string,
+  signal: AbortSignal,
+  path: string,
+  body?: object,
+  method: "GET" | "POST" | "PATCH" = body ? "POST" : "GET",
+) {
   const headers = new Headers({ Authorization: "Bearer " + token, Accept: "application/json" })
-  if (body) headers.set("Content-Type", "application/json")
+  if (body !== undefined) headers.set("Content-Type", "application/json")
   return fetch("/v1/manage/" + path, {
-    method: body ? "POST" : "GET",
+    method,
     headers,
-    body: JSON.stringify(body),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: "omit",
     mode: "same-origin",
     redirect: "error",

@@ -10,7 +10,7 @@ function Admin() {
   const { session, switching, busy, message, verify, end } = useSession()
   const navigate = useNavigate()
   if (!session) return <SignIn switching={switching} busy={busy} message={message} verify={verify} />
-  return <Workspace user={session.identity} policy={session.policy} busy={busy} refresh={() => verify()} logout={switchSpace => {
+  return <Workspace user={session.identity} policy={session.policy} media={session.media} busy={busy} refresh={() => verify()} logout={switchSpace => {
     end("", switchSpace)
     navigate("/", { replace: true })
   }} />
