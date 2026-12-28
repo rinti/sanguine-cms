@@ -13,15 +13,7 @@ export async function currentIdentity(token: string, signal: AbortSignal): Promi
   if (!/^[!-~]+$/.test(token)) {
     throw new SignInError("Paste only the token from your personal credential.")
   }
-  const response = await fetch("/v1/manage/me", {
-    headers: { Authorization: "Bearer " + token, Accept: "application/json" },
-    credentials: "omit",
-    mode: "same-origin",
-    redirect: "error",
-    cache: "no-store",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
-  })
-
+  const response = await managementRequest(token, signal, "me")
   switch (response.status) {
     case 401:
       throw new SignInError("Invalid or expired credential. Try a new personal credential.")
@@ -44,7 +36,31 @@ export async function currentIdentity(token: string, signal: AbortSignal): Promi
     isNaN(new Date(data.expires_ms).getTime())
   ) throw new Error()
 
+  if (data.scope === "manage") {
+    const listing = await managementRequest(token, signal, "spaces")
+    if (!listing.ok) throw new SignInError("Could not verify Space access. Check your credential and try again.")
+    const ids = await listing.json()
+    if (!Array.isArray(ids) || ids.length !== 1 || ids[0] !== data.space_id) {
+      throw new SignInError("No matching Space. Ask your administrator for a new credential.")
+    }
+  }
+
   // Keep only the fields displayed by the admin.
   const { kind, name, space_id, principal_id, scope, expires_ms } = data
   return { kind, name, space_id, principal_id, scope, expires_ms }
+}
+
+export function managementRequest(token: string, signal: AbortSignal, path: string, body?: object) {
+  const headers = new Headers({ Authorization: "Bearer " + token, Accept: "application/json" })
+  if (body) headers.set("Content-Type", "application/json")
+  return fetch("/v1/manage/" + path, {
+    method: body ? "POST" : "GET",
+    headers,
+    body: JSON.stringify(body),
+    credentials: "omit",
+    mode: "same-origin",
+    redirect: "error",
+    cache: "no-store",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+  })
 }

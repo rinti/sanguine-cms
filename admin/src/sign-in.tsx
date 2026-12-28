@@ -2,7 +2,8 @@ import { ArrowRight, ChevronDown, KeyRound, LockKeyhole } from "lucide-react"
 import { useEffect, useRef } from "react"
 import { Action, Brand, Heading, Ribbon } from "./components"
 
-export function SignIn({ busy, message, verify }: {
+export function SignIn({ switching, busy, message, verify }: {
+  switching: boolean
   busy: boolean
   message: string
   verify: (token: string) => void
@@ -26,7 +27,8 @@ export function SignIn({ busy, message, verify }: {
         verify(token)
       }}>
         <Heading>Sign in</Heading>
-        <p>Access your Sanguine workspace.</p>
+        <p>{switching ? "Enter the personal credential for the Space you want to open." :
+          "Access your Sanguine workspace."}</p>
         <label htmlFor="credential">Personal credential</label>
         <div className="field">
           <KeyRound />

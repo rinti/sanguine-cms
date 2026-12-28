@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { createServer as createSocket } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { chromium } from "playwright"
@@ -40,8 +41,8 @@ async function setup(t, production) {
   const manage = (command, ...args) => cli("identity", command, "--space", space, ...args)
   const user = manage("provision", "--kind", "user", "--name", name)
   const service = manage("provision", "--kind", "service", "--name", "Importer")
-  function issue(principal = user, ttl = 300, scope = "manage") {
-    const data = JSON.parse(manage("issue", "--principal", principal, "--scope", scope, "--ttl", String(ttl)))
+  function issue(principal = user, ttl = 300, scope = "manage", target = space) {
+    const data = JSON.parse(cli("identity", "issue", "--space", target, "--principal", principal, "--scope", scope, "--ttl", String(ttl)))
     secrets.push(data.token)
     return data
   }
@@ -72,7 +73,7 @@ async function setup(t, production) {
   const errors = []
   page.on("pageerror", () => errors.push("browser error"))
   t.after(() => assert.deepEqual(errors, []))
-  return { page, space, user, service, manage, issue, origin, listen }
+  return { page, space, user, service, manage, issue, origin, listen, cli, db: env.SANGUINE_DB_PATH }
 }
 
 const field = page => page.getByLabel("Personal credential", { exact: true })
@@ -224,4 +225,227 @@ test("static deep links, narrow layout, API isolation and logout during refresh"
   await signedOut(page)
   await page.goBack()
   await signedOut(page)
+})
+
+const button = (page, name) => page.getByRole("button", { name, exact: true })
+const select = (page, name) => page.getByRole("combobox", { name, exact: true })
+const policy = "/v1/manage/policy/"
+const scopePicker = page => select(page, "Whole Space or administered subtree")
+const inherited = (page, action) => page.getByRole("list", { name: "Inherited" }).getByText(action, { exact: true })
+const updated = page => page.getByText("Access updated.", { exact: true }).waitFor()
+
+async function grant(page, label, action) {
+  await select(page, "Recipient").selectOption({ label })
+  await select(page, "Permission").selectOption({ label: action })
+  await button(page, "Grant access").click()
+  await updated(page)
+}
+
+async function confirmRemoval(page, name) {
+  await button(page, name).click()
+  await button(page, "Confirm removal").click()
+  await updated(page)
+}
+
+function accessFixture({ db, space, user, manage }) {
+  manage("first-admin", "--principal", user)
+  const delegate = manage("provision", "--kind", "user", "--name", "Dana")
+  const editor = manage("provision", "--kind", "user", "--name", "Remy")
+  const store = new DatabaseSync(db)
+  try {
+    const { root_id } = store.prepare("SELECT root_id FROM spaces WHERE id=?").get(space)
+    store.exec("BEGIN")
+    for (const [id, parent] of [["news", root_id], ["story", "news"]]) {
+      store.prepare(`INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+        VALUES(?,?,?,0,?,'en','article',1,?)`).run(space, id, parent, id, id)
+      store.prepare("INSERT INTO revisions VALUES(?,?,?,?,?,0,1,'{}')").run(space, id, id, id, editor)
+    }
+    store.prepare("INSERT INTO asset_folders VALUES(?,?,NULL)").run(space, "photos")
+    store.exec("COMMIT")
+  } finally {
+    store.close()
+  }
+  return { delegate, editor }
+}
+
+test("last admin, group grants, inherited access, removals and switching Spaces", async t => {
+  const fixture = await setup(t, false)
+  const { page, space, cli, issue } = fixture
+  const { editor } = accessFixture(fixture)
+  const other = cli("identity", "create-space", "--locale", "en")
+  const twin = cli("identity", "provision", "--space", other, "--kind", "user", "--name", name)
+  cli("identity", "first-admin", "--space", other, "--principal", twin)
+  const group = "Staff <news>"
+  await page.goto("/admin/access")
+  await submit(page, issue().token)
+  await heading(page, "Grants")
+  await button(page, "Revoke").click()
+  await heading(page, "Confirm removal")
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), "Cancel")
+  await page.keyboard.press("Escape")
+  await page.getByRole("dialog").waitFor({ state: "hidden" })
+  await button(page, "Revoke").click()
+  await button(page, "Confirm removal").click()
+  await page.getByText(/last administrator cannot/).waitFor()
+  await heading(page, "Grants")
+
+  await scopePicker(page).selectOption({ label: "Entry news" })
+  await page.getByText("No grants at this scope.").waitFor()
+  await page.getByLabel("Group name").fill(group)
+  await button(page, "Create group").click()
+  await heading(page, group)
+  await select(page, "New member").selectOption(editor)
+  await button(page, "Add member").click()
+  await button(page, "Remove member").waitFor()
+  await grant(page, "Group · " + group, "Edit own")
+  await checkBrowserState(page)
+  await scopePicker(page).selectOption({ label: "Entry story" })
+  await page.getByText("No groups at this scope.").waitFor()
+  await select(page, "Inspect permissions for").selectOption(editor)
+  await inherited(page, "Edit own").waitFor()
+  await page.getByText("Can edit this Entry.", { exact: true }).waitFor()
+  await scopePicker(page).selectOption({ label: "Entry news" })
+  await heading(page, group)
+  await confirmRemoval(page, "Revoke")
+  await confirmRemoval(page, "Remove member")
+  await confirmRemoval(page, "Delete group")
+  await page.getByText("No groups at this scope.").waitFor()
+  await scopePicker(page).selectOption({ label: "Folder photos" })
+  await inherited(page, "Manage media").waitFor()
+  await grant(page, "Remy · user · " + editor, "Manage media")
+  await page.getByLabel("Group name").fill("Unsaved")
+
+  const hold = Promise.withResolvers()
+  await page.route(policy + "directory", async route => {
+    const reply = await route.fetch()
+    await hold.promise
+    await route.fulfill({ response: reply })
+  }, { times: 1 })
+  const pending = page.waitForRequest(policy + "directory")
+  await button(page, "Refresh access").click()
+  await pending
+  await button(page, "Switch Space").click()
+  await signedOut(page)
+  await page.getByText(/Space you want to open/).waitFor()
+  await submit(page, issue(twin, 300, "manage", other).token)
+  await heading(page, "Dashboard")
+  await page.getByText(other, { exact: true }).waitFor()
+  await page.getByRole("link", { name: "Access", exact: true }).click()
+  await heading(page, "Grants")
+  hold.resolve()
+  await page.unrouteAll({ behavior: "wait" })
+  assert.equal(await page.getByLabel("Group name").inputValue(), "")
+  for (const text of [space, editor, "Remy", "Folder photos", "Entry news"]) {
+    assert.ok(!(await page.locator("body").textContent()).includes(text))
+  }
+  await checkBrowserState(page)
+})
+
+test("narrow delegated administration, denied escalation and revocation in an open tab", async t => {
+  const fixture = await setup(t, true)
+  const { page, issue, manage, origin, user } = fixture
+  const { delegate, editor } = accessFixture(fixture)
+  const owner = issue()
+  const personal = issue(delegate)
+  for (const foreign of ["null", "https://example.invalid", "http://127.0.0.1:1"]) {
+    const response = await fetch(origin + policy + "targets", {
+      method: "POST", headers: { Origin: foreign, "Content-Type": "application/json" }, body: "{}",
+    })
+    assert.equal(response.status, 403)
+    assert.equal((await response.json()).error.code, "origin_denied")
+  }
+  await page.goto("/admin/")
+  await submit(page, owner.token)
+  await page.getByText("View access").click()
+  await scopePicker(page).selectOption({ label: "Entry news" })
+  await page.getByText("No grants at this scope.").waitFor()
+  const dana = "Dana · user · " + delegate
+  await grant(page, dana, "Administer")
+  await grant(page, dana, "Review")
+  await checkBrowserState(page)
+  await button(page, "Sign out").click()
+  await submit(page, personal.token)
+  await page.getByText("View access").click()
+  await page.getByText(/No effective permissions/).waitFor()
+  assert.equal(await page.getByLabel("Group name").count(), 0)
+  assert.deepEqual(await scopePicker(page).locator("option").allTextContents(), ["Whole Space", "Entry news", "Entry story"])
+  await scopePicker(page).selectOption({ label: "Entry story" })
+  await inherited(page, "Review").waitFor()
+  assert.equal(await select(page, "Permission").getByText("Publish").count(), 0)
+  assert.equal(await select(page, "Recipient").getByText(dana).count(), 0)
+  await grant(page, "Remy · user · " + editor, "Review")
+  await checkBrowserState(page)
+
+  // Send disallowed and concurrent changes directly to the same API behind the browser.
+  const scope = { kind: "entry", id: "news" }
+  async function post(token, route, body, status) {
+    const response = await fetch(origin + policy + route, {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+      body: JSON.stringify({ scope, ...body }),
+    })
+    assert.equal(response.status, status)
+    return response.json()
+  }
+  const { version } = await post(owner.token, "directory", { limit: 1, offset: 0 }, 200)
+  const admin = { subject: "principal", id: delegate, action: "admin" }
+  for (const value of [admin, { ...admin, id: editor, action: "publish" }]) {
+    await post(personal.token, "grants", { version, value, add: true }, 403)
+  }
+  const change = await post(owner.token, "groups", { version, value: "Writers", add: true }, 200)
+  await page.getByLabel("Group name").fill("Stale")
+  await button(page, "Create group").click()
+  await page.getByText(/Access changed/).waitFor()
+  await page.getByLabel("Group name").fill("Denied")
+  await post(owner.token, "grants", { version: change.version, value: admin, add: false }, 200)
+  await button(page, "Create group").click()
+  await page.getByText(/Permission denied/).waitFor()
+  await page.getByText(/check your own access/).waitFor()
+  assert.equal(await page.getByLabel("Group name").count(), 0)
+  assert.ok(!(await page.locator("body").textContent()).includes(editor))
+  await page.getByText("Check a known Entry or folder ID").click()
+  await page.getByLabel("Target ID").fill("news")
+  await button(page, "Check access").click()
+  await page.getByText("Review", { exact: true }).waitFor()
+  manage("revoke", "--credential", personal.credential_id)
+  await button(page, "Refresh access").click()
+  await signedOut(page)
+  await submit(page, issue(user, 60, "identity").token)
+  await heading(page, "Manage credential required")
+  await checkBrowserState(page)
+})
+
+test("access reads every page and clears private results on a failed refresh", async t => {
+  const { db, space, user, manage, page, issue } = await setup(t, true)
+  manage("first-admin", "--principal", user)
+  const store = new DatabaseSync(db)
+  try {
+    const principal = store.prepare("INSERT INTO principals(space_id,id,kind,name) VALUES(?,?,'user',?)")
+    const folder = store.prepare("INSERT INTO asset_folders VALUES(?,?,NULL)")
+    store.exec("BEGIN")
+    for (let i = 0; i <= 100; i++) {
+      const id = "person-" + String(i).padStart(3, "0")
+      principal.run(space, id, id)
+      folder.run(space, "folder-" + id)
+    }
+    store.exec("COMMIT")
+  } finally {
+    store.close()
+  }
+  await page.goto("/admin/access")
+  await submit(page, issue().token)
+  const inspect = select(page, "Inspect permissions for")
+  await inspect.waitFor()
+  assert.equal(await inspect.locator("option").count(), 103)
+  await scopePicker(page).selectOption({ label: "Folder folder-person-100" })
+  await inherited(page, "Manage media").waitFor()
+  await inspect.selectOption("person-100")
+  await page.getByText(/No effective permissions/).waitFor()
+  await page.context().setOffline(true)
+  await button(page, "Refresh access").click()
+  await page.getByText(/Connection interrupted/).waitFor()
+  assert.ok(!(await page.locator("body").textContent()).includes("person-100"))
+  await page.context().setOffline(false)
+  await button(page, "Refresh access").click()
+  await page.getByText("Access refreshed.").waitFor()
+  assert.equal(await inspect.inputValue(), "person-100")
 })

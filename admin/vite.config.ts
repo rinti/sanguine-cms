@@ -1,4 +1,4 @@
-import { defineConfig } from "vite"
+import { defineConfig, type ServerOptions } from "vite"
 
 const listen = process.env.SANGUINE_LISTEN ?? "127.0.0.1:8080"
 const address = /^(127\.0\.0\.1|\[::1\]):([0-9]{1,5})$/.exec(listen)
@@ -10,8 +10,21 @@ const server = {
   host: "127.0.0.1",
   strictPort: true,
   cors: false,
-  proxy: { "^/v1(?:/|\\?|$)": "http://" + listen },
-}
+  proxy: {
+    "^/v1(?:/|\\?|$)": {
+      target: "http://" + listen,
+      configure(proxy) {
+        // Blood rejects every Origin. Only translate this listener's own browser requests.
+        proxy.on("proxyReq", (outgoing, request) => {
+          const host = "127.0.0.1:" + request.socket.localPort
+          if (request.headers.host === host && request.headers.origin === "http://" + host) {
+            outgoing.removeHeader("origin")
+          }
+        })
+      },
+    },
+  },
+} satisfies ServerOptions
 
 export default defineConfig({
   base: "/admin/",

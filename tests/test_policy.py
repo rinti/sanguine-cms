@@ -204,9 +204,21 @@ class Policy(IdentityFixture):
         self.grant(self.section, self.reader, "review", status=409)
         self.assertEqual(self.directory(self.section)["version"], self.version)
         self.assertEqual(self.caps(self.section, self.reader)["actions"], ["review"])
-        reply = self.server.request("GET", "/v1/manage/spaces",
-                                    headers={"Authorization": "Bearer " + self.tokens[self.user]})
-        self.assertEqual(reply.json(), [self.space])
+
+    def test_space_list_is_bound_to_the_active_credential(self):
+        def spaces(token):
+            return self.server.request("GET", "/v1/manage/spaces",
+                                       headers={"Authorization": "Bearer " + token})
+
+        other = self.issue(self.foreign, space=self.other)
+        for token, space in [(self.tokens[self.user], self.space), (other["token"], self.other)]:
+            reply = spaces(token)
+            self.assertEqual(reply.status, 200)
+            self.assertEqual(reply.headers["Cache-Control"], "no-store")
+            self.assertEqual(reply.json(), [space])
+        self.assertEqual(spaces(self.issue(self.user, "identity")["token"]).status, 403)
+        self.cli("identity", "revoke", "--space", self.other, "--credential", other["credential_id"])
+        self.denied(spaces(other["token"]))
 
 
 if __name__ == "__main__":

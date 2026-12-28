@@ -67,9 +67,9 @@ class IdentityFixture(unittest.TestCase):
         result = self.cli("identity", "issue", "--space", space or self.space, "--principal",
                           principal, "--scope", scope, "--ttl", str(ttl), status=status)
         if not status:
-            return self.issued(result)
+            return self.issued(result, space)
 
-    def issued(self, result):
+    def issued(self, result, space=None):
         data = json.loads(result)
         token = data["token"]
         self.secrets.append(token)
@@ -77,7 +77,7 @@ class IdentityFixture(unittest.TestCase):
         self.assertTrue(len(token) == 64 and result.count(token) == 1)
         with sqlite3.connect(self.db) as db:
             row = db.execute("SELECT digest FROM credentials WHERE space_id=? AND id=?",
-                             (self.space, data["credential_id"])).fetchone()
+                             (space or self.space, data["credential_id"])).fetchone()
             self.assertTrue(row[0] == hashlib.sha256(token.encode()).hexdigest())
         return data
 

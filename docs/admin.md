@@ -7,7 +7,8 @@ Run these commands from the repository root in two terminals.
 ## Start a disposable workspace
 
 In a private terminal with tracing and session recording off, create a
-temporary database and an editor. The issue command shows the token once.
+temporary database, an administrator and an editor. The issue command
+shows the token once.
 Keep it out of logs, command arguments, configuration and URLs.
 
 ```sh
@@ -15,8 +16,10 @@ export SANGUINE_DB_PATH="$(mktemp -d)/demo.sqlite3"
 export SANGUINE_LISTEN=127.0.0.1:8080
 ./sanguine migrate
 space=$(./sanguine identity create-space --locale en)
-editor=$(./sanguine identity provision --space "$space" --kind user --name Alice)
-./sanguine identity issue --space "$space" --principal "$editor" --scope identity --ttl 600
+owner=$(./sanguine identity provision --space "$space" --kind user --name Alice)
+editor=$(./sanguine identity provision --space "$space" --kind user --name Remy)
+./sanguine identity first-admin --space "$space" --principal "$owner"
+./sanguine identity issue --space "$space" --principal "$owner" --scope manage --ttl 600
 ./sanguine serve
 ```
 
@@ -47,8 +50,17 @@ is busy, stop the other listener or pass a different port with
 The dashboard displays your name, Space ID, credential scope and local
 expiry time. **My identity** opens `/admin/identity` and shows your principal
 ID. **Refresh identity** repeats the authenticated `GET /v1/manage/me`.
-Both `identity` and `manage` allow this lookup. Neither grants editorial
-actions in this build. The admin rejects service identities.
+Both `identity` and `manage` allow this lookup. The admin rejects service
+identities. Only `manage` opens **Access** at `/admin/access`. Editorial
+permissions depend on [policy grants](policy.md).
+
+Each credential selects exactly one Space. At sign-in and identity refresh,
+the admin checks that `GET /v1/manage/spaces` lists that Space alone for
+a manage credential. To change Spaces, have your other personal credential
+ready. **Switch Space** signs you out immediately, cancels pending requests,
+discards forms and directory results, then prompts for the new credential.
+Check the Space ID in the header before editing. A change already accepted
+by the server stays in effect.
 
 Each tab holds its credential in memory and sends it only in the
 Authorization header. **Sign out**, expiry, reloading or leaving the app
@@ -58,10 +70,48 @@ clock accurate. The browser checks expiry on a timer and on return to
 the tab. The API checks expiry, rotation, revocation and account status
 on every lookup. Changes on the server take effect on the next request.
 
-A failed lookup returns to sign-in. For a rejected credential, check that
+A failed identity lookup returns to sign-in. For a rejected credential, check that
 you used the personal token and request a replacement if needed. After
 too many failed attempts wait five seconds before retrying. For connection
 errors check that both servers are running and the database is migrated.
+
+## Manage access
+
+Try the following as Alice in the disposable workspace.
+
+1. Open **Access** and leave **Whole Space** selected. Under **Groups**,
+   enter `Reviewers` and choose **Create group**.
+2. Select Remy as the new member and choose **Add member**. Under **Grants**,
+   choose the Reviewers group, select **Review** and choose **Grant access**.
+3. Under **Effective access**, select Remy to see Review. Choose an Entry
+   from the scope list and inspect Remy again. Review now appears under
+   **Inherited**. Entry editing also depends on the original author for
+   **Edit own**.
+4. Return to **Whole Space**. Choose **Revoke** on the group's Review
+   grant. Check the recipient, permission and scope in the dialog. Escape
+   or **Cancel** leaves it intact. Choose **Confirm removal** to proceed.
+   Remove Remy from the group and delete the empty group, confirming each.
+   Check Remy's effective access again.
+
+The scope list includes the Space and Entry or folder IDs you administer.
+Use **Check a known Entry or folder ID** for your own access elsewhere.
+Missing targets and targets with no permissions both show no access.
+Each group and grant is managed at its original scope. Permissions from
+parents, the Space or another group can survive removal of a local grant.
+
+Administrators can inspect other accounts and delegate actions they hold
+at that scope. You cannot add yourself to a group, grant to yourself or
+grant to a group you belong to. Changing membership requires every action
+the group holds. A group must have no grants or members before deletion.
+Space administration includes every applicable action. Give another active
+user Space administration before removing the last administrator.
+
+Use **Refresh access** to get the latest snapshot. The server checks every
+request, including writes from an open tab. A revoked credential returns
+you to sign-in on the next request. Losing administration removes the
+directory and editing controls on refresh or a denied change. If a change
+conflicts, review the refreshed list and check for duplicates before trying
+again. After a connection failure, refresh to check whether a write landed.
 
 ## Static build and verification
 
@@ -74,13 +124,18 @@ npm run preview
 ```
 
 Open [the built identity route](http://127.0.0.1:4173/admin/identity)
-directly. Sign in to view the same editor. Preview uses the same proxy
+directly. Sign in to view the same administrator. Preview uses the same proxy
 and history fallback as development. Both servers are for local testing.
 
 For static hosting, mount the **contents** of `admin/dist/` at `/admin/`.
 Serve existing files there and fall back to `/admin/index.html` for
 admin page navigations. Route `/v1/` separately to Blood on the same origin,
 preserving Authorization, JSON status codes and `Cache-Control: no-store`.
+Blood denies requests carrying an Origin header. Vite removes it only when
+the Host and Origin match its own `http://127.0.0.1` listener and port.
+Use that exact address. Configure the static host proxy to verify the
+public Host and Origin against the configured site, reject foreign origins
+and strip the verified same-origin header before forwarding browser POSTs.
 Keep the API on loopback behind a trusted TLS terminator. Exclude credentials
 from proxy logging. Blood never serves the UI.
 
@@ -92,5 +147,7 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and phone layouts in headless Chrome.
+They cover two Spaces, delegation, stale writes, revocation, the last
+administrator, pagination and recovery after a failed refresh.
 With Playwright's Chromium installed, omit `PLAYWRIGHT_CHANNEL`. Set
 `SANGUINE_BINARY` to an absolute path to use a different CLI build.

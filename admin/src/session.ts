@@ -1,31 +1,37 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { currentIdentity, SignInError, type Identity } from "./api"
+import { policyClient, type Policy } from "./policy"
 
 const expired = "Your session expired. Sign in with a new personal credential."
 
 export function useSession() {
   const credential = useRef("")
   const pending = useRef<AbortController | null>(null)
-  const [identity, setIdentity] = useState<Identity | null>(null)
+  const active = useRef<AbortController | null>(null)
+  const [session, setSession] = useState<{ identity: Identity, policy: Policy } | null>(null)
+  const [switching, setSwitching] = useState(false)
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
 
   const clear = useCallback(() => {
     pending.current?.abort()
     pending.current = null
+    active.current?.abort()
+    active.current = null
     credential.current = ""
   }, [])
 
-  const end = useCallback((reason = "") => {
+  const end = useCallback((reason = "", switchSpace = false) => {
+    setSwitching(switchSpace)
     clear()
-    setIdentity(null)
+    setSession(null)
     setBusy(false)
     setMessage(reason)
   }, [clear])
 
   useEffect(() => clear, [clear])
 
-  const expiry = identity?.expires_ms
+  const expiry = session?.identity.expires_ms
   useEffect(() => {
     if (!expiry) return
     let timer: number
@@ -57,7 +63,10 @@ export function useSession() {
       if (request.signal.aborted) return
       if (user.expires_ms <= Date.now()) return end(expired)
       credential.current = token
-      setIdentity(user)
+      active.current?.abort()
+      active.current = request
+      const policy = policyClient(token, request.signal, () => end("Invalid or expired credential. Sign in again."))
+      setSession({ identity: user, policy })
       pending.current = null
       setBusy(false)
     } catch (error) {
@@ -68,5 +77,5 @@ export function useSession() {
     }
   }
 
-  return { identity, busy, message, verify, end }
+  return { session, switching, busy, message, verify, end }
 }

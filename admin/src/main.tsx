@@ -7,11 +7,11 @@ import { SignIn } from "./sign-in"
 import { Workspace } from "./workspace"
 
 function Admin() {
-  const { identity, busy, message, verify, end } = useSession()
+  const { session, switching, busy, message, verify, end } = useSession()
   const navigate = useNavigate()
-  if (!identity) return <SignIn busy={busy} message={message} verify={verify} />
-  return <Workspace user={identity} busy={busy} refresh={() => verify()} logout={() => {
-    end()
+  if (!session) return <SignIn switching={switching} busy={busy} message={message} verify={verify} />
+  return <Workspace user={session.identity} policy={session.policy} busy={busy} refresh={() => verify()} logout={switchSpace => {
+    end("", switchSpace)
     navigate("/", { replace: true })
   }} />
 }

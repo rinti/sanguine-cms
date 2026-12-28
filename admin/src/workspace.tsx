@@ -1,6 +1,8 @@
-import { ArrowRight, CircleUserRound, Layers, LayoutDashboard, LogOut, RefreshCw } from "lucide-react"
+import { ArrowRight, CircleUserRound, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
 import { useState } from "react"
 import { Link, NavLink, Navigate, Route, Routes } from "react-router"
+import { Access } from "./access"
+import type { Policy } from "./policy"
 import type { Identity } from "./api"
 import { Action, Brand, Heading, Ribbon } from "./components"
 
@@ -26,7 +28,10 @@ function Dashboard({ user }: { user: Identity }) {
     </section>
     <section>
       <h2>Space access</h2>
-      <p>You can view and refresh your identity. No editorial actions are available in this Space yet.</p>
+      {user.scope === "manage" ? <>
+        <p>Check your permissions or manage access where you administer a Space, Entry or folder.</p>
+        <Link to="/access">View access <ArrowRight /></Link>
+      </> : <p>You can view and refresh your identity. Use a personal manage credential to check permissions.</p>}
     </section>
   </>
 }
@@ -56,11 +61,12 @@ function IdentityPage({ user, busy, refresh }: {
   </>
 }
 
-export function Workspace({ user, busy, refresh, logout }: {
+export function Workspace({ user, policy, busy, refresh, logout }: {
+  policy: Policy
   user: Identity
   busy: boolean
   refresh: () => Promise<void>
-  logout: () => void
+  logout: (switching?: boolean) => void
 }) {
   return <div className="workspace">
     <a className="skip" href="#content">Skip to content</a>
@@ -70,15 +76,22 @@ export function Workspace({ user, busy, refresh, logout }: {
       <nav aria-label="Workspace">
         <NavLink to="/" end><LayoutDashboard />Dashboard</NavLink>
         <NavLink to="/identity"><CircleUserRound />My identity</NavLink>
+        {user.scope === "manage" && <NavLink to="/access"><ShieldCheck />Access</NavLink>}
       </nav>
-      <button onClick={logout}><LogOut />Sign out</button>
+      <button onClick={() => logout()}><LogOut />Sign out</button>
     </aside>
     <div>
-      <header><Layers /><div>Space <code>{user.space_id}</code></div></header>
+      <header><Layers /><div>Space <code>{user.space_id}</code></div>
+        <button onClick={() => logout(true)}><ArrowLeftRight />Switch Space</button>
+      </header>
       <main id="content" tabIndex={-1}>
         <Routes>
           <Route index element={<Dashboard user={user} />} />
           <Route path="identity" element={<IdentityPage user={user} busy={busy} refresh={refresh} />} />
+          <Route path="access" element={user.scope === "manage"
+            ? <Access user={user} policy={policy} />
+            : <><Heading>Access</Heading><section><h2>Manage credential required</h2>
+              <p>Sign out and use a personal manage credential to check permissions.</p></section></>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>
