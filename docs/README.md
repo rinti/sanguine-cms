@@ -6,6 +6,7 @@ Start with the [build and configuration instructions](../README.md). Run command
 - [Editor and service credentials](identity.md) covers local provisioning, bearer authentication and revocation.
 - [Editorial permissions](policy.md) covers the first administrator, inherited access, groups and delegation.
 - [Browser admin](admin.md) covers local sign-in, Space switching, [access management](admin.md#manage-access), static hosting and Playwright checks.
+- [MCP server](mcp.md) covers stdio setup, client configuration, tools, resources, secret redaction and OpenAPI coverage checks.
 - [Check a local installation](local-check.md) covers configuration and a disposable SQLite database.
 - [Storage and migrations](../README.md#sqlite) describes the storage boundary. The database commands are documented in the root README.
 - [Spaces, Entries and revisions](entries.md) covers the domain API, conflict handling and public path reservations.

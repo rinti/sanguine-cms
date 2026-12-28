@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
-if ! git diff --cached --quiet -- src/ package.blood && git diff --cached --quiet --diff-filter=AM -- docs/; then
+
+if ! git diff --cached --quiet -- src/ package.blood mcp/ && git diff --cached --quiet --diff-filter=AM -- docs/; then
   echo 'Update and stage the relevant docs/ guide alongside implementation changes. See AGENTS.md.' >&2
   exit 1
+fi
+
+if git diff --cached -U0 -- 'src/transport/' ':!*_tests.blood' \
+  | grep -Eq '^[+-][[:space:]]*builder\.add\('; then
+  if git diff --cached --quiet -- docs/openapi.json || git diff --cached --quiet -- mcp/; then
+    echo 'Route changes in src/transport/ require staged docs/openapi.json and mcp/ updates. See AGENTS.md.' >&2
+    exit 1
+  fi
+fi
+
+if ! git diff --cached --quiet -- docs/openapi.json mcp/; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo 'Node.js 22.22+ is required to run mcp/scripts/check-openapi-coverage.mjs.' >&2
+    exit 1
+  fi
+  node --disable-warning=ExperimentalWarning mcp/scripts/check-openapi-coverage.mjs
 fi

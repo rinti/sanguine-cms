@@ -8,3 +8,6 @@
 /admin/test-results/
 /admin/playwright-report/
 /admin/.env*
+/mcp/node_modules/
+/mcp/dist/
+/mcp/.env*

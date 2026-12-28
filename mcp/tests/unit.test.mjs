@@ -1,0 +1,396 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { ConfigError, isLoopbackHost, parseConfig } from "../dist/config.js";
+import { SanguineHttpClient } from "../dist/http.js";
+import { redactText, redactUnknown } from "../dist/redact.js";
+import { validateToolArguments } from "../dist/schema.js";
+import { TOOLS } from "../dist/catalog.js";
+
+const mcpDir = fileURLToPath(new URL("..", import.meta.url));
+const repoDir = resolve(mcpDir, "..");
+const coverageScript = join(mcpDir, "scripts", "check-openapi-coverage.mjs");
+const openapiFile = join(repoDir, "docs", "openapi.json");
+const preCommitHook = join(repoDir, ".githooks", "pre-commit");
+
+test("config defaults, SANGUINE_LISTEN fallback, loopback enforcement and credential checks", () => {
+  const defaults = parseConfig({});
+  assert.equal(defaults.apiUrl, "http://127.0.0.1:8080");
+  assert.equal(defaults.requestTimeoutMs, 10_000);
+  assert.equal(defaults.apiToken, undefined);
+  assert.equal(defaults.deliveryToken, undefined);
+
+  const fromListen = parseConfig({ SANGUINE_LISTEN: "127.0.0.1:9090" });
+  assert.equal(fromListen.apiUrl, "http://127.0.0.1:9090");
+
+  const fromIpv6Listen = parseConfig({ SANGUINE_LISTEN: "[::1]:9091" });
+  assert.equal(fromIpv6Listen.apiUrl, "http://[::1]:9091");
+
+  const apiOverridesListen = parseConfig({
+    SANGUINE_LISTEN: "127.0.0.1:9090",
+    SANGUINE_API_URL: "http://localhost:8081/",
+  });
+  assert.equal(apiOverridesListen.apiUrl, "http://localhost:8081");
+
+  const httpsRemote = parseConfig({ SANGUINE_API_URL: "https://cms.example.com" });
+  assert.equal(httpsRemote.apiUrl, "https://cms.example.com");
+
+  const explicitInsecure = parseConfig({
+    SANGUINE_API_URL: "http://cms.internal:8080",
+    SANGUINE_ALLOW_INSECURE_HTTP: "true",
+  });
+  assert.equal(explicitInsecure.apiUrl, "http://cms.internal:8080");
+
+  assert.equal(isLoopbackHost("127.0.0.1"), true);
+  assert.equal(isLoopbackHost("127.0.1.5"), true);
+  assert.equal(isLoopbackHost("localhost"), true);
+  assert.equal(isLoopbackHost("[::1]"), true);
+  assert.equal(isLoopbackHost("::1"), true);
+  assert.equal(isLoopbackHost("0.0.0.0"), false);
+  assert.equal(isLoopbackHost("example.com"), false);
+
+  for (const badUrl of [
+    "http://example.com:8080",
+    "http://192.168.1.20:8080",
+    "http://0.0.0.0:8080",
+  ]) {
+    assert.throws(
+      () => parseConfig({ SANGUINE_API_URL: badUrl }),
+      (err) => err instanceof ConfigError && /loopback/i.test(err.message),
+    );
+  }
+
+  for (const credUrl of [
+    "http://alice:topsecret123@127.0.0.1:8080",
+    "https://secret-user@cms.example.com",
+    "http://@127.0.0.1:8080",
+  ]) {
+    assert.throws(
+      () => parseConfig({ SANGUINE_API_URL: credUrl }),
+      (err) =>
+        err instanceof ConfigError &&
+        /embedded URL credentials/i.test(err.message) &&
+        !err.message.includes("topsecret123") &&
+        !err.message.includes("secret-user"),
+    );
+  }
+
+  for (const badUrl of [
+    "ftp://127.0.0.1:8080",
+    "http://127.0.0.1:8080/v1",
+    "http://127.0.0.1:8080/?a=1",
+    "http://127.0.0.1:8080/#frag",
+    "not a url",
+  ]) {
+    assert.throws(() => parseConfig({ SANGUINE_API_URL: badUrl }), ConfigError);
+  }
+
+  for (const badTimeout of ["", "0", "300001", "-10", "10.5", "abc"]) {
+    assert.throws(() => parseConfig({ SANGUINE_REQUEST_TIMEOUT_MS: badTimeout }), ConfigError);
+  }
+
+  assert.throws(
+    () => parseConfig({ SANGUINE_API_TOKEN: "tok\nheader" }),
+    (err) => err instanceof ConfigError && !err.message.includes("tok"),
+  );
+  assert.throws(
+    () => parseConfig({ SANGUINE_DELIVERY_TOKEN: "deliv with space" }),
+    (err) => err instanceof ConfigError && !err.message.includes("deliv"),
+  );
+});
+
+test("secret redaction strips exact tokens, URL-encoded tokens, Bearer headers and URL credentials", () => {
+  const apiToken = "tok_live_secret/+=123";
+  const deliveryToken = "deliv_secret_456";
+  const secrets = [apiToken, deliveryToken];
+
+  const input = [
+    `token=${apiToken}`,
+    `encoded=${encodeURIComponent(apiToken)}`,
+    `delivery=${deliveryToken}`,
+    'header="Authorization: Bearer another_opaque_token"',
+    'prose="Missing, malformed or inactive bearer credential"',
+    "url=https://admin:my_password@cms.example.com/v1/manage/me",
+  ].join(" ");
+
+  const redacted = redactText(input, secrets);
+  assert.ok(!redacted.includes(apiToken));
+  assert.ok(!redacted.includes(encodeURIComponent(apiToken)));
+  assert.ok(!redacted.includes(deliveryToken));
+  assert.ok(!redacted.includes("another_opaque_token"));
+  assert.ok(!redacted.includes("my_password"));
+  assert.ok(redacted.includes('header="Authorization: Bearer [REDACTED]"'));
+  assert.ok(redacted.includes('prose="Missing, malformed or inactive bearer credential"'));
+  assert.ok(redacted.includes("https://[REDACTED]@cms.example.com/v1/manage/me"));
+
+  const nested = redactUnknown({ a: [apiToken, { b: `Authorization: Bearer ${deliveryToken}` }] }, secrets);
+  assert.deepEqual(nested, { a: ["[REDACTED]", { b: "Authorization: Bearer [REDACTED]" }] });
+  assert.equal(redactText(redacted, secrets), redacted);
+});
+
+test("strict JSON Schema argument validation rejects invalid types, ranges, enums and extra keys", () => {
+  const directoryTool = TOOLS.find((tool) => tool.name === "sanguine_policy_directory");
+  assert.ok(directoryTool);
+
+  const ok = validateToolArguments(
+    { scope: { kind: "space", id: "sp-1" }, limit: 25, offset: 0 },
+    directoryTool.inputSchema,
+  );
+  assert.equal(ok.ok, true);
+
+  const extraRoot = validateToolArguments(
+    { scope: { kind: "space", id: "sp-1" }, limit: 25, offset: 0, extra: true },
+    directoryTool.inputSchema,
+  );
+  assert.equal(extraRoot.ok, false);
+  assert.equal(extraRoot.path, "/extra");
+
+  const extraNested = validateToolArguments(
+    { scope: { kind: "space", id: "sp-1", bogus: 1 }, limit: 25, offset: 0 },
+    directoryTool.inputSchema,
+  );
+  assert.equal(extraNested.ok, false);
+  assert.equal(extraNested.path, "/scope/bogus");
+
+  const badLimit = validateToolArguments(
+    { scope: { kind: "space", id: "sp-1" }, limit: 101, offset: 0 },
+    directoryTool.inputSchema,
+  );
+  assert.equal(badLimit.ok, false);
+  assert.equal(badLimit.path, "/limit");
+
+  const floatOffset = validateToolArguments(
+    { scope: { kind: "space", id: "sp-1" }, limit: 10, offset: 1.5 },
+    directoryTool.inputSchema,
+  );
+  assert.equal(floatOffset.ok, false);
+  assert.equal(floatOffset.path, "/offset");
+
+  const badEnum = validateToolArguments(
+    { scope: { kind: "tenant", id: "sp-1" }, limit: 10, offset: 0 },
+    directoryTool.inputSchema,
+  );
+  assert.equal(badEnum.ok, false);
+  assert.equal(badEnum.path, "/scope/kind");
+
+  const emptyId = validateToolArguments(
+    { scope: { kind: "space", id: "" }, limit: 10, offset: 0 },
+    directoryTool.inputSchema,
+  );
+  assert.equal(emptyId.ok, false);
+  assert.equal(emptyId.path, "/scope/id");
+});
+
+test("HTTP client never sends Origin, scopes Authorization properly and enforces timeouts", async (t) => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push({
+      method: req.method,
+      url: req.url,
+      headers: { ...req.headers },
+    });
+    if (req.url === "/v1/slow") {
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: "late" }));
+        }
+      }, 400);
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "X-Request-ID": "00000000-0000-4000-8000-000000000001",
+    });
+    res.end(JSON.stringify({ status: "ok" }));
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    server.close();
+    await once(server, "close");
+  });
+
+  const port = server.address().port;
+  const secretToken = "probe_secret_token_999";
+  const config = parseConfig({
+    SANGUINE_API_URL: `http://127.0.0.1:${port}`,
+    SANGUINE_API_TOKEN: secretToken,
+    SANGUINE_REQUEST_TIMEOUT_MS: "100",
+  });
+  const client = new SanguineHttpClient(config);
+
+  const health = await client.request({ method: "GET", path: "/v1/health", auth: "none" });
+  assert.equal(health.ok, true);
+  assert.equal(seen[0].headers.origin, undefined);
+  assert.equal(seen[0].headers.authorization, undefined);
+  assert.equal(seen[0].headers["content-type"], undefined);
+
+  const manage = await client.request({ method: "GET", path: "/v1/manage/me", auth: "manage" });
+  assert.equal(manage.ok, true);
+  assert.equal(seen[1].headers.origin, undefined);
+  assert.equal(seen[1].headers.authorization, `Bearer ${secretToken}`);
+
+  const timedOut = await client.request({ method: "GET", path: "/v1/slow", auth: "none" });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.error.code, "request_timeout");
+});
+
+test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapped/mismatched/extra operations", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "sanguine-mcp-cov-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const runCoverage = (args = []) =>
+    spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", coverageScript, ...args], {
+      encoding: "utf8",
+    });
+
+  // Positive check on repo OpenAPI file
+  const okRun = runCoverage();
+  assert.equal(okRun.status, 0, okRun.stderr);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 10\/10/);
+
+  const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
+
+  // Negative check 1: unmapped OpenAPI operation must fail
+  const withUnmapped = structuredClone(baseSpec);
+  withUnmapped.paths["/v1/manage/entries"] = {
+    get: {
+      operationId: "listEntries",
+      summary: "List entries",
+      responses: { "200": { description: "ok" } },
+    },
+  };
+  const unmappedFile = join(dir, "unmapped.json");
+  await writeFile(unmappedFile, JSON.stringify(withUnmapped, null, 2));
+  const unmappedRun = runCoverage(["--openapi", unmappedFile]);
+  assert.equal(unmappedRun.status, 1);
+  assert.match(unmappedRun.stderr, /Missing MCP tool for OpenAPI operation 'listEntries'/);
+
+  // Negative check 2: mismatched HTTP method must fail
+  const withMismatch = structuredClone(baseSpec);
+  withMismatch.paths["/v1/manage/spaces"].post = withMismatch.paths["/v1/manage/spaces"].get;
+  delete withMismatch.paths["/v1/manage/spaces"].get;
+  const mismatchFile = join(dir, "mismatch.json");
+  await writeFile(mismatchFile, JSON.stringify(withMismatch, null, 2));
+  const mismatchRun = runCoverage(["--openapi", mismatchFile]);
+  assert.equal(mismatchRun.status, 1);
+  assert.match(mismatchRun.stderr, /Mismatched MCP tool.*currentSpaces/);
+
+  // Negative check 3: extra MCP tool (operation removed from OpenAPI) must fail
+  const withExtra = structuredClone(baseSpec);
+  delete withExtra.paths["/v1/manage/policy/can-move"];
+  const extraFile = join(dir, "extra.json");
+  await writeFile(extraFile, JSON.stringify(withExtra, null, 2));
+  const extraRun = runCoverage(["--openapi", extraFile]);
+  assert.equal(extraRun.status, 1);
+  assert.match(extraRun.stderr, /Extra MCP tool.*canMove/);
+
+  // Positive check: additional HEAD operation is ignored
+  const withHead = structuredClone(baseSpec);
+  withHead.paths["/v1/manage/policy/directory"].head = {
+    operationId: "policyDirectoryHeaders",
+    responses: { "200": { description: "ok" } },
+  };
+  const headFile = join(dir, "head.json");
+  await writeFile(headFile, JSON.stringify(withHead, null, 2));
+  const headRun = runCoverage(["--openapi", headFile]);
+  assert.equal(headRun.status, 0, headRun.stderr);
+});
+
+test("pre-commit hook enforces docs, transport route sync and OpenAPI coverage", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "sanguine-mcp-hook-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      },
+    });
+
+  await mkdir(join(dir, "docs"), { recursive: true });
+  await mkdir(join(dir, "src", "transport"), { recursive: true });
+  await mkdir(join(dir, "mcp", "src"), { recursive: true });
+  await mkdir(join(dir, "mcp", "scripts"), { recursive: true });
+
+  await copyFile(openapiFile, join(dir, "docs", "openapi.json"));
+  await copyFile(join(mcpDir, "src", "catalog.ts"), join(dir, "mcp", "src", "catalog.ts"));
+  await copyFile(coverageScript, join(dir, "mcp", "scripts", "check-openapi-coverage.mjs"));
+  await writeFile(join(dir, "docs", "mcp.md"), "# MCP\n");
+  await writeFile(
+    join(dir, "src", "transport", "api.blood"),
+    'fn routes(mut builder: http.RouterBuilder) {\n    builder.add(.Get, "/v1/health", HEALTH)?\n}\n',
+  );
+
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-q", "-m", "Initial fixture");
+
+  const runHook = () => spawnSync("sh", [preCommitHook], { cwd: dir, encoding: "utf8" });
+
+  // 1. Staged mcp/ without staged docs/ fails
+  await writeFile(join(dir, "mcp", "README.tmp"), "note\n");
+  git("add", "mcp/README.tmp");
+  let res = runHook();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Update and stage the relevant docs\//);
+
+  // Staging docs/ allows it (and runs coverage check, which passes)
+  await writeFile(join(dir, "docs", "mcp.md"), "# MCP updated\n");
+  git("add", "docs/mcp.md");
+  res = runHook();
+  assert.equal(res.status, 0, res.stderr);
+
+  // Reset staged changes
+  git("reset", "-q", "--hard", "HEAD");
+  await rm(join(dir, "mcp", "README.tmp"), { force: true });
+
+  // 2. Route change in src/transport/ without staged docs/openapi.json and mcp/ fails
+  await writeFile(
+    join(dir, "src", "transport", "api.blood"),
+    'fn routes(mut builder: http.RouterBuilder) {\n    builder.add(.Get, "/v1/health", HEALTH)?\n    builder.add(.Get, "/v1/manage/entries", ENTRIES)?\n}\n',
+  );
+  await writeFile(join(dir, "docs", "mcp.md"), "# MCP route doc\n");
+  git("add", "src/transport/api.blood", "docs/mcp.md");
+  res = runHook();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Route changes in src\/transport\/ require staged docs\/openapi\.json and mcp\//);
+
+  // 3. Non-route change in src/transport/ with staged docs/ succeeds without touching mcp/
+  git("reset", "-q", "--hard", "HEAD");
+  await writeFile(
+    join(dir, "src", "transport", "api.blood"),
+    '// Comment update only\nfn routes(mut builder: http.RouterBuilder) {\n    builder.add(.Get, "/v1/health", HEALTH)?\n}\n',
+  );
+  await writeFile(join(dir, "docs", "mcp.md"), "# MCP comment doc\n");
+  git("add", "src/transport/api.blood", "docs/mcp.md");
+  res = runHook();
+  assert.equal(res.status, 0, res.stderr);
+
+  // 4. Staged docs/openapi.json with unmapped route fails coverage check
+  git("reset", "-q", "--hard", "HEAD");
+  const spec = JSON.parse(await readFile(join(dir, "docs", "openapi.json"), "utf8"));
+  spec.paths["/v1/manage/entries"] = {
+    get: { operationId: "listEntries", responses: { "200": { description: "ok" } } },
+  };
+  await writeFile(join(dir, "docs", "openapi.json"), JSON.stringify(spec, null, 2));
+  git("add", "docs/openapi.json");
+  res = runHook();
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /Missing MCP tool for OpenAPI operation 'listEntries'/);
+});

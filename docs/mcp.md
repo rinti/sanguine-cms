@@ -1,0 +1,221 @@
+# MCP server
+
+Sanguine ships a Model Context Protocol (MCP) server under `mcp/` written in
+TypeScript for **Node.js 22.22+** with a locked dependency tree
+(`mcp/package-lock.json`). It speaks standard MCP JSON-RPC 2.0 over stdio and
+connects strictly through the [Sanguine HTTP API](transport.md). It never opens
+SQLite directly.
+
+## Setup and build
+
+Install locked dependencies and compile `mcp/dist/index.js` from the `mcp/`
+directory:
+
+```sh
+cd mcp
+npm ci
+npm run typecheck
+npm run build
+npm run check:coverage
+npm test
+```
+
+`npm test` runs `typecheck`, `build`, `check:coverage`, unit tests and real
+stdio end-to-end tests against a disposable `./sanguine serve` process and
+temporary SQLite database. Build artifacts (`/mcp/dist/`), dependencies
+(`/mcp/node_modules/`) and local env files (`/mcp/.env*`) are excluded from
+Git.
+
+## Configuration
+
+| Variable | Default | Accepted values |
+| --- | --- | --- |
+| `SANGUINE_API_URL` | `http://$SANGUINE_LISTEN` or `http://127.0.0.1:8080` | Base `http://` or `https://` origin without path prefix, query string, fragment or embedded credentials. Plain `http://` is restricted to loopback hosts (`127.0.0.0/8`, `localhost`, `[::1]`) by default. |
+| `SANGUINE_LISTEN` | Unset | Used as `http://$SANGUINE_LISTEN` when `SANGUINE_API_URL` is unset. Must be a `host:port` loopback address without scheme or credentials. |
+| `SANGUINE_ALLOW_INSECURE_HTTP` | `false` | `true`, `false`, `1`, or `0`. Set `true` only to opt in to plain `http://` against a non-loopback host on a trusted private network. |
+| `SANGUINE_API_TOKEN` | Unset | Opaque bearer token issued with [`./sanguine identity issue`](identity.md#local-administration) for `/v1/manage/*`. Optional at startup so public health and OpenAPI inspection still work; required for management tools and resources. Must not contain whitespace or ASCII control characters. |
+| `SANGUINE_DELIVERY_TOKEN` | Unset | Reserved for future `/v1/delivery/*` operations. Validated and redacted across all outputs. |
+| `SANGUINE_REQUEST_TIMEOUT_MS` | `10000` | Integer from `1` to `300000` milliseconds, decimal digits only. |
+
+Invalid configuration writes a redacted diagnostic to `stderr` and exits with
+status `2`.
+
+## MCP client configuration
+
+Point your stdio MCP client at the compiled `mcp/dist/index.js` entrypoint and
+pass credentials through environment variables rather than command arguments or
+URLs:
+
+```json
+{
+  "mcpServers": {
+    "sanguine": {
+      "command": "node",
+      "args": ["/absolute/path/to/sanguine-cms/mcp/dist/index.js"],
+      "env": {
+        "SANGUINE_API_URL": "http://127.0.0.1:8080",
+        "SANGUINE_API_TOKEN": "<manage-bearer-token>",
+        "SANGUINE_REQUEST_TIMEOUT_MS": "10000"
+      }
+    }
+  }
+}
+```
+
+Issue a scoped `manage` token locally with `./sanguine identity issue` (see the
+[identity guide](identity.md)) and bootstrap an administrator with
+`./sanguine identity first-admin` (see the [policy guide](policy.md)).
+
+## Protocol and security invariants
+
+- **Stdio framing**: Only newline-delimited JSON-RPC 2.0 responses are written
+  to `stdout`. Diagnostics go exclusively to `stderr`.
+- **Supported methods**: `initialize`, `notifications/initialized`, `ping`,
+  `tools/list`, `tools/call`, `resources/list` and `resources/read`. Requests
+  other than `initialize` and `ping` are rejected before initialization.
+- **No `Origin` header**: Outbound requests never send an `Origin` header (the
+  Sanguine transport rejects browser cross-origin requests with `403`).
+- **Scoped authentication**: `Authorization: Bearer ...` is sent only to
+  `/v1/manage/*` routes and never to `/v1/health`. HTTP redirects are rejected
+  (`redirect: "error"`) to avoid credential leakage.
+- **Secret redaction**: Configured tokens (`SANGUINE_API_TOKEN`,
+  `SANGUINE_DELIVERY_TOKEN`, and their URL-encoded forms), `Authorization: Bearer`
+  headers and embedded URL credentials are redacted from `stdout`, `stderr` and
+  error payloads.
+
+## Tools
+
+Every non-HEAD operation in [openapi.json](openapi.json) is registered as a
+typed MCP tool with strict JSON Schema validation (`additionalProperties: false`
+at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
+`idempotentHint`, `openWorldHint: false`).
+
+| Tool | OpenAPI `operationId` | HTTP Route | Read-only | Destructive | Idempotent | Summary |
+| --- | --- | --- | --- | --- | --- | --- |
+| `sanguine_health` | `health` | `GET /v1/health` | `true` | `false` | `true` | Process liveness check (no credential required). |
+| `sanguine_current_identity` | `currentIdentity` | `GET /v1/manage/me` | `true` | `false` | `true` | Read principal, Space, credential ID, scope and expiry. |
+| `sanguine_current_spaces` | `currentSpaces` | `GET /v1/manage/spaces` | `true` | `false` | `true` | List Space IDs bound to the `manage` credential. |
+| `sanguine_policy_directory` | `policyDirectory` | `POST /v1/manage/policy/directory` | `true` | `false` | `true` | Read policy `version` and paginated `principals`, `groups`, `members` and `grants` for a `scope` (`limit` 1–100, `offset` >= 0). |
+| `sanguine_effective_capabilities` | `effectiveCapabilities` | `POST /v1/manage/policy/capabilities` | `true` | `false` | `true` | Inspect `actions`, `inherited` and `can_edit` for `scope` and `principal_id`. |
+| `sanguine_policy_targets` | `policyTargets` | `POST /v1/manage/policy/targets` | `true` | `false` | `true` | List authorized target IDs for `kind` (`space`, `entry`, `folder`), `action` (`admin`, `view_draft`, `media`), `limit` and `offset`. |
+| `sanguine_can_move` | `canMove` | `POST /v1/manage/policy/can-move` | `true` | `false` | `true` | Check placement permission for `source_id` and `destination_id`. |
+| `sanguine_edit_group` | `editGroup` | `POST /v1/manage/policy/groups` | `false` | `true` | `false` | Create a group by name (`add: true`) or delete an empty group by ID (`add: false`) with optimistic `version`. |
+| `sanguine_edit_membership` | `editMembership` | `POST /v1/manage/policy/members` | `false` | `true` | `false` | Add or remove `{ group_id, principal_id }` at `scope` with optimistic `version`. |
+| `sanguine_edit_grant` | `editGrant` | `POST /v1/manage/policy/grants` | `false` | `true` | `false` | Grant or revoke `{ subject, id, action }` at `scope` with optimistic `version`. |
+
+### Tool errors
+
+- Unknown tool names or non-object `arguments` return JSON-RPC error `-32602`.
+- Schema validation failures return an MCP tool error (`isError: true`) with
+  `error.code = "invalid_arguments"` and a JSON Pointer `error.path` without
+  calling the HTTP API.
+- Missing tokens return `isError: true` with `error.code = "missing_credential"`.
+- HTTP API failures return `isError: true` with the Sanguine `error.code`
+  (such as `unauthorized`, `forbidden`, `not_found`, `conflict`, `last_admin`,
+  `rate_limited`), HTTP `status`, `path`, `request_id` (and `retry_after` on
+  `429`).
+- Timeouts and connectivity failures return `isError: true` with
+  `request_timeout` or `network_error`.
+
+## Resources
+
+All MCP resources are read-only and return `application/json`:
+
+| URI | Source | Auth required | Description |
+| --- | --- | --- | --- |
+| `sanguine://openapi` | `docs/openapi.json` | None | Current Sanguine HTTP API OpenAPI 3.1.0 contract. |
+| `sanguine://health` | `GET /v1/health` | None | Live liveness status JSON. |
+| `sanguine://me` | `GET /v1/manage/me` | `SANGUINE_API_TOKEN` | Authenticated principal and Space metadata. |
+| `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
+
+Unknown resource URIs return JSON-RPC error `-32002`.
+
+## OpenAPI parity and commit checks
+
+`mcp/scripts/check-openapi-coverage.mjs` compares every non-HEAD operation
+(`operationId`, HTTP method and path) in [openapi.json](openapi.json) against
+the MCP tool catalog in `mcp/src/catalog.ts`. It exits non-zero on any missing,
+extra or mismatched operation.
+
+Run it manually from `mcp/`:
+
+```sh
+npm run check:coverage
+```
+
+You can also pass `--openapi <path>` to verify another OpenAPI file. The local
+`.githooks/pre-commit` hook enforces three rules automatically:
+
+1. Changes to `src/`, `package.blood` or `mcp/` require staged documentation
+   under `docs/`.
+2. Route changes (`builder.add(...)`) in `src/transport/` require staged
+   updates to both `docs/openapi.json` and `mcp/`.
+3. Any staged change to `docs/openapi.json` or `mcp/` runs
+   `mcp/scripts/check-openapi-coverage.mjs`.
+
+## Try over stdio against a disposable server
+
+From the repository root, after building `./sanguine` and `mcp/dist/index.js`:
+
+```sh
+node --input-type=module - <<'JS'
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const dir = mkdtempSync(join(tmpdir(), "sanguine-mcp-demo-"));
+const probe = createServer().listen(0, "127.0.0.1");
+await once(probe, "listening");
+const listen = `127.0.0.1:${probe.address().port}`;
+probe.close();
+await once(probe, "close");
+
+const env = { ...process.env, SANGUINE_DB_PATH: join(dir, "demo.sqlite3"), SANGUINE_LISTEN: listen };
+const cli = (...args) => execFileSync("./sanguine", args, { env, encoding: "utf8" }).trim();
+cli("migrate");
+const space = cli("identity", "create-space", "--locale", "en");
+const owner = cli("identity", "provision", "--space", space, "--kind", "user", "--name", "Owner");
+cli("identity", "first-admin", "--space", space, "--principal", owner);
+const issued = JSON.parse(cli("identity", "issue", "--space", space, "--principal", owner, "--scope", "manage", "--ttl", "300"));
+
+const srv = spawn("./sanguine", ["serve"], { env });
+await once(srv.stderr, "data");
+
+const mcp = spawn("node", ["mcp/dist/index.js"], {
+  env: { ...process.env, SANGUINE_API_URL: `http://${listen}`, SANGUINE_API_TOKEN: issued.token },
+  stdio: ["pipe", "pipe", "pipe"],
+});
+
+const requests = [
+  { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "demo", version: "1.0.0" } } },
+  { jsonrpc: "2.0", method: "notifications/initialized" },
+  { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "sanguine_health", arguments: {} } },
+  { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "sanguine_current_spaces", arguments: {} } },
+];
+for (const msg of requests) mcp.stdin.write(JSON.stringify(msg) + "\n");
+mcp.stdin.end();
+
+let out = "";
+mcp.stdout.on("data", (d) => { out += d.toString("utf8"); });
+await once(mcp, "exit");
+console.log(out.trim());
+
+srv.kill("SIGTERM");
+await once(srv, "exit");
+rmSync(dir, { recursive: true, force: true });
+JS
+```
+
+## Limitations
+
+- `/v1/delivery/*` routes do not exist yet, so `SANGUINE_DELIVERY_TOKEN` is
+  reserved and no delivery tools are registered.
+- Each credential is bound to a single Space. Switching Spaces requires a
+  credential issued for that Space.
+- Loopback HTTP is cleartext; use a trusted TLS terminator and `https://` for
+  any non-loopback deployment.
+- MCP resource subscriptions, prompts, sampling and Streamable HTTP transport
+  are not implemented in this version.

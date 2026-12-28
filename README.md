@@ -34,7 +34,8 @@ blood build -o ./sanguine
 ```
 
 Use `./sanguine serve` to start the [loopback JSON API](docs/transport.md).
-See the [browser admin guide](docs/admin.md) to sign in at `/admin/`.
+See the [browser admin guide](docs/admin.md) to sign in at `/admin/` and the
+[MCP server guide](docs/mcp.md) to connect MCP clients over stdio.
 
 ## Configuration
 

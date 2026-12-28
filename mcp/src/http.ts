@@ -1,0 +1,213 @@
+import type { AuthRequirement, HttpMethod } from "./catalog.js";
+import type { Config } from "./config.js";
+import { redactText } from "./redact.js";
+
+export interface HttpErrorPayload {
+  readonly code: string;
+  readonly path: string;
+  readonly message: string;
+  readonly status?: number;
+  readonly request_id?: string;
+  readonly retry_after?: number;
+}
+
+export type HttpResult<T = unknown> =
+  | {
+      readonly ok: true;
+      readonly status: number;
+      readonly requestId?: string;
+      readonly data: T;
+    }
+  | {
+      readonly ok: false;
+      readonly error: HttpErrorPayload;
+    };
+
+export interface HttpRequestOptions {
+  readonly method: HttpMethod;
+  readonly path: string;
+  readonly auth: AuthRequirement;
+  readonly body?: unknown;
+}
+
+type FetchLike = typeof fetch;
+
+function parseRetryAfter(raw: string | null): number | undefined {
+  if (raw === null || !/^[0-9]+$/.test(raw.trim())) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
+function extractApiFailure(parsed: unknown): { code: string; path: string } | undefined {
+  if (typeof parsed !== "object" || parsed === null) {
+    return undefined;
+  }
+  const errorObj = (parsed as Record<string, unknown>).error;
+  if (typeof errorObj !== "object" || errorObj === null) {
+    return undefined;
+  }
+  const code = (errorObj as Record<string, unknown>).code;
+  const path = (errorObj as Record<string, unknown>).path;
+  if (typeof code === "string") {
+    return { code, path: typeof path === "string" ? path : "" };
+  }
+  return undefined;
+}
+
+export class SanguineHttpClient {
+  readonly #config: Config;
+  readonly #fetch: FetchLike;
+
+  constructor(config: Config, fetchImpl: FetchLike = fetch) {
+    this.#config = config;
+    this.#fetch = fetchImpl;
+  }
+
+  async request<T = unknown>(options: HttpRequestOptions): Promise<HttpResult<T>> {
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+    };
+
+    if (options.auth === "manage") {
+      if (!this.#config.apiToken) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_credential",
+            path: "",
+            message: "SANGUINE_API_TOKEN is required for /v1/manage/* operations",
+          },
+        };
+      }
+      headers.Authorization = `Bearer ${this.#config.apiToken}`;
+    } else if (options.auth === "delivery") {
+      if (!this.#config.deliveryToken) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_credential",
+            path: "",
+            message: "SANGUINE_DELIVERY_TOKEN is required for /v1/delivery/* operations",
+          },
+        };
+      }
+      headers.Authorization = `Bearer ${this.#config.deliveryToken}`;
+    }
+
+    let encodedBody: string | undefined;
+    if (options.method !== "GET" && options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      encodedBody = JSON.stringify(options.body);
+    }
+
+    const url = `${this.#config.apiUrl}${options.path}`;
+
+    let response: Response;
+    try {
+      response = await this.#fetch(url, {
+        method: options.method,
+        headers,
+        body: encodedBody,
+        redirect: "error",
+        signal: AbortSignal.timeout(this.#config.requestTimeoutMs),
+      });
+    } catch (error) {
+      const errName = error instanceof Error ? error.name : "";
+      if (errName === "TimeoutError" || errName === "AbortError") {
+        return {
+          ok: false,
+          error: {
+            code: "request_timeout",
+            path: "",
+            message: `Request timed out after ${this.#config.requestTimeoutMs}ms`,
+          },
+        };
+      }
+      const rawMessage = error instanceof Error ? error.message : "Network request failed";
+      return {
+        ok: false,
+        error: {
+          code: "network_error",
+          path: "",
+          message: redactText(rawMessage, this.#config.secrets),
+        },
+      };
+    }
+
+    const requestId = response.headers.get("x-request-id") ?? undefined;
+    const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+
+    let rawText: string;
+    try {
+      rawText = await response.text();
+    } catch (error) {
+      const rawMessage = error instanceof Error ? error.message : "Failed to read HTTP response body";
+      return {
+        ok: false,
+        error: {
+          code: "network_error",
+          path: "",
+          status: response.status,
+          ...(requestId !== undefined ? { request_id: requestId } : {}),
+          message: redactText(rawMessage, this.#config.secrets),
+        },
+      };
+    }
+
+    let parsed: unknown;
+    let parsedOk = false;
+    if (rawText.length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+        parsedOk = true;
+      } catch {
+        parsedOk = false;
+      }
+    }
+
+    if (response.ok) {
+      if (!parsedOk) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_response",
+            path: "",
+            status: response.status,
+            ...(requestId !== undefined ? { request_id: requestId } : {}),
+            message: `Expected valid JSON response from Sanguine API (HTTP ${response.status})`,
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: response.status,
+        ...(requestId !== undefined ? { requestId } : {}),
+        data: parsed as T,
+      };
+    }
+
+    const apiFailure = parsedOk ? extractApiFailure(parsed) : undefined;
+    const code = redactText(apiFailure?.code ?? `http_${response.status}`, this.#config.secrets);
+    const path = redactText(apiFailure?.path ?? "", this.#config.secrets);
+    const message = redactText(
+      apiFailure !== undefined
+        ? `Sanguine API returned HTTP ${response.status} (${apiFailure.code})`
+        : `Sanguine API returned HTTP ${response.status}`,
+      this.#config.secrets,
+    );
+
+    return {
+      ok: false,
+      error: {
+        code,
+        path,
+        status: response.status,
+        ...(requestId !== undefined ? { request_id: redactText(requestId, this.#config.secrets) } : {}),
+        ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
+        message,
+      },
+    };
+  }
+}

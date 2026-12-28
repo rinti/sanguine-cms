@@ -1,0 +1,635 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer as createSocket } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const mcpDir = fileURLToPath(new URL("..", import.meta.url));
+const repoDir = resolve(mcpDir, "..");
+const mcpEntry = join(mcpDir, "dist", "index.js");
+const openapiFile = join(repoDir, "docs", "openapi.json");
+const binary = resolve(process.env.SANGUINE_BINARY ?? join(repoDir, "sanguine"));
+const host = "127.0.0.1";
+
+async function allocatePort() {
+  const probe = createSocket().listen(0, host);
+  await once(probe, "listening");
+  const port = probe.address().port;
+  probe.close();
+  await once(probe, "close");
+  return port;
+}
+
+async function setupServer(t) {
+  const dir = await mkdtemp(join(tmpdir(), "sanguine-mcp-e2e-"));
+  const port = await allocatePort();
+  const listen = `${host}:${port}`;
+  const dbPath = join(dir, "test.sqlite3");
+  const baseEnv = {
+    ...process.env,
+    SANGUINE_DB_PATH: dbPath,
+    SANGUINE_LISTEN: listen,
+  };
+
+  const cli = (...args) =>
+    execFileSync(binary, args, { env: baseEnv, cwd: dir, encoding: "utf8" }).trim();
+
+  const secrets = [];
+  const serverLogs = [];
+
+  cli("migrate");
+  const space = cli("identity", "create-space", "--locale", "en");
+  const manage = (command, ...args) => cli("identity", command, "--space", space, ...args);
+  const owner = manage("provision", "--kind", "user", "--name", "Owner");
+  const editor = manage("provision", "--kind", "user", "--name", "Editor");
+  manage("first-admin", "--principal", owner);
+
+  const issue = (principal, scope = "manage", ttl = 300) => {
+    const data = JSON.parse(
+      manage("issue", "--principal", principal, "--scope", scope, "--ttl", String(ttl)),
+    );
+    secrets.push(data.token);
+    return data;
+  };
+
+  const blood = spawn(binary, ["serve"], { env: baseEnv, cwd: dir });
+  let readyResolve;
+  const ready = new Promise((resolveReady, rejectReady) => {
+    readyResolve = resolveReady;
+    blood.once("exit", (code) => {
+      rejectReady(new Error(`sanguine serve exited early with code ${code}: ${serverLogs.join("")}`));
+    });
+  });
+
+  for (const stream of [blood.stdout, blood.stderr]) {
+    stream.on("data", (chunk) => {
+      const text = chunk.toString("utf8");
+      serverLogs.push(text);
+      if (text.includes(`listening http://${listen}`)) {
+        readyResolve();
+      }
+    });
+  }
+
+  await Promise.race([
+    ready,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`Timed out waiting for sanguine serve: ${serverLogs.join("")}`)), 5000),
+    ),
+  ]);
+
+  t.after(async () => {
+    if (!blood.killed && blood.exitCode === null) {
+      blood.kill("SIGTERM");
+      await once(blood, "exit");
+    }
+    await rm(dir, { recursive: true, force: true });
+    const combined = serverLogs.join("");
+    for (const secret of secrets) {
+      assert.ok(!combined.includes(secret), "Credential leaked into sanguine server output");
+    }
+  });
+
+  return {
+    apiUrl: `http://${listen}`,
+    listen,
+    space,
+    owner,
+    editor,
+    manage,
+    issue,
+    secrets,
+  };
+}
+
+class StdioMcpClient {
+  constructor(env, secretsToWatch = []) {
+    this.secrets = [...secretsToWatch];
+    this.rawStdout = [];
+    this.rawStderr = [];
+    this.buffer = "";
+    this.pending = new Map();
+    this.nextId = 1;
+    this.unexpectedLines = [];
+
+    this.proc = spawn(process.execPath, [mcpEntry], {
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.proc.stdout.setEncoding("utf8");
+    this.proc.stderr.setEncoding("utf8");
+
+    this.proc.stderr.on("data", (chunk) => {
+      this.rawStderr.push(chunk);
+    });
+
+    this.proc.stdout.on("data", (chunk) => {
+      this.rawStdout.push(chunk);
+      this.buffer += chunk;
+      let idx = this.buffer.indexOf("\n");
+      while (idx !== -1) {
+        const line = this.buffer.slice(0, idx);
+        this.buffer = this.buffer.slice(idx + 1);
+        this.#onLine(line);
+        idx = this.buffer.indexOf("\n");
+      }
+    });
+
+    this.proc.on("exit", (code) => {
+      for (const { reject } of this.pending.values()) {
+        reject(new Error(`MCP process exited with code ${code}; stderr=${this.stderr}`));
+      }
+      this.pending.clear();
+    });
+  }
+
+  #onLine(line) {
+    // Every single line on stdout MUST be valid JSON-RPC 2.0.
+    const parsed = JSON.parse(line);
+    assert.equal(parsed.jsonrpc, "2.0");
+    const key = parsed.id;
+    const waiter = this.pending.get(key);
+    if (waiter) {
+      this.pending.delete(key);
+      waiter.resolve(parsed);
+    } else {
+      this.unexpectedLines.push(parsed);
+    }
+  }
+
+  get stdout() {
+    return this.rawStdout.join("");
+  }
+
+  get stderr() {
+    return this.rawStderr.join("");
+  }
+
+  request(method, params) {
+    const id = this.nextId++;
+    const payload = params === undefined
+      ? { jsonrpc: "2.0", id, method }
+      : { jsonrpc: "2.0", id, method, params };
+    return new Promise((resolveReq, rejectReq) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectReq(new Error(`Timed out waiting for ${method}; stderr=${this.stderr}`));
+      }, 5000);
+      this.pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolveReq(msg);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          rejectReq(err);
+        },
+      });
+      this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    });
+  }
+
+  notify(method, params) {
+    const payload = params === undefined
+      ? { jsonrpc: "2.0", method }
+      : { jsonrpc: "2.0", method, params };
+    this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  sendRaw(line) {
+    this.proc.stdin.write(`${line}\n`);
+  }
+
+  async initialize(protocolVersion = "2025-03-26") {
+    const res = await this.request("initialize", {
+      protocolVersion,
+      capabilities: {},
+      clientInfo: { name: "sanguine-mcp-test", version: "1.0.0" },
+    });
+    assert.equal(res.error, undefined);
+    this.notify("notifications/initialized");
+    return res.result;
+  }
+
+  async callTool(name, args) {
+    const res = await this.request("tools/call", args === undefined ? { name } : { name, arguments: args });
+    assert.equal(res.error, undefined, `Unexpected JSON-RPC error for ${name}: ${JSON.stringify(res.error)}`);
+    const content = res.result.content;
+    assert.ok(Array.isArray(content) && content.length === 1 && content[0].type === "text");
+    return {
+      isError: res.result.isError === true,
+      payload: JSON.parse(content[0].text),
+    };
+  }
+
+  async close() {
+    if (this.proc.exitCode === null) {
+      this.proc.stdin.end();
+      await once(this.proc, "exit");
+    }
+    assert.equal(this.buffer, "", "Trailing non-newline-delimited stdout data");
+    assert.deepEqual(this.unexpectedLines, [], "Unexpected stdout messages");
+    for (const secret of this.secrets) {
+      assert.ok(!this.stdout.includes(secret), "Credential leaked into MCP stdout");
+      assert.ok(!this.stderr.includes(secret), "Credential leaked into MCP stderr");
+    }
+  }
+}
+
+test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, policy CRUD, conflicts and resources", async (t) => {
+  const srv = await setupServer(t);
+  const ownerCred = srv.issue(srv.owner, "manage");
+  const deliverySecret = "reserved_delivery_secret_abc123";
+  const scope = { kind: "space", id: srv.space };
+
+  const client = new StdioMcpClient(
+    {
+      ...process.env,
+      SANGUINE_API_URL: srv.apiUrl,
+      SANGUINE_API_TOKEN: ownerCred.token,
+      SANGUINE_DELIVERY_TOKEN: deliverySecret,
+      SANGUINE_REQUEST_TIMEOUT_MS: "5000",
+    },
+    [ownerCred.token, deliverySecret],
+  );
+  t.after(() => client.close());
+
+  // Calls before initialize are rejected cleanly, while ping works
+  const preInit = await client.request("tools/list");
+  assert.equal(preInit.error.code, -32600);
+  const earlyPing = await client.request("ping");
+  assert.deepEqual(earlyPing.result, {});
+
+  // Initialize + notifications/initialized + ping
+  const init = await client.initialize("2025-03-26");
+  assert.equal(init.protocolVersion, "2025-03-26");
+  assert.equal(init.serverInfo.name, "sanguine-mcp");
+  assert.ok(init.capabilities.tools);
+  assert.ok(init.capabilities.resources);
+
+  const ping = await client.request("ping");
+  assert.deepEqual(ping.result, {});
+
+  // Unknown method returns -32601
+  const unknownMethod = await client.request("nonexistent/method");
+  assert.equal(unknownMethod.error.code, -32601);
+
+  // List tools and verify annotations & schemas
+  const toolsList = await client.request("tools/list");
+  assert.equal(toolsList.error, undefined);
+  assert.equal(toolsList.result.tools.length, 10);
+  const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
+  assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
+  assert.equal(byName.get("sanguine_health").annotations.idempotentHint, true);
+  assert.equal(byName.get("sanguine_edit_grant").annotations.readOnlyHint, false);
+  assert.equal(byName.get("sanguine_edit_grant").annotations.destructiveHint, true);
+  assert.equal(byName.get("sanguine_edit_grant").annotations.idempotentHint, false);
+
+  // List resources
+  const resourcesList = await client.request("resources/list");
+  assert.equal(resourcesList.error, undefined);
+  assert.deepEqual(
+    resourcesList.result.resources.map((r) => r.uri),
+    ["sanguine://openapi", "sanguine://health", "sanguine://me", "sanguine://spaces"],
+  );
+
+  // Health, identity, spaces tools
+  const health = await client.callTool("sanguine_health");
+  assert.equal(health.isError, false);
+  assert.deepEqual(health.payload, { status: "ok" });
+
+  const me = await client.callTool("sanguine_current_identity", {});
+  assert.equal(me.isError, false);
+  assert.equal(me.payload.space_id, srv.space);
+  assert.equal(me.payload.principal_id, srv.owner);
+  assert.equal(me.payload.scope, "manage");
+
+  const spaces = await client.callTool("sanguine_current_spaces");
+  assert.equal(spaces.isError, false);
+  assert.deepEqual(spaces.payload, [srv.space]);
+
+  // Policy reads: directory, targets, capabilities, can-move
+  const dir1 = await client.callTool("sanguine_policy_directory", {
+    scope,
+    limit: 20,
+    offset: 0,
+  });
+  assert.equal(dir1.isError, false);
+  let version = dir1.payload.version;
+  assert.equal(typeof version, "number");
+  assert.ok(dir1.payload.principals.some((p) => p.id === srv.owner));
+  assert.ok(dir1.payload.principals.some((p) => p.id === srv.editor));
+
+  const targets = await client.callTool("sanguine_policy_targets", {
+    kind: "space",
+    action: "admin",
+    limit: 20,
+    offset: 0,
+  });
+  assert.equal(targets.isError, false);
+  assert.deepEqual(targets.payload, [srv.space]);
+
+  const ownerCaps = await client.callTool("sanguine_effective_capabilities", {
+    scope,
+    principal_id: srv.owner,
+  });
+  assert.equal(ownerCaps.isError, false);
+  assert.ok(ownerCaps.payload.actions.includes("admin"));
+
+  const moveCheck = await client.callTool("sanguine_can_move", {
+    source_id: "missing-source",
+    destination_id: "missing-destination",
+  });
+  assert.equal(moveCheck.isError, false);
+  assert.equal(typeof moveCheck.payload, "boolean");
+
+  // Policy writes: create group -> add member -> grant action -> inspect -> stale conflict -> revoke -> remove member -> delete group
+  const staleVersion = version;
+  const createdGroup = await client.callTool("sanguine_edit_group", {
+    scope,
+    version,
+    add: true,
+    value: "Reviewers",
+  });
+  assert.equal(createdGroup.isError, false);
+  const groupId = createdGroup.payload.id;
+  assert.ok(groupId.length > 0);
+  version = createdGroup.payload.version;
+  assert.ok(version > staleVersion);
+
+  // Stale-version conflict must return isError=true with HTTP 409 conflict
+  const staleConflict = await client.callTool("sanguine_edit_group", {
+    scope,
+    version: staleVersion,
+    add: true,
+    value: "StaleGroup",
+  });
+  assert.equal(staleConflict.isError, true);
+  assert.equal(staleConflict.payload.error.status, 409);
+  assert.equal(staleConflict.payload.error.code, "conflict");
+
+  // Add member to group
+  const addedMember = await client.callTool("sanguine_edit_membership", {
+    scope,
+    version,
+    add: true,
+    value: { group_id: groupId, principal_id: srv.editor },
+  });
+  assert.equal(addedMember.isError, false);
+  version = addedMember.payload.version;
+
+  // Grant 'review' to group
+  const addedGrant = await client.callTool("sanguine_edit_grant", {
+    scope,
+    version,
+    add: true,
+    value: { subject: "group", id: groupId, action: "review" },
+  });
+  assert.equal(addedGrant.isError, false);
+  version = addedGrant.payload.version;
+
+  // Verify editor now holds 'review' via group
+  const editorCapsGranted = await client.callTool("sanguine_effective_capabilities", {
+    scope,
+    principal_id: srv.editor,
+  });
+  assert.equal(editorCapsGranted.isError, false);
+  assert.ok(editorCapsGranted.payload.actions.includes("review"));
+
+  // Revoke 'review' grant
+  const revokedGrant = await client.callTool("sanguine_edit_grant", {
+    scope,
+    version,
+    add: false,
+    value: { subject: "group", id: groupId, action: "review" },
+  });
+  assert.equal(revokedGrant.isError, false);
+  version = revokedGrant.payload.version;
+
+  const editorCapsRevoked = await client.callTool("sanguine_effective_capabilities", {
+    scope,
+    principal_id: srv.editor,
+  });
+  assert.equal(editorCapsRevoked.isError, false);
+  assert.ok(!editorCapsRevoked.payload.actions.includes("review"));
+
+  // Remove member from group
+  const removedMember = await client.callTool("sanguine_edit_membership", {
+    scope,
+    version,
+    add: false,
+    value: { group_id: groupId, principal_id: srv.editor },
+  });
+  assert.equal(removedMember.isError, false);
+  version = removedMember.payload.version;
+
+  // Delete empty group
+  const deletedGroup = await client.callTool("sanguine_edit_group", {
+    scope,
+    version,
+    add: false,
+    value: groupId,
+  });
+  assert.equal(deletedGroup.isError, false);
+
+  // Invalid arguments checks
+  const extraArg = await client.callTool("sanguine_health", { unexpected: true });
+  assert.equal(extraArg.isError, true);
+  assert.equal(extraArg.payload.error.code, "invalid_arguments");
+  assert.equal(extraArg.payload.error.path, "/unexpected");
+
+  const badRange = await client.callTool("sanguine_policy_directory", {
+    scope,
+    limit: 0,
+    offset: 0,
+  });
+  assert.equal(badRange.isError, true);
+  assert.equal(badRange.payload.error.code, "invalid_arguments");
+  assert.equal(badRange.payload.error.path, "/limit");
+
+  const badGrantAction = await client.callTool("sanguine_edit_grant", {
+    scope,
+    version: deletedGroup.payload.version,
+    add: true,
+    value: { subject: "principal", id: srv.editor, action: "not_an_action" },
+  });
+  assert.equal(badGrantAction.isError, true);
+  assert.equal(badGrantAction.payload.error.code, "invalid_arguments");
+  assert.equal(badGrantAction.payload.error.path, "/value/action");
+
+  // Unknown tool and non-object arguments return JSON-RPC -32602
+  const unknownTool = await client.request("tools/call", { name: "sanguine_nope", arguments: {} });
+  assert.equal(unknownTool.error.code, -32602);
+  const badArgsType = await client.request("tools/call", { name: "sanguine_health", arguments: [] });
+  assert.equal(badArgsType.error.code, -32602);
+
+  // Resource reads
+  const resOpenapi = await client.request("resources/read", { uri: "sanguine://openapi" });
+  assert.equal(resOpenapi.error, undefined);
+  assert.equal(resOpenapi.result.contents[0].mimeType, "application/json");
+  const expectedOpenapi = JSON.parse(await readFile(openapiFile, "utf8"));
+  assert.deepEqual(JSON.parse(resOpenapi.result.contents[0].text), expectedOpenapi);
+
+  const resHealth = await client.request("resources/read", { uri: "sanguine://health" });
+  assert.equal(resHealth.error, undefined);
+  assert.deepEqual(JSON.parse(resHealth.result.contents[0].text), { status: "ok" });
+
+  const resMe = await client.request("resources/read", { uri: "sanguine://me" });
+  assert.equal(resMe.error, undefined);
+  assert.equal(JSON.parse(resMe.result.contents[0].text).principal_id, srv.owner);
+
+  const resSpaces = await client.request("resources/read", { uri: "sanguine://spaces" });
+  assert.equal(resSpaces.error, undefined);
+  assert.deepEqual(JSON.parse(resSpaces.result.contents[0].text), [srv.space]);
+
+  const resUnknown = await client.request("resources/read", { uri: "sanguine://missing" });
+  assert.equal(resUnknown.error.code, -32002);
+});
+
+test("stdio MCP permission denials, missing credentials, invalid credentials and secret redaction", async (t) => {
+  const srv = await setupServer(t);
+  const scope = { kind: "space", id: srv.space };
+
+  // 1. Permission denial: non-admin user with manage scope
+  const editorManage = srv.issue(srv.editor, "manage");
+  const editorClient = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: editorManage.token },
+    [editorManage.token],
+  );
+  t.after(() => editorClient.close());
+  await editorClient.initialize();
+
+  const deniedDir = await editorClient.callTool("sanguine_policy_directory", {
+    scope,
+    limit: 10,
+    offset: 0,
+  });
+  assert.equal(deniedDir.isError, true);
+  assert.equal(deniedDir.payload.error.status, 403);
+  assert.equal(deniedDir.payload.error.code, "forbidden");
+
+  const deniedWrite = await editorClient.callTool("sanguine_edit_group", {
+    scope,
+    version: 0,
+    add: true,
+    value: "UnauthorizedGroup",
+  });
+  assert.equal(deniedWrite.isError, true);
+  assert.equal(deniedWrite.payload.error.status, 403);
+  assert.equal(deniedWrite.payload.error.code, "forbidden");
+
+  // 2. Scope denial: identity-only token can read me, cannot list spaces
+  const idOnly = srv.issue(srv.owner, "identity");
+  const idClient = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: idOnly.token },
+    [idOnly.token],
+  );
+  t.after(() => idClient.close());
+  await idClient.initialize();
+
+  const idMe = await idClient.callTool("sanguine_current_identity");
+  assert.equal(idMe.isError, false);
+  const idSpaces = await idClient.callTool("sanguine_current_spaces");
+  assert.equal(idSpaces.isError, true);
+  assert.equal(idSpaces.payload.error.status, 403);
+  assert.equal(idSpaces.payload.error.code, "forbidden");
+
+  // 3. Missing credentials: health & openapi work, manage tools & resources fail with missing_credential
+  const envNoToken = { ...process.env, SANGUINE_LISTEN: srv.listen };
+  delete envNoToken.SANGUINE_API_URL;
+  delete envNoToken.SANGUINE_API_TOKEN;
+  delete envNoToken.SANGUINE_DELIVERY_TOKEN;
+
+  const noCredClient = new StdioMcpClient(envNoToken);
+  t.after(() => noCredClient.close());
+  await noCredClient.initialize();
+
+  const pubHealth = await noCredClient.callTool("sanguine_health");
+  assert.equal(pubHealth.isError, false);
+  assert.deepEqual(pubHealth.payload, { status: "ok" });
+
+  const pubResource = await noCredClient.request("resources/read", { uri: "sanguine://health" });
+  assert.equal(pubResource.error, undefined);
+
+  const missingCredTool = await noCredClient.callTool("sanguine_current_identity");
+  assert.equal(missingCredTool.isError, true);
+  assert.equal(missingCredTool.payload.error.code, "missing_credential");
+
+  const missingCredResource = await noCredClient.request("resources/read", { uri: "sanguine://me" });
+  assert.ok(missingCredResource.error);
+  assert.equal(missingCredResource.error.data.error.code, "missing_credential");
+
+  // 4. Invalid credentials: 401 unauthorized and token NEVER appears in stdout, stderr or payload
+  const badSecret = "invalid_secret_token_never_leak_777";
+  const badClient = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: badSecret },
+    [badSecret],
+  );
+  t.after(() => badClient.close());
+  await badClient.initialize();
+
+  const unauthTool = await badClient.callTool("sanguine_current_identity");
+  assert.equal(unauthTool.isError, true);
+  assert.equal(unauthTool.payload.error.status, 401);
+  assert.equal(unauthTool.payload.error.code, "unauthorized");
+  assert.ok(!JSON.stringify(unauthTool.payload).includes(badSecret));
+
+  const unauthResource = await badClient.request("resources/read", { uri: "sanguine://spaces" });
+  assert.ok(unauthResource.error);
+  assert.equal(unauthResource.error.data.error.status, 401);
+  assert.ok(!JSON.stringify(unauthResource).includes(badSecret));
+
+  // Malformed JSON line yields JSON-RPC -32700 parse error and server stays alive
+  const parseErrPromise = new Promise((resolveErr, rejectErr) => {
+    const timer = setTimeout(() => rejectErr(new Error("Timed out waiting for parse error")), 3000);
+    badClient.pending.set(null, {
+      resolve: (msg) => {
+        clearTimeout(timer);
+        resolveErr(msg);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        rejectErr(err);
+      },
+    });
+  });
+  badClient.sendRaw("{not valid json");
+  const parseErr = await parseErrPromise;
+  assert.equal(parseErr.error.code, -32700);
+});
+
+test("stdio MCP exits with code 2 on invalid config and redacts credentials in startup diagnostics", async () => {
+  const embeddedSecret = "embedded_pass_never_log_42";
+  const proc = spawn(process.execPath, [mcpEntry], {
+    env: {
+      ...process.env,
+      SANGUINE_API_URL: `http://user:${embeddedSecret}@127.0.0.1:8080`,
+      SANGUINE_API_TOKEN: "tok_startup_secret_888",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let stdout = "";
+  let stderr = "";
+  proc.stdout.setEncoding("utf8");
+  proc.stderr.setEncoding("utf8");
+  proc.stdout.on("data", (d) => {
+    stdout += d;
+  });
+  proc.stderr.on("data", (d) => {
+    stderr += d;
+  });
+
+  const [code] = await once(proc, "exit");
+  assert.equal(code, 2);
+  assert.equal(stdout, "");
+  assert.match(stderr, /embedded URL credentials/i);
+  assert.ok(!stderr.includes(embeddedSecret));
+  assert.ok(!stderr.includes("tok_startup_secret_888"));
+});

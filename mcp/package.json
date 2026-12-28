@@ -1,0 +1,22 @@
+{
+  "name": "sanguine-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.22.0"
+  },
+  "bin": {
+    "sanguine-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "check:coverage": "node --disable-warning=ExperimentalWarning scripts/check-openapi-coverage.mjs",
+    "test": "npm run typecheck && npm run build && npm run check:coverage && node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2"
+  }
+}
