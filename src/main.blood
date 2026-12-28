@@ -1,0 +1,51 @@
+namespace sanguine
+
+priv const VERSION: str = "0.1.0"
+
+/// Sanguine headless CMS
+@derive(Copy, cli.Command)
+@cli.Command(
+    name: "sanguine",
+    after_help: "Environment: SANGUINE_DB_PATH, SANGUINE_LISTEN, SANGUINE_MAX_BODY_BYTES, SANGUINE_REQUEST_TIMEOUT_MS",
+)
+priv enum Command {
+    /// Validate and print database, listen and request settings.
+    Config,
+    /// Show command usage.
+    Help,
+    /// Print the Sanguine version.
+    Version,
+}
+
+priv fn execute(command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    match command {
+        .Help => {
+            let spec = cli.with_version(cli.describe<Command>("sanguine"), VERSION)
+            std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Long))?
+        },
+        .Version => std.sys.Stdio.write_out("$VERSION\n")?,
+        .Config => {
+            let cfg = config.load() catch {
+                config.Invalid { message } => {
+                    std.sys.Stdio.eprintln("sanguine: $message")
+                    return 2
+                },
+            }
+            std.sys.Stdio.write_out(std.text.join([
+                "SANGUINE_DB_PATH=${cfg.db_path}",
+                "SANGUINE_LISTEN=${cfg.listen.text()}",
+                "SANGUINE_MAX_BODY_BYTES=${cfg.max_body_bytes}",
+                "SANGUINE_REQUEST_TIMEOUT_MS=${cfg.request_timeout_ms}\n",
+            ], "\n"))?
+        },
+    }
+    0
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    cli.run_as<Command>("sanguine", VERSION, execute)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    run()?
+}

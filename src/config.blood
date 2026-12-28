@@ -1,0 +1,60 @@
+namespace sanguine.config
+
+pub struct Config {
+    pub db_path: str,
+    pub listen: std.sys.SocketAddr,
+    pub max_body_bytes: u64,
+    pub request_timeout_ms: u64,
+}
+
+pub struct Invalid {
+    pub message: str,
+}
+
+priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } fails { Invalid } {
+    let .Some(raw) = std.sys.Env.var_bytes(name) else { return fallback.clone() }
+    raw.to_str() catch {
+        std.Malformed { .. } => fail Invalid { message: "$name must be UTF-8" },
+    }
+}
+
+priv fn limit(name: str, fallback: str, maximum: u64) -> u64 needs { std.sys.Env } fails { Invalid } {
+    let text = setting(name, fallback)?
+    let value = std.num.parse_u64(text) ?? 0
+    if text.starts_with("+") || value == 0 || value > maximum {
+        fail Invalid { message: "$name must be a decimal integer in 1..$maximum" }
+    }
+    value
+}
+
+priv fn valid_path(path: str) -> bool {
+    if path == ":memory:" || path.starts_with("file:") || path.ends_with("/") {
+        return false
+    }
+    for c in path.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    let .Some(name) = std.path.file_name_view(path) else { return false }
+    !name.trim().is_empty()
+}
+
+pub fn load() -> Config needs { std.sys.Env } fails { Invalid } {
+    let db_path = setting("SANGUINE_DB_PATH", "sanguine.sqlite3")?
+    if !valid_path(db_path) {
+        fail Invalid { message: "SANGUINE_DB_PATH must name a database file" }
+    }
+
+    let address = setting("SANGUINE_LISTEN", "127.0.0.1:8080")?
+    let listen = std.sys.SocketAddr.parse(address) ?? std.sys.SocketAddr.localhost(0)
+    let port = listen.port()
+    if port == 0 || (listen != std.sys.SocketAddr.localhost(port) && listen != std.sys.SocketAddr.localhost_v6(port)) {
+        fail Invalid { message: "SANGUINE_LISTEN must use 127.0.0.1 or [::1] with a port in 1..65535" }
+    }
+
+    Config {
+        db_path,
+        listen,
+        max_body_bytes: limit("SANGUINE_MAX_BODY_BYTES", "1048576", 67108864)?,
+        request_timeout_ms: limit("SANGUINE_REQUEST_TIMEOUT_MS", "10000", 300000)?,
+    }
+}

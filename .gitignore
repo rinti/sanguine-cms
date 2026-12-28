@@ -1,0 +1,5 @@
+/spec/
+.blood/
+/sanguine
+*.sqlite3
+*.sqlite3-*
