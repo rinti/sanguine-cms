@@ -5,7 +5,7 @@ priv enum Fault {
     BadRequest, InvalidUtf8, MalformedJson, UnexpectedBody, OriginDenied,
     NotFound, MethodNotAllowed, Timeout, TooLarge, TargetTooLong,
     UnsupportedMedia, ExpectationFailed, HeadersTooLarge, Internal,
-    NotImplemented, UnsupportedVersion, Unauthorized, Limited, Forbidden,
+    NotImplemented, UnsupportedVersion, Unauthorized, Limited, Forbidden, Conflict, LastAdmin,
 }
 
 @derive(std.Json)
@@ -27,6 +27,8 @@ priv fn problem(fault: Fault, path: str = "") -> http.Response {
         .UnexpectedBody => (400, "unexpected_body"),
         .Unauthorized => (401, "unauthorized"),
         .Forbidden => (403, "forbidden"),
+        .Conflict => (409, "conflict"),
+        .LastAdmin => (409, "last_admin"),
         .Limited => (429, "rate_limited"),
         .OriginDenied => (403, "origin_denied"),
         .NotFound => (404, "not_found"),
@@ -117,6 +119,13 @@ priv fn management(req: http.Request, path: str, failures: ratelimit.AtomicLimit
     }
     match req.route_id {
         ME => http.Response.json(200, actor),
+        SPACES => {
+            let ids: Vec<str> = [actor.space_id.clone()]
+            http.Response.json(200, ids)
+        },
+        DIRECTORY | CAPABILITIES | TARGETS | GROUPS | MEMBERS | GRANTS | CAN_MOVE => {
+            policy_api(path, actor, req) catch { fault => problem(fault) }
+        },
         _ => problem(.NotFound),
     }
 }
@@ -130,6 +139,14 @@ priv layer Api(path: str): http.App needs { sanguine.storage.SQLite, sanguine.id
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
         builder.add(.Get, "/v1/manage/me", ME)?
+        builder.add(.Get, "/v1/manage/spaces", SPACES)?
+        builder.add(.Post, "/v1/manage/policy/directory", DIRECTORY)?
+        builder.add(.Post, "/v1/manage/policy/capabilities", CAPABILITIES)?
+        builder.add(.Post, "/v1/manage/policy/targets", TARGETS)?
+        builder.add(.Post, "/v1/manage/policy/can-move", CAN_MOVE)?
+        builder.add(.Post, "/v1/manage/policy/groups", GROUPS)?
+        builder.add(.Post, "/v1/manage/policy/members", MEMBERS)?
+        builder.add(.Post, "/v1/manage/policy/grants", GRANTS)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -141,7 +158,7 @@ priv layer Api(path: str): http.App needs { sanguine.storage.SQLite, sanguine.id
         if body.len() > 0 {
             if !json_type(req.header("Content-Type") ?? "") { return problem(.UnsupportedMedia) }
             validate_json(body) catch { fault => return problem(fault) }
-            return problem(.UnexpectedBody)
+            if req.route_id == HEALTH || req.route_id == ME || req.route_id == SPACES { return problem(.UnexpectedBody) }
         }
         match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),

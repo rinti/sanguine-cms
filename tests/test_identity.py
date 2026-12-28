@@ -15,7 +15,7 @@ from local_http import BINARY, local_server
 ME = "/v1/manage/me"
 
 
-class Identity(unittest.TestCase):
+class IdentityFixture(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -90,6 +90,8 @@ class Identity(unittest.TestCase):
         self.assertEqual(reply.headers["WWW-Authenticate"], "Bearer")
         self.assertEqual(reply.json(), {"error": {"code": "unauthorized", "path": ""}})
 
+
+class Identity(IdentityFixture):
     def test_only_one_bearer_header_authenticates(self):
         item = self.issue(self.user)
         token = item["token"]

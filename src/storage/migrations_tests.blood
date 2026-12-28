@@ -164,3 +164,42 @@ test "version 2 spaces survive identity migration without automatic accounts" {
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "version 3 ownership uses first insertion and the upgrade grants no access" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v3.sqlite3")?
+        let (key, user) = {
+            let old = connect(path, READ_WRITE + CREATE)?
+            defer Connection.close(move old)
+            let _ = apply(mut old, migrations().slice(0, 3))?
+            let space = sanguine.entries.create_space(mut old, "en", "index", sanguine.entries.Draft {
+                slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}",
+            })?
+            let id = sanguine.identity.provision(mut old, space.key.space_id, "user", "Author")?
+            let leaf = sanguine.entries.create(mut old, space.key, "en", "page", sanguine.entries.Draft {
+                slug: "leaf", author_id: id.clone(), created_ms: 50, schema_version: 1, content: "{}",
+            })?
+            let _ = sanguine.entries.save(mut old, leaf.key, leaf.version, sanguine.entries.Draft {
+                slug: "leaf", author_id: "later", created_ms: 10, schema_version: 1, content: "{}",
+            })?
+            (leaf.key.clone(), id)
+        }
+        assert status(path)?.version == 3
+        assert (try open_and_close(path)) is .Err(.MigrationRequired(_))
+        let after = migrate(path)?
+        assert after.version >= 4
+        assert migrate(path)? == after
+        let db = Connection.open(path, .ReadWrite)?
+        defer Connection.close(move db)
+        let owners = db.query("SELECT principal_id FROM entry_owners WHERE space_id=? AND entry_id=?",
+            [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+        assert owners[0][0] == Value.Text(user.clone())
+        let scope = sanguine.policy.Scope { kind: "entry", id: key.id.clone() }
+        assert sanguine.policy.effective(mut db, key.space_id, user, scope)?.actions.is_empty()
+        sanguine.policy.first_admin(mut db, key.space_id, user)?
+        assert sanguine.policy.has_admin(mut db, key.space_id)?
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

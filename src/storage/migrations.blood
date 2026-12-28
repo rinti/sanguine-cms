@@ -122,6 +122,89 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 4,
+            name: "inherited editorial policy",
+            statements: [
+                "ALTER TABLE spaces ADD COLUMN policy_version INTEGER NOT NULL DEFAULT 0",
+                // Capture ownership at creation. Revisions were append-only before this upgrade too.
+                """
+                CREATE TABLE entry_owners (
+                    space_id TEXT NOT NULL, entry_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+                    PRIMARY KEY (space_id, entry_id),
+                    FOREIGN KEY (space_id, entry_id) REFERENCES entries(space_id, id)
+                )
+                """,
+                """
+                INSERT INTO entry_owners
+                SELECT space_id, entry_id, author_id FROM revisions
+                WHERE rowid IN (SELECT min(rowid) FROM revisions GROUP BY space_id, entry_id)
+                """,
+                """
+                CREATE TRIGGER record_owner AFTER INSERT ON revisions
+                WHEN NOT EXISTS (SELECT 1 FROM entry_owners WHERE space_id=NEW.space_id AND entry_id=NEW.entry_id)
+                BEGIN
+                    INSERT INTO entry_owners VALUES (NEW.space_id, NEW.entry_id, NEW.author_id);
+                END
+                """,
+                """
+                CREATE TABLE asset_folders (
+                    space_id TEXT NOT NULL REFERENCES spaces(id), id TEXT NOT NULL, parent_id TEXT,
+                    PRIMARY KEY (space_id,id),
+                    FOREIGN KEY (space_id,parent_id) REFERENCES asset_folders(space_id,id),
+                    CHECK (id <> '' AND id <> parent_id)
+                )
+                """,
+                "CREATE INDEX folder_children ON asset_folders(space_id,parent_id)",
+                """
+                CREATE VIEW policy_nodes AS
+                    SELECT id AS space_id, 'space' AS kind, id, NULL AS parent_id FROM spaces
+                    UNION ALL SELECT space_id, 'entry', id, parent_id FROM entries
+                    UNION ALL SELECT space_id, 'folder', id, parent_id FROM asset_folders
+                """,
+                """
+                CREATE TABLE policy_groups (
+                    space_id TEXT NOT NULL REFERENCES spaces(id), id TEXT NOT NULL, name TEXT NOT NULL,
+                    kind TEXT NOT NULL, target TEXT NOT NULL,
+                    PRIMARY KEY (space_id,id), UNIQUE (space_id,kind,target,name),
+                    UNIQUE (space_id,kind,target,id)
+                )
+                """,
+                """
+                CREATE TABLE memberships (
+                    space_id TEXT NOT NULL, group_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+                    PRIMARY KEY (space_id,group_id,principal_id),
+                    FOREIGN KEY (space_id,group_id) REFERENCES policy_groups(space_id,id),
+                    FOREIGN KEY (space_id,principal_id) REFERENCES principals(space_id,id)
+                )
+                """,
+                "CREATE INDEX member_groups ON memberships(space_id,principal_id,group_id)",
+                """
+                CREATE TABLE policy_grants (
+                    space_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+                    principal_id TEXT, group_id TEXT, action TEXT NOT NULL,
+                    CHECK ((principal_id IS NULL) <> (group_id IS NULL)),
+                    FOREIGN KEY (space_id,principal_id) REFERENCES principals(space_id,id),
+                    FOREIGN KEY (space_id,kind,target,group_id) REFERENCES policy_groups(space_id,kind,target,id),
+                    UNIQUE (space_id,kind,target,principal_id,action),
+                    UNIQUE (space_id,kind,target,group_id,action)
+                )
+                """,
+                """
+                CREATE VIEW principal_grants AS
+                    SELECT space_id, principal_id, kind, target, action FROM policy_grants WHERE principal_id IS NOT NULL
+                    UNION ALL
+                    SELECT g.space_id, m.principal_id, g.kind, g.target, g.action FROM policy_grants g
+                    JOIN memberships m ON m.space_id=g.space_id AND m.group_id=g.group_id
+                """,
+                """
+                CREATE VIEW space_admins AS
+                    SELECT DISTINCT p.space_id, p.id FROM principals p JOIN principal_grants g
+                    ON g.space_id=p.space_id AND g.principal_id=p.id
+                    WHERE p.disabled=0 AND p.kind='user' AND g.kind='space' AND g.target=p.space_id AND g.action='admin'
+                """,
+            ],
+        },
     ]
 }
 

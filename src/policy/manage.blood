@@ -1,0 +1,230 @@
+namespace sanguine.policy
+
+pub fn has_admin(mut db: sanguine.storage.Connection, space: str) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    !db.query("SELECT 1 FROM space_admins WHERE space_id=? LIMIT 1", [.Text(space.clone())])?.is_empty()
+}
+
+/// Local only. An enabled human must be able to recover the Space.
+pub fn first_admin(mut db: sanguine.storage.Connection, space: str, principal: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        if has_admin(mut tx, space)? { fail Error.Conflict }
+        let count = tx.execute("""
+            INSERT INTO policy_grants(space_id,kind,target,principal_id,action)
+            SELECT space_id,'space',space_id,id,'admin' FROM principals
+            WHERE space_id=? AND id=? AND disabled=0 AND kind='user'
+            """, [.Text(space.clone()), .Text(principal.clone())])?
+        if count != 1 { fail Error.Missing }
+        let _ = tx.execute("UPDATE spaces SET policy_version=policy_version+1 WHERE id=?", [.Text(space.clone())])?
+    }?
+}
+
+priv fn admin(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope) -> Capabilities
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    let powers = effective(mut db, actor.space_id, actor.principal_id, scope)?
+    if !powers.actions.contains("admin") { fail .Forbidden }
+    powers
+}
+
+pub fn inspect_access(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    scope: Scope, principal: str) -> Capabilities
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if actor.principal_id != principal { let _ = admin(mut db, actor, scope)? }
+    effective(mut db, actor.space_id, principal, scope)?
+}
+
+@derive(std.Json)
+pub struct Group {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct Member {
+    pub group_id: str,
+    pub principal_id: str,
+}
+
+@derive(std.Json)
+pub struct Grant {
+    pub subject: str,
+    pub id: str,
+    pub action: str,
+}
+
+@derive(std.Json)
+pub struct Principal {
+    pub id: str,
+    pub name: str,
+    pub kind: str,
+    pub disabled: bool,
+}
+
+@derive(std.Json)
+pub struct Directory {
+    pub version: i64,
+    pub groups: Vec<Group>,
+    pub members: Vec<Member>,
+    pub grants: Vec<Grant>,
+    pub principals: Vec<Principal>,
+}
+
+/// Independently page each collection. Delegates see the Space principal
+/// directory for assignment but only exact-scope groups, members and grants.
+pub fn directory(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope,
+    limit: i64, offset: i64) -> Directory needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let _ = admin(mut db, actor, scope)?
+    bounds(limit, offset)?
+    let space = actor.space_id
+    let rows = db.query("SELECT policy_version FROM spaces WHERE id=?", [.Text(space.clone())])?
+    let .Integer(version) = rows[0][0] else { fail sanguine.storage.Error.InvalidValue }
+    let args: Vec<sanguine.storage.Value> = [.Text(space.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone()),
+        .Integer(limit), .Integer(offset)]
+    let groups: Vec<Group> = []
+    let members: Vec<Member> = []
+    let grants: Vec<Grant> = []
+    let principals: Vec<Principal> = []
+    let gs = db.query("""
+        SELECT id,name FROM policy_groups WHERE space_id=? AND kind=? AND target=? ORDER BY id LIMIT ? OFFSET ?
+        """, args)?
+    for r in gs { groups.push(Group { id: text(r[0])?, name: text(r[1])? }) }
+    let ms = db.query("""
+        SELECT m.group_id,m.principal_id FROM memberships m
+        JOIN policy_groups g ON g.space_id=m.space_id AND g.id=m.group_id
+        WHERE g.space_id=? AND g.kind=? AND g.target=? ORDER BY 1,2 LIMIT ? OFFSET ?
+        """, args)?
+    for r in ms { members.push(Member { group_id: text(r[0])?, principal_id: text(r[1])? }) }
+    let rights = db.query("""
+        SELECT CASE WHEN group_id IS NULL THEN 'principal' ELSE 'group' END, coalesce(group_id,principal_id),action
+        FROM policy_grants WHERE space_id=? AND kind=? AND target=? ORDER BY 1,2,3 LIMIT ? OFFSET ?
+        """, args)?
+    for r in rights { grants.push(Grant { subject: text(r[0])?, id: text(r[1])?, action: text(r[2])? }) }
+    let ps = db.query("SELECT id,name,kind,disabled FROM principals WHERE space_id=? ORDER BY id LIMIT ? OFFSET ?",
+        [.Text(space.clone()), .Integer(limit), .Integer(offset)])?
+    for r in ps {
+        principals.push(Principal { id: text(r[0])?, name: text(r[1])?, kind: text(r[2])?, disabled: r[3] == sanguine.storage.Value.Integer(1) })
+    }
+    Directory { version, groups, members, grants, principals }
+}
+
+pub enum Change {
+    CreateGroup(str),
+    DeleteGroup(str),
+    Membership(Member, bool),
+    Permission(Grant, bool),
+}
+
+@derive(std.Json)
+pub struct Updated {
+    pub version: i64,
+    pub id: str,
+}
+
+priv fn check_group(mut db: sanguine.storage.Connection, space: str, scope: Scope, id: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if db.query("SELECT 1 FROM policy_groups WHERE space_id=? AND kind=? AND target=? AND id=?",
+        [.Text(space.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone()), .Text(id.clone())])?.is_empty() {
+        fail .Missing
+    }
+}
+
+priv fn check_principal(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, id: str, add: bool)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if add && actor.principal_id == id { fail .Forbidden }
+    let rows = db.query("SELECT disabled FROM principals WHERE space_id=? AND id=?",
+        [.Text(actor.space_id.clone()), .Text(id.clone())])?
+    if rows.is_empty() || (add && rows[0][0] != sanguine.storage.Value.Integer(0)) { fail .Missing }
+}
+
+priv fn membership(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope,
+    powers: Capabilities, member: Member, add: bool) -> str
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    check_group(mut db, actor.space_id, scope, member.group_id)?
+    check_principal(mut db, actor, member.principal_id, add)?
+    let rights = db.query("SELECT action FROM policy_grants WHERE space_id=? AND group_id=?",
+        [.Text(actor.space_id.clone()), .Text(member.group_id.clone())])?
+    for r in rights {
+        if !powers.actions.contains(text(r[0])?) { fail .Forbidden }
+    }
+    let sql = if add { "INSERT INTO memberships(space_id,group_id,principal_id) VALUES (?,?,?)" }
+        else { "DELETE FROM memberships WHERE space_id=? AND group_id=? AND principal_id=?" }
+    if db.execute(sql, [.Text(actor.space_id.clone()), .Text(member.group_id.clone()), .Text(member.principal_id.clone())])? != 1 {
+        fail .Missing
+    }
+    member.group_id.clone()
+}
+
+priv fn permission(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope,
+    powers: Capabilities, grant: Grant, add: bool) -> str
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if !available(scope.kind).contains(grant.action) { fail .Invalid }
+    if !powers.actions.contains(grant.action) { fail .Forbidden }
+    let principal = sanguine.storage.Value.Null
+    let group = sanguine.storage.Value.Null
+    match grant.subject {
+        "principal" => {
+            check_principal(mut db, actor, grant.id, add)?
+            principal = .Text(grant.id.clone())
+        },
+        "group" => {
+            check_group(mut db, actor.space_id, scope, grant.id)?
+            if add && !db.query("SELECT 1 FROM memberships WHERE space_id=? AND group_id=? AND principal_id=?",
+                [.Text(actor.space_id.clone()), .Text(grant.id.clone()), .Text(actor.principal_id.clone())])?.is_empty() {
+                fail .Forbidden
+            }
+            group = .Text(grant.id.clone())
+        },
+        _ => fail .Invalid,
+    }
+    let sql = if add {
+        "INSERT INTO policy_grants(space_id,kind,target,principal_id,group_id,action) VALUES (?,?,?,?,?,?)"
+    } else {
+        "DELETE FROM policy_grants WHERE space_id=? AND kind=? AND target=? AND principal_id IS ? AND group_id IS ? AND action=?"
+    }
+    if db.execute(sql, [.Text(actor.space_id.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone()),
+        move principal, move group, .Text(grant.action.clone())])? != 1 { fail .Missing }
+    grant.id.clone()
+}
+
+priv fn apply(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope,
+    powers: Capabilities, change: Change) -> str needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let space = actor.space_id
+    match change {
+        .CreateGroup(name) => {
+            if name.is_empty() || name.trim() != name || name.len() > 128 { fail .Invalid }
+            for c in name.chars() { if c < 32 || c == 127 { fail .Invalid } }
+            let rows = db.query("SELECT lower(hex(randomblob(16)))", [])?
+            let id = text(rows[0][0])?
+            let _ = db.execute("INSERT INTO policy_groups(space_id,id,name,kind,target) VALUES (?,?,?,?,?)",
+                [.Text(space.clone()), .Text(id.clone()), .Text(name.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone())])?
+            id
+        },
+        .DeleteGroup(id) => {
+            // Foreign keys require revoking each grant and removing each member first.
+            if db.execute("DELETE FROM policy_groups WHERE space_id=? AND kind=? AND target=? AND id=?",
+                [.Text(space.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone()), .Text(id.clone())])? != 1 { fail .Missing }
+            id.clone()
+        },
+        .Membership(member, add) => membership(mut db, actor, scope, powers, member, add)?,
+        .Permission(grant, add) => permission(mut db, actor, scope, powers, grant, add)?,
+    }
+}
+
+pub fn update(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: Scope,
+    version: i64, change: Change) -> Updated needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let powers = admin(mut tx, actor, scope)?
+        let count = tx.execute("UPDATE spaces SET policy_version=policy_version+1 WHERE id=? AND policy_version=?",
+            [.Text(actor.space_id.clone()), .Integer(version)])?
+        if count != 1 { fail Error.Conflict }
+        let id = apply(mut tx, actor, scope, powers, change) catch {
+            sanguine.storage.Error.Constraint => fail Error.Conflict,
+            _ => ?,
+        }
+        if !has_admin(mut tx, actor.space_id)? { fail Error.LastAdmin }
+        Updated { id, version: version + 1 }
+    }?
+}

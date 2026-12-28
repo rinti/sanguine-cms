@@ -1,0 +1,75 @@
+namespace sanguine.policy
+
+priv fn draft(slug: str, user: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft { slug: slug.clone(), author_id: user.clone(), created_ms: 12, schema_version: 1, content: "{}" }
+}
+
+priv fn actor(space: str, id: str) -> sanguine.identity.Identity {
+    sanguine.identity.Identity { space_id: space.clone(), principal_id: id.clone(), kind: "user", name: "fixture",
+        credential_id: "fixture", scope: "manage", expires_ms: 9999 }
+}
+
+priv fn entry(item: sanguine.entries.Entry) -> Scope {
+    Scope { kind: "entry", id: item.key.id.clone() }
+}
+
+priv fn direct(id: str, action: str) -> Change {
+    .Permission(Grant { subject: "principal", id: id.clone(), action: action.clone() }, true)
+}
+
+test "matrix of independent powers, original authorship, inheritance and live moves" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let home = sanguine.entries.create_space(mut db, "en", "index", draft("", "local"))?
+        let other = sanguine.entries.create_space(mut db, "en", "index", draft("", "local"))?
+        let space = home.key.space_id
+        let owner = sanguine.identity.provision(mut db, space, "user", "Owner")?
+        let author = sanguine.identity.provision(mut db, space, "user", "Author")?
+        let reviewer = sanguine.identity.provision(mut db, space, "user", "Reviewer")?
+        let publisher = sanguine.identity.provision(mut db, space, "service", "Publisher")?
+        first_admin(mut db, space, owner)?
+        let root = actor(space, owner)
+        let writer = actor(space, author)
+        let section = sanguine.entries.create(mut db, home.key, "en", "page", draft("section", owner))?
+        let dest = sanguine.entries.create(mut db, home.key, "en", "page", draft("dest", owner))?
+        let leaf = sanguine.entries.create(mut db, section.key, "en", "page", draft("leaf", author))?
+        let saved = sanguine.entries.save(mut db, leaf.key, leaf.version, draft("leaf", reviewer))?
+        let matrix: Vec<(str, Vec<str>)> = [
+            (author.clone(), ["view_draft", "create", "edit_own", "move", "preview"]),
+            (reviewer.clone(), ["view_draft", "review", "audit", "edit_any"]),
+            (publisher.clone(), ["publish", "delete"]),
+        ]
+        let version: i64 = 1
+        for row in matrix {
+            let (who, rights) = row
+            for action in rights {
+                version = update(mut db, root, entry(section), version, direct(who, action))?.version
+            }
+            let caps = effective(mut db, space, who, entry(saved))?
+            for action in available("space") {
+                assert caps.actions.contains(action) == rights.contains(action)
+                assert caps.inherited.contains(action) == rights.contains(action)
+            }
+            assert effective(mut db, space, who, entry(dest))?.actions.is_empty()
+            assert effective(mut db, space, who, entry(other))?.actions.is_empty()
+            assert effective(mut db, other.key.space_id, who, entry(saved))?.actions.is_empty()
+        }
+        assert effective(mut db, space, author, entry(saved))?.can_edit
+        assert !effective(mut db, space, author, entry(section))?.can_edit
+        assert effective(mut db, space, reviewer, entry(section))?.can_edit
+        assert !can_move(mut db, writer, saved.key, dest.key)?
+        version = update(mut db, root, entry(dest), version, direct(author, "move"))?.version
+        assert !can_move(mut db, writer, saved.key, dest.key)?
+        version = update(mut db, root, entry(dest), version, direct(author, "create"))?.version
+        assert !can_move(mut db, writer, home.key, dest.key)?
+        assert !can_move(mut db, root, saved.key, other.key)?
+        db.transaction { mut tx =>
+            assert can_move(mut tx, writer, saved.key, dest.key)?
+            let _ = sanguine.entries.move_to(mut tx, saved.key, saved.version, dest.key, 0)?
+        }?
+        assert !effective(mut db, space, author, entry(saved))?.can_edit
+        assert effective(mut db, space, reviewer, entry(saved))?.actions.is_empty()
+        assert effective(mut db, space, publisher, entry(saved))?.actions.is_empty()
+    }
+}

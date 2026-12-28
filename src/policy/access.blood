@@ -1,0 +1,130 @@
+namespace sanguine.policy
+
+@derive(Copy, Show)
+pub enum Error { Invalid, Forbidden, Missing, Conflict, LastAdmin }
+
+@derive(std.Json)
+pub struct Scope {
+    pub kind: str,
+    pub id: str,
+}
+
+@derive(std.Json)
+pub struct Capabilities {
+    pub actions: Vec<str>,
+    pub inherited: Vec<str>,
+    pub can_edit: bool,
+}
+
+priv fn available(kind: str) -> Vec<str> {
+    if kind == "folder" { return ["admin", "media"] }
+    let actions = ["admin", "view_draft", "create", "edit_own", "edit_any", "move", "delete",
+        "publish", "review", "preview", "audit"]
+    if kind == "entry" { return actions }
+    if kind != "space" { return [] }
+    actions.push("media")
+    actions
+}
+
+priv fn text(value: sanguine.storage.Value) -> str fails { sanguine.storage.Error } {
+    let .Text(s) = value else { fail .InvalidValue }
+    s.clone()
+}
+
+/// Evaluate from current parents and memberships in the caller's transaction.
+/// An unknown target, disabled principal or foreign Space yields no powers.
+pub fn effective(mut db: sanguine.storage.Connection, space: str, principal: str, scope: Scope) -> Capabilities
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        WITH RECURSIVE ancestors(kind,id,parent_id) AS (
+            SELECT kind,id,parent_id FROM policy_nodes WHERE space_id=?1 AND kind=?3 AND id=?4
+            UNION
+            SELECT n.kind,n.id,n.parent_id FROM ancestors a JOIN policy_nodes n
+              ON n.space_id=?1 AND n.kind=a.kind AND n.id=a.parent_id
+        ), anchors(kind,id) AS (
+            SELECT kind,id FROM ancestors
+            UNION SELECT 'space',?1 WHERE EXISTS (SELECT 1 FROM ancestors)
+        )
+        SELECT DISTINCT g.action,g.kind,g.target FROM anchors a
+        JOIN principal_grants g ON g.space_id=?1 AND g.kind=a.kind AND g.target=a.id
+        JOIN principals p ON p.space_id=?1 AND p.id=g.principal_id
+        WHERE p.id=?2 AND p.disabled=0 ORDER BY g.action,g.kind,g.target
+        """, [.Text(space.clone()), .Text(principal.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone())])?
+    let actions: Vec<str> = []
+    let inherited: Vec<str> = []
+    let valid = available(scope.kind)
+    for row in rows {
+        let action = text(row[0])?
+        if !valid.contains(action) { continue }
+        let kind = text(row[1])?
+        if kind == "space" && action == "admin" {
+            actions = valid.clone()
+            if scope.kind != "space" { inherited = valid.clone() }
+            break
+        }
+        if !actions.contains(action) { actions.push(action.clone()) }
+        if (kind != scope.kind || text(row[2])? != scope.id) && !inherited.contains(action) {
+            inherited.push(action.clone())
+        }
+    }
+    let can_edit = scope.kind == "entry" && actions.contains("edit_any")
+    if !can_edit && scope.kind == "entry" && actions.contains("edit_own") {
+        can_edit = !db.query("SELECT 1 FROM entry_owners WHERE space_id=? AND entry_id=? AND principal_id=?",
+            [.Text(space.clone()), .Text(scope.id.clone()), .Text(principal.clone())])?.is_empty()
+    }
+    Capabilities { actions, inherited, can_edit }
+}
+
+/// All descendants inherit move at the source. Placement requires both move
+/// and create on the receiving parent. The tree operation checks cycles.
+pub fn can_move(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    source: sanguine.entries.Key, destination: sanguine.entries.Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    if actor.scope != "manage" || actor.space_id != source.space_id || actor.space_id != destination.space_id {
+        return false
+    }
+    let from = effective(mut db, actor.space_id, actor.principal_id, Scope { kind: "entry", id: source.id.clone() })?
+    if !from.actions.contains("move") { return false }
+    let to = effective(mut db, actor.space_id, actor.principal_id, Scope { kind: "entry", id: destination.id.clone() })?
+    to.actions.contains("move") && to.actions.contains("create")
+}
+
+@derive(std.Json)
+pub struct Page {
+    pub kind: str,
+    pub action: str,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+priv fn bounds(limit: i64, offset: i64) fails { Error } {
+    if limit < 1 || limit > 100 || offset < 0 { fail .Invalid }
+}
+
+/// Enumerate only authorized IDs. UNION deduplicates overlapping anchors
+/// and memberships before applying a stable order and page boundaries.
+pub fn visible(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, page: Page) -> Vec<str>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    bounds(page.limit, page.offset)?
+    if !available(page.kind).contains(page.action) ||
+        (page.action != "admin" && page.action != "view_draft" && page.action != "media") { fail .Invalid }
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id=g.space_id AND p.id=g.principal_id AND p.disabled=0
+            JOIN policy_nodes n ON n.space_id=g.space_id AND n.kind=?3
+            WHERE g.space_id=?1 AND g.principal_id=?2 AND (
+                (g.kind='space' AND g.target=?1 AND g.action IN ('admin',?4)) OR
+                (g.kind=?3 AND g.target=n.id AND g.action=?4))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id=?1 AND n.kind=?3 AND n.parent_id=a.id
+        )
+        SELECT id FROM allowed ORDER BY id LIMIT ?5 OFFSET ?6
+        """, [.Text(actor.space_id.clone()), .Text(actor.principal_id.clone()), .Text(page.kind.clone()),
+            .Text(page.action.clone()), .Integer(page.limit), .Integer(page.offset)])?
+    let ids: Vec<str> = []
+    for row in rows { ids.push(text(row[0])?) }
+    ids
+}

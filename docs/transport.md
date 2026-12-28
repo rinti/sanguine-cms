@@ -18,6 +18,7 @@ Expect HTTP 200, `Content-Type: application/json`, a fresh `X-Request-ID` and
 credentials, opens no database and makes no assertion about migrations or
 storage availability. HEAD returns the same headers without a body. See the [identity guide](identity.md)
 for the authenticated GET and HEAD route at `/v1/manage/me`.
+See [editorial permissions](policy.md) for the Space listing and policy POST routes.
 There are no delivery or preview routes yet.
 
 ## Limits and access
@@ -60,10 +61,11 @@ inside a field name.
 | --- | --- |
 | 400 | Bad framing, invalid UTF-8, malformed JSON or unexpected body |
 | 401 | Missing or rejected bearer credential |
-| 403 | Origin header present or insufficient credential scope |
-| 404 | Unknown route |
+| 403 | Origin header present or insufficient scope or permissions |
+| 404 | Unknown route or unavailable policy record |
 | 405 | Known method unavailable on this route. Check the Allow header. |
 | 408 | Incomplete request by the deadline |
+| 409 | Stale policy version, conflicting change or last administrator |
 | 413 | Body or chunked wire limit exceeded |
 | 415 | Unsupported media type, charset or encoding |
 | 429 | Authentication throttled. Retry after the indicated delay. |

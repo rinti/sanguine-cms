@@ -6,6 +6,8 @@ priv enum AccessCommand {
     CreateSpace { locale: str },
     /// Add a user or service and print its principal ID.
     Provision { space: str, kind: str, name: str },
+    /// Give an enabled user the first Space administrator grant.
+    FirstAdmin { space: str, principal: str },
     /// Issue an identity or manage token. TTL is in seconds.
     Issue { space: str, principal: str, scope: str, ttl: u64 },
     /// Replace an active credential, retaining scope. TTL is in seconds.
@@ -18,7 +20,7 @@ priv enum AccessCommand {
 
 priv fn apply_access(mut db: storage.Connection, action: AccessCommand) -> str
     needs { storage.SQLite, identity.Digest, std.sys.Clock, std.sys.Random }
-    fails { storage.Error, identity.Error, entries.Error } {
+    fails { storage.Error, identity.Error, entries.Error, policy.Error } {
     match action {
         .CreateSpace { locale } => {
             let draft = entries.Draft {
@@ -31,6 +33,10 @@ priv fn apply_access(mut db: storage.Connection, action: AccessCommand) -> str
             root.key.space_id.clone()
         },
         .Provision { space, kind, name } => identity.provision(mut db, space, kind, name)?,
+        .FirstAdmin { space, principal } => {
+            policy.first_admin(mut db, space, principal)?
+            "provisioned"
+        },
         .Issue { space, principal, scope, ttl } => std.json.encode(identity.issue(mut db, space, principal, scope, ttl)?),
         .Rotate { space, credential, ttl } => std.json.encode(identity.rotate(mut db, space, credential, ttl)?),
         .Revoke { space, credential } => {
@@ -55,6 +61,18 @@ priv fn administer(path: str, action: AccessCommand) -> u8
     }
     defer storage.Connection.close(move db)
     let output = apply_access(mut db, action) catch {
+        policy.Error.Conflict => {
+            std.sys.Stdio.eprintln("sanguine: Space already has an administrator")
+            return 1
+        },
+        policy.Error.Missing => {
+            std.sys.Stdio.eprintln("sanguine: first administrator must be an enabled user in this Space")
+            return 1
+        },
+        policy.Error.LastAdmin => {
+            std.sys.Stdio.eprintln("sanguine: cannot disable the last user administrator in this Space")
+            return 1
+        },
         identity.Error.Invalid => {
             std.sys.Stdio.eprintln("sanguine: check locale, name, kind (user/service), scope (identity/manage) and TTL (1..31536000 seconds)")
             return 2

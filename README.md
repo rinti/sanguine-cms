@@ -78,7 +78,7 @@ subshell.
 `migrate` creates a missing file and applies all pending migrations in one
 transaction. Repeating it on a current database leaves the history unchanged.
 `status` opens an existing file read-only. Both print the installed and latest
-versions, for example `schema=3 latest=3 state=current`. An empty file reports
+versions, for example `schema=4 latest=4 state=current`. An empty file reports
 `state=pending`. A missing file on `status`, an inconsistent history, a newer
 schema or a database error produces a diagnostic on stderr and exit code 1.
 
@@ -108,6 +108,11 @@ transaction boundaries and a runnable in-memory example.
 
 Migration 3 adds Space principals and credentials. See the [identity guide](docs/identity.md)
 for local setup, rotation, revocation and authenticated requests to `/v1/manage/me`.
+
+## Editorial permissions
+
+Migration 4 adds Space and branch grants, groups and original Entry ownership.
+Use the [policy guide](docs/policy.md) to bootstrap an administrator and delegate access.
 
 ## Module boundaries
 

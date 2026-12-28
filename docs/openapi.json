@@ -51,6 +51,185 @@
         }
       }
     },
+    "/v1/manage/spaces": {
+      "get": {
+        "operationId": "currentSpaces",
+        "summary": "List the Space IDs bound to this manage credential",
+        "security": [{"bearer": []}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"type": "string"}}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "currentSpaceHeaders",
+        "summary": "Check access to the Space listing without a response body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      }
+    },
+    "/v1/manage/policy/directory": {
+      "post": {
+        "operationId": "policyDirectory",
+        "summary": "Read a page of each access collection at an administered scope",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DirectoryPage"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Directory"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/policy/capabilities": {
+      "post": {
+        "operationId": "effectiveCapabilities",
+        "summary": "Check own access or inspect another principal as an administrator",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Lookup"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Capabilities"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/policy/targets": {
+      "post": {
+        "operationId": "policyTargets",
+        "summary": "List accessible IDs after authorization and deduplication",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TargetPage"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"type": "string"}}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/policy/can-move": {
+      "post": {
+        "operationId": "canMove",
+        "summary": "Check placement permissions without validating tree structure or moving data",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Placement"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"type": "boolean"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/policy/groups": {
+      "post": {
+        "operationId": "editGroup",
+        "summary": "Create by name or remove an empty group by ID",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GroupEdit"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Updated"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/policy/members": {
+      "post": {
+        "operationId": "editMembership",
+        "summary": "Add or remove a principal in a group",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MemberEdit"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Updated"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/policy/grants": {
+      "post": {
+        "operationId": "editGrant",
+        "summary": "Grant or revoke one action at the specified scope",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/GrantEdit"}}}},
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Updated"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "health",
@@ -137,6 +316,143 @@
           "expires_ms": {"type": "integer", "format": "int64", "description": "Exclusive Unix expiry in milliseconds"}
         }
       },
+      "Scope": {
+        "type": "object",
+        "required": ["kind", "id"],
+        "properties": {
+          "kind": {"enum": ["space", "entry", "folder"]},
+          "id": {"type": "string"}
+        }
+      },
+      "PolicyAction": {"enum": ["admin", "view_draft", "create", "edit_own", "edit_any", "move", "delete", "publish", "review", "preview", "media", "audit"]},
+      "Principal": {
+        "type": "object",
+        "required": ["id", "name", "kind", "disabled"],
+        "properties": {
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "kind": {"enum": ["user", "service"]},
+          "disabled": {"type": "boolean"}
+        }
+      },
+      "Group": {
+        "type": "object",
+        "required": ["id", "name"],
+        "properties": {
+          "id": {"type": "string"},
+          "name": {"type": "string"}
+        }
+      },
+      "Member": {
+        "type": "object",
+        "required": ["group_id", "principal_id"],
+        "properties": {
+          "group_id": {"type": "string"},
+          "principal_id": {"type": "string"}
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "required": ["subject", "id", "action"],
+        "properties": {
+          "subject": {"enum": ["principal", "group"]},
+          "id": {"type": "string"},
+          "action": {"$ref": "#/components/schemas/PolicyAction"}
+        }
+      },
+      "Directory": {
+        "type": "object",
+        "required": ["version", "principals", "groups", "members", "grants"],
+        "properties": {
+          "version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "principals": {"type": "array", "items": {"$ref": "#/components/schemas/Principal"}},
+          "groups": {"type": "array", "items": {"$ref": "#/components/schemas/Group"}},
+          "members": {"type": "array", "items": {"$ref": "#/components/schemas/Member"}},
+          "grants": {"type": "array", "items": {"$ref": "#/components/schemas/Grant"}}
+        }
+      },
+      "Capabilities": {
+        "type": "object",
+        "required": ["actions", "inherited", "can_edit"],
+        "properties": {
+          "actions": {"type": "array", "items": {"$ref": "#/components/schemas/PolicyAction"}},
+          "inherited": {"type": "array", "items": {"$ref": "#/components/schemas/PolicyAction"}},
+          "can_edit": {"type": "boolean"}
+        }
+      },
+      "Updated": {
+        "type": "object",
+        "required": ["version", "id"],
+        "properties": {
+          "version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "id": {"type": "string"}
+        }
+      },
+      "DirectoryPage": {
+        "type": "object",
+        "required": ["scope", "limit", "offset"],
+        "properties": {
+          "scope": {"$ref": "#/components/schemas/Scope"},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "offset": {"type": "integer", "minimum": 0, "format": "int64"}
+        }
+      },
+      "Lookup": {
+        "type": "object",
+        "required": ["scope", "principal_id"],
+        "properties": {
+          "scope": {"$ref": "#/components/schemas/Scope"},
+          "principal_id": {"type": "string"}
+        }
+      },
+      "TargetPage": {
+        "type": "object",
+        "required": ["kind", "action", "limit", "offset"],
+        "properties": {
+          "kind": {"enum": ["space", "entry", "folder"]},
+          "action": {"enum": ["admin", "view_draft", "media"]},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "offset": {"type": "integer", "minimum": 0, "format": "int64"}
+        }
+      },
+      "Placement": {
+        "type": "object",
+        "required": ["source_id", "destination_id"],
+        "properties": {
+          "source_id": {"type": "string"},
+          "destination_id": {"type": "string"}
+        }
+      },
+      "GroupEdit": {
+        "type": "object",
+        "required": ["scope", "version", "add", "value"],
+        "properties": {
+          "scope": {"$ref": "#/components/schemas/Scope"},
+          "version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "add": {"type": "boolean"},
+          "value": {"type": "string"}
+        }
+      },
+      "MemberEdit": {
+        "type": "object",
+        "required": ["scope", "version", "add", "value"],
+        "properties": {
+          "scope": {"$ref": "#/components/schemas/Scope"},
+          "version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "add": {"type": "boolean"},
+          "value": {"$ref": "#/components/schemas/Member"}
+        }
+      },
+      "GrantEdit": {
+        "type": "object",
+        "required": ["scope", "version", "add", "value"],
+        "properties": {
+          "scope": {"$ref": "#/components/schemas/Scope"},
+          "version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "add": {"type": "boolean"},
+          "value": {"$ref": "#/components/schemas/Grant"}
+        }
+      },
       "Failure": {
         "type": "object",
         "required": ["error"],
@@ -160,6 +476,8 @@
                   "not_found": 404,
                   "method_not_allowed": 405,
                   "request_timeout": 408,
+                  "conflict": 409,
+                  "last_admin": 409,
                   "body_too_large": 413,
                   "target_too_long": 414,
                   "unsupported_media_type": 415,
