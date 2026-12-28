@@ -107,5 +107,3 @@ pass each module just the settings and capabilities it needs.
 Blood is pre-alpha and its crypto and TLS are unaudited. Keep the service on
 loopback behind a trusted TLS terminator and use audited platform libraries for
 security operations.
-
-Created in [T3 Code](https://t3.codes).
