@@ -1,0 +1,236 @@
+namespace sanguine.entries
+
+priv fn text(value: sanguine.storage.Value) -> str fails { sanguine.storage.Error } {
+    let .Text(s) = value else { fail .InvalidValue }
+    s.clone()
+}
+
+priv fn optional(value: sanguine.storage.Value) -> Option<str> fails { sanguine.storage.Error } {
+    if value is .Null { return .None }
+    .Some(text(value)?)
+}
+
+priv fn integer(value: sanguine.storage.Value) -> i64 fails { sanguine.storage.Error } {
+    let .Integer(n) = value else { fail .InvalidValue }
+    n
+}
+
+priv fn new_id(mut db: sanguine.storage.Connection) -> str
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("SELECT lower(hex(randomblob(16)))", [])?
+    text(rows[0][0])?
+}
+
+pub fn root(mut db: sanguine.storage.Connection, space_id: str) -> Key
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("SELECT root_id FROM spaces WHERE id = ?", [.Text(space_id.clone())])?
+    if rows.is_empty() { fail .Missing }
+    Key { space_id: space_id.clone(), id: text(rows[0][0])? }
+}
+
+pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT parent_id, position, slug, locale, type_key, version, draft_id, published_id, published_path
+        FROM entries WHERE space_id = ? AND id = ?
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    if rows.is_empty() { fail .Missing }
+    let row = rows[0]
+    Entry {
+        key: key.clone(), parent_id: optional(row[0])?, position: integer(row[1])?,
+        slug: text(row[2])?, locale: text(row[3])?, type_key: text(row[4])?,
+        version: integer(row[5])?, draft_id: text(row[6])?,
+        published_id: optional(row[7])?, published_path: optional(row[8])?,
+    }
+}
+
+/// A revision ID alone never selects history.
+pub fn revision(mut db: sanguine.storage.Connection, key: Key, id: str) -> Revision
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT slug, author_id, created_ms, schema_version, content
+        FROM revisions WHERE space_id = ? AND entry_id = ? AND id = ?
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone())])?
+    if rows.is_empty() { fail .Missing }
+    let row = rows[0]
+    Revision {
+        key: key.clone(), id: id.clone(),
+        snapshot: Draft {
+            slug: text(row[0])?, author_id: text(row[1])?, created_ms: integer(row[2])?,
+            schema_version: integer(row[3])?, content: text(row[4])?,
+        },
+    }
+}
+
+priv fn insert_space(mut db: sanguine.storage.Connection) -> Key
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let key = Key { space_id: new_id(mut db)?, id: new_id(mut db)? }
+    let _ = db.execute("INSERT INTO spaces (id, root_id) VALUES (?, ?)", [
+        .Text(key.space_id.clone()), .Text(key.id.clone()),
+    ])?
+    key
+}
+
+priv fn child_count(mut db: sanguine.storage.Connection, parent: Key) -> i64
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("SELECT count(*) FROM entries WHERE space_id = ? AND parent_id = ?", [
+        .Text(parent.space_id.clone()), .Text(parent.id.clone()),
+    ])?
+    integer(rows[0][0])?
+}
+
+// An unrelated constraint (for example a trigger) must remain a storage error.
+priv fn slug_failure(mut db: sanguine.storage.Connection, key: Key, parent: Option<str>, locale: str, slug: str) -> Error
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let .Some(id) = parent else { fail .Constraint }
+    let rows = db.query("""
+        SELECT 1 FROM entries WHERE space_id = ? AND parent_id = ? AND locale = ? AND slug = ? AND id <> ?
+        """, [
+        .Text(key.space_id.clone()), .Text(id.clone()), .Text(locale.clone()), .Text(slug.clone()), .Text(key.id.clone()),
+    ])?
+    if rows.is_empty() { fail .Constraint }
+    .DuplicateSlug
+}
+
+priv fn insert_entry(mut db: sanguine.storage.Connection, key: Key, parent: Option<str>, pos: i64, locale: str, type_key: str, draft: Draft) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let id = new_id(mut db)?
+    let parent_id: sanguine.storage.Value = match parent { .Some(p) => .Text(p.clone()), .None => .Null }
+    let _ = db.execute("""
+        INSERT INTO entries (space_id, id, parent_id, position, slug, locale, type_key, version, draft_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+        """, [
+        .Text(key.space_id.clone()), .Text(key.id.clone()), parent_id, .Integer(pos),
+        .Text(draft.slug.clone()), .Text(locale.clone()), .Text(type_key.clone()), .Text(id.clone()),
+    ]) catch {
+        sanguine.storage.Error.Constraint => fail slug_failure(mut db, key, parent, locale, draft.slug)?,
+        _ => ?,
+    }
+    append_revision(mut db, key, id, draft)?
+    read(mut db, key)?
+}
+
+priv fn append_revision(mut db: sanguine.storage.Connection, key: Key, id: str, draft: Draft)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("""
+        INSERT INTO revisions (space_id, entry_id, id, slug, author_id, created_ms, schema_version, content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+        .Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone()), .Text(draft.slug.clone()),
+        .Text(draft.author_id.clone()), .Integer(draft.created_ms), .Integer(draft.schema_version), .Text(draft.content.clone()),
+    ])?
+}
+
+priv fn advance_draft(mut db: sanguine.storage.Connection, entry: Entry, id: str, slug: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let changed = db.execute("""
+        UPDATE entries SET slug = ?, draft_id = ?, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ?
+        """, [
+        .Text(slug.clone()), .Text(id.clone()), .Text(entry.key.space_id.clone()),
+        .Text(entry.key.id.clone()), .Integer(entry.version),
+    ]) catch {
+        sanguine.storage.Error.Constraint => fail slug_failure(mut db, entry.key, entry.parent_id, entry.locale, slug)?,
+        _ => ?,
+    }
+    if changed != 1 { fail .Conflict }
+}
+
+priv fn check_branch(mut db: sanguine.storage.Connection, key: Key, destination: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("""
+        WITH RECURSIVE branch(id, published_id) AS (
+            SELECT id, published_id FROM entries WHERE space_id = ?1 AND id = ?2
+            UNION ALL
+            SELECT e.id, e.published_id FROM entries e JOIN branch b ON e.parent_id = b.id
+            WHERE e.space_id = ?1
+        )
+        SELECT max(id = ?3), count(published_id) FROM branch
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone()), .Text(destination.clone())])?
+    if integer(rows[0][0])? != 0 { fail .Cycle }
+    if integer(rows[0][1])? != 0 { fail .PublishedBranch }
+}
+
+priv fn park(mut db: sanguine.storage.Connection, key: Key, count: i64)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("UPDATE entries SET position = ? WHERE space_id = ? AND id = ?", [
+        .Integer(count), .Text(key.space_id.clone()), .Text(key.id.clone()),
+    ])?
+}
+
+// SQLite checks uniqueness after every row. Move [start, end) beyond the parked
+// position first, then return it to the final interval and bump each version once.
+priv fn shift(mut db: sanguine.storage.Connection, parent: Key, count: i64, start: i64, end: i64, delta: i64)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    if start == end { return }
+    let offset = count + 1
+    let _ = db.execute("""
+        UPDATE entries SET position = position + ?
+        WHERE space_id = ? AND parent_id = ? AND position >= ? AND position < ?
+        """, [
+        .Integer(offset), .Text(parent.space_id.clone()), .Text(parent.id.clone()), .Integer(start), .Integer(end),
+    ])?
+    let _ = db.execute("""
+        UPDATE entries SET position = position - ? + ?, version = version + 1
+        WHERE space_id = ? AND parent_id = ? AND position >= ?
+        """, [
+        .Integer(offset), .Integer(delta), .Text(parent.space_id.clone()), .Text(parent.id.clone()), .Integer(offset),
+    ])?
+}
+
+priv fn place(mut db: sanguine.storage.Connection, entry: Entry, parent: Key, position: i64)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let changed = db.execute("""
+        UPDATE entries SET parent_id = ?, position = ?, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ?
+        """, [
+        .Text(parent.id.clone()), .Integer(position), .Text(entry.key.space_id.clone()),
+        .Text(entry.key.id.clone()), .Integer(entry.version),
+    ]) catch {
+        sanguine.storage.Error.Constraint => fail slug_failure(mut db, entry.key, .Some(parent.id.clone()), entry.locale, entry.slug)?,
+        _ => ?,
+    }
+    if changed != 1 { fail .Conflict }
+}
+
+priv fn has_published_children(mut db: sanguine.storage.Connection, key: Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT 1 FROM entries WHERE space_id = ? AND parent_id = ? AND published_id IS NOT NULL LIMIT 1
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    !rows.is_empty()
+}
+
+priv fn pin(mut db: sanguine.storage.Connection, entry: Entry, path: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let changed = db.execute("""
+        UPDATE entries SET published_id = draft_id, published_path = ?, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ? AND draft_id = ?
+        """, [
+        .Text(path.clone()), .Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()),
+        .Integer(entry.version), .Text(entry.draft_id.clone()),
+    ]) catch {
+        sanguine.storage.Error.Constraint => {
+            if reservation(mut db, entry.key.space_id, entry.locale, path)? is .Some(owner) {
+                if owner.key != entry.key { fail .PathTaken }
+            }
+            fail .Constraint
+        },
+        _ => ?,
+    }
+    if changed != 1 { fail .Conflict }
+}
+
+/// Look up the reserved identifiers only. Delivery still has to check visibility.
+pub fn reservation(mut db: sanguine.storage.Connection, space_id: str, locale: str, path: str) -> Option<Reservation>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT id, published_id FROM entries
+        WHERE space_id = ? AND locale = ? AND published_path = ? AND published_id IS NOT NULL
+        """, [.Text(space_id.clone()), .Text(locale.clone()), .Text(path.clone())])?
+    if rows.is_empty() { return .None }
+    .Some(Reservation {
+        key: Key { space_id: space_id.clone(), id: text(rows[0][0])? },
+        revision_id: text(rows[0][1])?,
+    })
+}

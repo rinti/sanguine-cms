@@ -16,6 +16,81 @@ priv fn migrations() -> Vec<Migration> {
                 "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)",
             ],
         },
+        Migration {
+            version: 2,
+            name: "spaces, entries and revisions",
+            statements: [
+                // A Space, its root and the first draft are created in a single transaction.
+                """
+                CREATE TABLE spaces (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    root_id TEXT NOT NULL,
+                    FOREIGN KEY (id, root_id) REFERENCES entries(space_id, id) DEFERRABLE INITIALLY DEFERRED
+                )
+                """,
+                """
+                CREATE TABLE entries (
+                    space_id TEXT NOT NULL REFERENCES spaces(id),
+                    id TEXT NOT NULL,
+                    parent_id TEXT,
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    slug TEXT NOT NULL,
+                    locale TEXT NOT NULL COLLATE NOCASE CHECK (length(locale) > 0),
+                    type_key TEXT NOT NULL CHECK (length(type_key) > 0),
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    draft_id TEXT NOT NULL,
+                    published_id TEXT,
+                    published_path TEXT,
+                    PRIMARY KEY (space_id, id),
+                    FOREIGN KEY (space_id, parent_id) REFERENCES entries(space_id, id),
+                    FOREIGN KEY (space_id, id, draft_id) REFERENCES revisions(space_id, entry_id, id)
+                        DEFERRABLE INITIALLY DEFERRED,
+                    FOREIGN KEY (space_id, id, published_id) REFERENCES revisions(space_id, entry_id, id),
+                    CHECK (parent_id IS NULL AND slug = '' AND position = 0 OR
+                           parent_id IS NOT NULL AND parent_id <> id AND slug <> ''),
+                    CHECK (published_path IS NULL OR published_id IS NOT NULL),
+                    UNIQUE (space_id, parent_id, position),
+                    UNIQUE (space_id, parent_id, locale, slug),
+                    UNIQUE (space_id, locale, published_path)
+                )
+                """,
+                "CREATE UNIQUE INDEX one_root ON entries(space_id) WHERE parent_id IS NULL",
+                """
+                CREATE TRIGGER check_root BEFORE INSERT ON entries
+                WHEN (NEW.parent_id IS NULL) <> (NEW.id = (SELECT root_id FROM spaces WHERE id = NEW.space_id))
+                BEGIN SELECT RAISE(ABORT, 'incorrect space root'); END
+                """,
+                """
+                CREATE TABLE revisions (
+                    space_id TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    author_id TEXT NOT NULL CHECK (length(author_id) > 0),
+                    created_ms INTEGER NOT NULL,
+                    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
+                    content TEXT NOT NULL CHECK (json_valid(content)),
+                    PRIMARY KEY (space_id, entry_id, id),
+                    UNIQUE (space_id, id),
+                    FOREIGN KEY (space_id, entry_id) REFERENCES entries(space_id, id)
+                )
+                """,
+                // REPLACE may bypass DELETE triggers when recursive triggers are off.
+                """
+                CREATE TRIGGER prevent_revision_replacement BEFORE INSERT ON revisions
+                WHEN EXISTS (SELECT 1 FROM revisions WHERE space_id = NEW.space_id AND id = NEW.id)
+                BEGIN SELECT RAISE(ABORT, 'immutable revision'); END
+                """,
+                """
+                CREATE TRIGGER immutable_revision BEFORE UPDATE ON revisions
+                BEGIN SELECT RAISE(ABORT, 'immutable revision'); END
+                """,
+                """
+                CREATE TRIGGER retain_revision BEFORE DELETE ON revisions
+                BEGIN SELECT RAISE(ABORT, 'immutable revision'); END
+                """,
+            ],
+        },
     ]
 }
 
@@ -96,4 +171,12 @@ pub fn status(path: str) -> Status needs { SQLite } fails { Error } {
     Connection.close(move db)
     let latest = migrations().len().to_i64()
     Status { version: latest, latest }
+}
+
+/// Fresh isolated store for local examples. The configured database is never opened.
+pub fn Connection.memory() -> Connection needs { SQLite } fails { Error } {
+    let db = connect(":memory:", READ_WRITE + CREATE)?
+    errdefer Connection.close(move db)
+    let _ = apply(mut db, migrations())?
+    move db
 }

@@ -1,0 +1,37 @@
+namespace sanguine.example
+
+priv fn article(slug: str, content: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft {
+        slug: slug.clone(), author_id: "editor", created_ms: 1700000000000,
+        schema_version: 1, content: content.clone(),
+    }
+}
+
+/// Run with blood run sanguine.example.main. No configuration or file access.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error } {
+    provide { sanguine.storage.SQLite } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let home = sanguine.entries.create_space(mut db, "en", "index", article("", "{}"))?
+        let space = home.key.space_id
+        let root = sanguine.entries.root(mut db, space)?
+        let news = sanguine.entries.create(mut db, root, "en", "index", article("news", "{}"))?
+        let story = sanguine.entries.create(mut db, root, "en", "article", article("spring", r#"{"title":"Spring"}"#))?
+        let first = sanguine.entries.reorder(mut db, story.key, story.version, 0)?
+        let moved = sanguine.entries.move_to(mut db, story.key, first.version, news.key, 0)?
+        let section = sanguine.entries.read(mut db, news.key)?
+        for entry in [home, section, moved.clone()] {
+            let _ = sanguine.entries.reserve(mut db, entry.key, entry.version, entry.draft_id)?
+        }
+        let current = sanguine.entries.read(mut db, moved.key)?
+        let edit = article("summer", r#"{"title":"Summer"}"#)
+        let saved = sanguine.entries.save(mut db, moved.key, current.version, edit)?
+        let path = "/news/spring"
+        let .Some(live) = sanguine.entries.reservation(mut db, root.space_id, "en", path)? else {
+            fail sanguine.entries.Error.Missing
+        }
+        let published = sanguine.entries.revision(mut db, live.key, live.revision_id)?
+        let draft = sanguine.entries.revision(mut db, saved.key, saved.draft_id)?
+        std.sys.Stdio.write_out("published $path ${published.snapshot.content}\ndraft ${draft.snapshot.slug} ${draft.snapshot.content}\n")?
+    }
+}

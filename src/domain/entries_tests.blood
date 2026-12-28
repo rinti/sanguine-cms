@@ -1,0 +1,375 @@
+namespace sanguine.entries
+
+priv fn draft(slug: str) -> Draft {
+    Draft {
+        slug: slug.clone(), author_id: "editor", created_ms: 1700000000000, schema_version: 1,
+        content: r#"{"title":"雪","parts":[{"kind":"text","value":"O'Brien"}]}"#,
+    }
+}
+
+test "space root, entry and immutable history survive reopening" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("history.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let initial = draft("old")
+        let updated = Draft {
+            slug: "new", author_id: "second", created_ms: 1700000000500, schema_version: 2, content: "{}",
+        }
+        let (home, first, second) = {
+            let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            let home = create_space(mut db, "en", "index", draft(""))?
+            let first = create(mut db, home.key, "en", "article", initial)?
+            let second = save(mut db, first.key, first.version, updated)?
+            (home, first, second)
+        }
+        let db = sanguine.storage.Connection.open(path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move db)
+        assert root(mut db, home.key.space_id)? == home.key
+        assert read(mut db, home.key)? == home
+        assert home.parent_id.is_none()
+        assert first.parent_id == .Some(home.key.id.clone())
+        assert first.position == 0
+        assert first.version == 1
+        assert second.key == first.key
+        assert second.version == 2
+        assert second.draft_id != first.draft_id
+        assert second.published_id.is_none()
+        assert read(mut db, first.key)? == second
+        assert revision(mut db, first.key, first.draft_id)?.snapshot == initial
+        assert revision(mut db, first.key, second.draft_id)?.snapshot == updated
+    }
+}
+
+priv fn setup(path: str) -> sanguine.storage.Connection needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = sanguine.storage.migrate(path)?
+    sanguine.storage.Connection.open(path, .ReadWrite)?
+}
+
+priv fn child(mut db: sanguine.storage.Connection, parent: Entry, slug: str) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    create(mut db, parent.key, "en", "article", draft(slug))?
+}
+
+test "reorder in both directions and move a nested branch between ordered lists" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = setup(dir.join("tree.sqlite3")?)?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let a = child(mut db, home, "a")?
+        let b = child(mut db, home, "b")?
+        let c = child(mut db, home, "c")?
+        let leaf = child(mut db, b, "leaf")?
+        let last = child(mut db, leaf, "last")?
+        let other = child(mut db, a, "other")?
+        let first = reorder(mut db, c.key, c.version, 0)?
+        assert first.position == 0
+        assert first.draft_id == c.draft_id
+        assert read(mut db, a.key)?.position == 1
+        assert read(mut db, b.key)?.position == 2
+        let back = reorder(mut db, c.key, first.version, 2)?
+        assert back.position == 2
+        assert read(mut db, a.key)?.position == 0
+        let current = read(mut db, b.key)?
+        assert current.position == 1
+        assert current.version == 3
+        let moved = move_to(mut db, b.key, current.version, a.key, 0)?
+        assert moved.parent_id == .Some(a.key.id.clone())
+        assert moved.position == 0
+        assert moved.version == 4
+        assert moved.draft_id == b.draft_id
+        assert read(mut db, c.key)?.position == 1
+        assert read(mut db, other.key)?.position == 1
+        assert read(mut db, leaf.key)? == leaf
+        assert read(mut db, last.key)? == last
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
+
+test "root, cycles, impossible positions and foreign parents are rejected without writes" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = setup(dir.join("scoped.sqlite3")?)?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let foreign = create_space(mut db, "en", "index", draft(""))?
+        let a = child(mut db, home, "a")?
+        let b = child(mut db, a, "b")?
+        let c = child(mut db, b, "c")?
+        let wrong = Key { space_id: home.key.space_id.clone(), id: foreign.key.id.clone() }
+        for target in [a.key.clone(), b.key.clone(), c.key.clone()] {
+            assert try { let _ = move_to(mut db, a.key, 1, target, 0)?; false } catch { Error.Cycle => true, _ => ? }
+        }
+        for parent in [foreign.key.clone(), wrong.clone()] {
+            assert try { let _ = move_to(mut db, a.key, 1, parent, 0)?; false } catch { Error.Missing => true, _ => ? }
+        }
+        assert try { let _ = create(mut db, wrong, "en", "article", draft("x"))?; false } catch { Error.Missing => true, _ => ? }
+        assert try { let _ = read(mut db, wrong)?; false } catch { Error.Missing => true, _ => ? }
+        assert try { let _ = revision(mut db, wrong, foreign.draft_id)?; false } catch { Error.Missing => true, _ => ? }
+        assert try { let _ = revision(mut db, a.key, b.draft_id)?; false } catch { Error.Missing => true, _ => ? }
+        assert try { let _ = reorder(mut db, home.key, 1, 0)?; false } catch { Error.Root => true, _ => ? }
+        assert try { let _ = move_to(mut db, home.key, 1, b.key, 0)?; false } catch { Error.Root => true, _ => ? }
+        let positions: Vec<i64> = [-1, 2]
+        for pos in positions {
+            assert try { let _ = reorder(mut db, a.key, 1, pos)?; false } catch { Error.InvalidPosition => true, _ => ? }
+            assert try { let _ = move_to(mut db, c.key, 1, home.key, pos)?; false } catch { Error.InvalidPosition => true, _ => ? }
+        }
+        assert reorder(mut db, a.key, 1, 0)? == a
+        assert read(mut db, a.key)? == a
+        assert read(mut db, b.key)? == b
+        assert read(mut db, c.key)? == c
+        assert read(mut db, home.key)? == home
+    }
+}
+
+priv fn revision_count(mut db: sanguine.storage.Connection, key: Key) -> i64
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("SELECT count(*) FROM revisions WHERE space_id = ? AND entry_id = ?", [
+        .Text(key.space_id.clone()), .Text(key.id.clone()),
+    ])?
+    integer(rows[0][0])?
+}
+
+test "sibling slugs are local to a parent and locale, collisions roll back revisions and shifts" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = setup(dir.join("slugs.sqlite3")?)?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let a = child(mut db, home, "a")?
+        let b = child(mut db, home, "b")?
+        let nested = child(mut db, b, "a")?
+        let sv = create(mut db, home.key, "sv", "article", draft("a"))?
+        assert sv.position == 2
+        assert try { let _ = child(mut db, home, "a")?; false } catch { Error.DuplicateSlug => true, _ => ? }
+        assert try { let _ = create(mut db, home.key, "SV", "other", draft("a"))?; false } catch { Error.DuplicateSlug => true, _ => ? }
+        assert try { let _ = save(mut db, b.key, 1, draft("a"))?; false } catch { Error.DuplicateSlug => true, _ => ? }
+        assert try { let _ = move_to(mut db, a.key, 1, b.key, 0)?; false } catch { Error.DuplicateSlug => true, _ => ? }
+        assert revision_count(mut db, b.key)? == 1
+        assert child_count(mut db, home.key)? == 3
+        assert read(mut db, a.key)? == a
+        assert read(mut db, b.key)? == b
+        assert read(mut db, nested.key)? == nested
+        assert read(mut db, sv.key)? == sv
+    }
+}
+
+@timeout(ms: 5000)
+test "two editors read the same version, only the winner appends a revision" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("cas.sqlite3")?
+        let db = setup(path)?
+        defer sanguine.storage.Connection.close(move db)
+        let other = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move other)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let a = child(mut db, home, "a")?
+        let b = child(mut db, home, "b")?
+        let stale = read(mut other, a.key)?
+        let winner = db.transaction { mut tx =>
+            let saved = save(mut tx, a.key, a.version, draft("winner"))?
+            let busy = try {
+                let _ = save(mut other, a.key, stale.version, draft("loser"))?
+                false
+            } catch { sanguine.storage.Error.Busy => true, _ => ? }
+            if !busy { fail Error.Conflict }
+            saved
+        }?
+        assert try { let _ = save(mut other, a.key, stale.version, draft("loser"))?; false } catch { Error.Conflict => true, _ => ? }
+        assert try { let _ = reorder(mut other, a.key, stale.version, 1)?; false } catch { Error.Conflict => true, _ => ? }
+        assert try { let _ = move_to(mut other, a.key, stale.version, b.key, 0)?; false } catch { Error.Conflict => true, _ => ? }
+        assert read(mut other, a.key)? == winner
+        assert revision_count(mut other, a.key)? == 2
+        assert revision(mut other, a.key, winner.draft_id)?.snapshot == draft("winner")
+        assert (try other.execute("UPDATE revisions SET content = '{}' WHERE space_id = ? AND id = ?", [
+            .Text(a.key.space_id.clone()), .Text(a.draft_id.clone()),
+        ])) is .Err(.Constraint)
+        assert (try other.execute("DELETE FROM revisions WHERE space_id = ? AND id = ?", [
+            .Text(a.key.space_id.clone()), .Text(a.draft_id.clone()),
+        ])) is .Err(.Constraint)
+        assert (try other.execute("UPDATE entries SET draft_id = ? WHERE space_id = ? AND id = ?", [
+            .Text(b.draft_id.clone()), .Text(a.key.space_id.clone()), .Text(a.key.id.clone()),
+        ])) is .Err(.Constraint)
+        assert (try other.execute("""
+            INSERT OR REPLACE INTO revisions
+            SELECT space_id, entry_id, id, slug, author_id, created_ms, schema_version, '{}'
+            FROM revisions WHERE space_id = ? AND id = ?
+            """, [.Text(a.key.space_id.clone()), .Text(a.draft_id.clone())])) is .Err(.Constraint)
+        assert revision(mut db, a.key, a.draft_id)?.snapshot == draft("a")
+        assert read(mut db, a.key)? == winner
+    }
+}
+
+test "invalid slugs, metadata and malformed JSON leave no partial writes" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = setup(dir.join("invalid.sqlite3")?)?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let a = child(mut db, home, "a")?
+        for slug in ["", ".", "..", "a/b", "a\\b", "a%2fb", "a?b", "a#b", "x\0y", " a"] {
+            assert try { let _ = child(mut db, home, slug)?; false } catch { Error.InvalidDraft => true, _ => ? }
+        }
+        let bad = [
+            Draft { schema_version: 0, ..draft("x") },
+            Draft { author_id: "", ..draft("x") },
+            Draft { content: "{", ..draft("x") },
+            Draft { content: "{} {}", ..draft("x") },
+            Draft { content: "{}\0", ..draft("x") },
+        ]
+        for input in bad {
+            assert try { let _ = save(mut db, a.key, 1, input)?; false } catch { Error.InvalidDraft => true, _ => ? }
+        }
+        assert try { let _ = save(mut db, home.key, 1, draft("x"))?; false } catch { Error.InvalidDraft => true, _ => ? }
+        assert child_count(mut db, home.key)? == 1
+        assert revision_count(mut db, a.key)? == 1
+        assert read(mut db, a.key)? == a
+    }
+}
+
+priv fn pin_draft(mut db: sanguine.storage.Connection, entry: Entry) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    reserve(mut db, entry.key, entry.version, entry.draft_id)?
+}
+
+test "a rename cannot reveal a draft or release the old path to a sibling" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("public.sqlite3")?
+        let db = setup(path)?
+        defer sanguine.storage.Connection.close(move db)
+        let reader = sanguine.storage.Connection.open(path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move reader)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let other = create_space(mut db, "en", "index", draft(""))?
+        let space = home.key.space_id
+        let a = child(mut db, home, "old")?
+        assert reservation(mut reader, space, "en", "/old")?.is_none()
+        assert try { let _ = pin_draft(mut db, a)?; false } catch { Error.UnpublishedParent => true, _ => ? }
+        let _ = pin_draft(mut db, home)?
+        let live = pin_draft(mut db, a)?
+        let renamed = save(mut db, a.key, live.version, Draft { content: r#"{"secret":true}"#, ..draft("new") })?
+        assert renamed.published_id == .Some(a.draft_id.clone())
+        assert renamed.published_path == .Some("/old")
+        assert renamed.draft_id != a.draft_id
+        let rival = child(mut db, home, "old")?
+        assert try { let _ = pin_draft(mut db, rival)?; false } catch { Error.PathTaken => true, _ => ? }
+        assert read(mut db, rival.key)? == rival
+        assert try { let _ = reserve(mut db, a.key, renamed.version, a.draft_id)?; false } catch { Error.Conflict => true, _ => ? }
+        assert try { let _ = pin_draft(mut db, live)?; false } catch { Error.Conflict => true, _ => ? }
+        assert reservation(mut reader, space, "en", "/new")?.is_none()
+        assert reservation(mut reader, space, "sv", "/old")?.is_none()
+        assert reservation(mut reader, other.key.space_id, "en", "/old")?.is_none()
+        let .Some(found) = reservation(mut reader, space, "en", "/old")? else { fail Error.Missing }
+        assert found.key == a.key
+        assert found.revision_id == a.draft_id
+        assert revision(mut reader, found.key, found.revision_id)?.snapshot == draft("old")
+        let sv = create(mut db, home.key, "sv", "article", draft("old"))?
+        let _ = pin_draft(mut db, sv)?
+        let _ = pin_draft(mut db, other)?
+        let foreign = child(mut db, other, "old")?
+        let _ = pin_draft(mut db, foreign)?
+        let _ = pin_draft(mut db, renamed)?
+        assert reservation(mut reader, space, "en", "/old")?.is_none()
+        assert reservation(mut reader, space, "en", "/new")? == .Some(Reservation {
+            key: a.key.clone(), revision_id: renamed.draft_id.clone(),
+        })
+        let _ = pin_draft(mut db, rival)?
+    }
+}
+
+test "child reservations use published ancestors and live branches cannot move" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = setup(dir.join("branch.sqlite3")?)?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let _ = pin_draft(mut db, home)?
+        let a = child(mut db, home, "a")?
+        let b = child(mut db, home, "b")?
+        let leaf = child(mut db, a, "leaf")?
+        let live = pin_draft(mut db, a)?
+        let renamed = save(mut db, a.key, live.version, draft("hidden"))?
+        let published = pin_draft(mut db, leaf)?
+        assert published.published_path == .Some("/a/leaf")
+        assert try { let _ = pin_draft(mut db, renamed)?; false } catch { Error.PublishedBranch => true, _ => ? }
+        assert try { let _ = move_to(mut db, a.key, renamed.version, b.key, 0)?; false } catch { Error.PublishedBranch => true, _ => ? }
+        assert read(mut db, a.key)? == renamed
+        assert read(mut db, leaf.key)? == published
+    }
+}
+
+test "entry writes and caller events commit or roll back together" {
+    provide { sanguine.storage.SQLite } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let a = child(mut db, home, "a")?
+        let _ = db.execute("CREATE TABLE fixture_events (space_id TEXT, revision_id TEXT NOT NULL)", [])?
+        let failed = try {
+            db.transaction { mut tx =>
+                let saved = save(mut tx, a.key, a.version, draft("changed"))?
+                let _ = tx.execute("INSERT INTO fixture_events VALUES (?, NULL)", [.Text(saved.key.space_id.clone())])?
+            }?
+            false
+        } catch { sanguine.storage.Error.Constraint => true, _ => ? }
+        assert failed
+        assert read(mut db, a.key)? == a
+        assert revision_count(mut db, a.key)? == 1
+        let result = db.transaction { mut tx =>
+            let saved = save(mut tx, a.key, a.version, draft("changed"))?
+            let _ = tx.execute("INSERT INTO fixture_events VALUES (?, ?)", [
+                .Text(saved.key.space_id.clone()), .Text(saved.draft_id.clone()),
+            ])?
+            let b = child(mut tx, home, "b")?
+            let rejected = try {
+                let _ = save(mut tx, b.key, b.version, draft("changed"))?
+                false
+            } catch { Error.DuplicateSlug => true, _ => ? }
+            if !rejected { fail Error.Conflict }
+            b
+        }?
+        let current = read(mut db, a.key)?
+        assert current.version == 2
+        let events = db.query("SELECT revision_id FROM fixture_events WHERE space_id = ?", [.Text(a.key.space_id.clone())])?
+        assert events.len() == 1
+        assert text(events[0][0])? == current.draft_id
+        assert revision_count(mut db, result.key)? == 1
+        assert read(mut db, result.key)? == result
+    }
+}
+
+test "unexpected storage constraints are not reported as slug or path conflicts" {
+    provide { sanguine.storage.SQLite } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let home = create_space(mut db, "en", "index", draft(""))?
+        let _ = pin_draft(mut db, home)?
+        let a = child(mut db, home, "a")?
+        let _ = db.execute("""
+            CREATE TRIGGER fixture_abort BEFORE UPDATE ON entries
+            BEGIN SELECT RAISE(ABORT, 'fixture failure'); END
+            """, [])?
+        assert try {
+            let _ = save(mut db, a.key, 1, draft("other"))?
+            false
+        } catch { sanguine.storage.Error.Constraint => true, _ => ? }
+        assert try {
+            let _ = pin_draft(mut db, a)?
+            false
+        } catch { sanguine.storage.Error.Constraint => true, _ => ? }
+        assert revision_count(mut db, a.key)? == 1
+        assert read(mut db, a.key)? == a
+    }
+}

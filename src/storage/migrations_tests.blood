@@ -114,3 +114,26 @@ test "read-only open allows inspection but refuses writes" {
         assert status(path)? == before
     }
 }
+
+test "upgrade an existing migration 1 store with entry tables and intact history" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("v1.sqlite3")?
+        {
+            let old = connect(path, READ_WRITE + CREATE)?
+            defer Connection.close(move old)
+            let _ = apply(mut old, migrations().slice(0, 1))?
+        }
+        assert status(path)?.version == 1
+        assert (try open_and_close(path)) is .Err(.MigrationRequired(_))
+        let after = migrate(path)?
+        assert after.version >= 2
+        assert migrate(path)? == after
+        let db = Connection.open(path, .ReadOnly)?
+        defer Connection.close(move db)
+        let tables = db.query("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('spaces','entries','revisions')", [])?
+        assert tables.len() == 3
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

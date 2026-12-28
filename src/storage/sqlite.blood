@@ -49,6 +49,7 @@ priv fn check(code: i32) fails { Error } {
 
 pub linear struct Connection {
     priv handle: Handle,
+    priv writing: bool = false,
 }
 
 priv const READ_ONLY: i32 = 1
@@ -66,7 +67,7 @@ priv fn connect(path: str, flags: i32) -> Connection needs { SQLite } fails { Er
 }
 
 pub fn Connection.close(move db: Connection) needs { SQLite } {
-    let Connection { handle } = move db
+    let Connection { handle, .. } = move db
     let _ = SQLite.close(handle)
 }
 
@@ -147,8 +148,22 @@ pub fn Connection.query(mut db: Connection, sql: str, params: Vec<Value>) -> Vec
 }
 
 /// Reserve the writer before reading. Propagated failures, including failed commits,
-/// unwind the entire transaction.
+/// unwind the entire transaction. A nested domain operation uses a savepoint
+/// so its caller can commit related writes together or handle a local failure.
 pub fn Connection.transaction<T>(mut db: Connection, work: (mut Connection) -> T fails E) -> T needs { SQLite } fails { Error, E } {
+    if db.writing {
+        // SQLite targets the innermost matching name, including at deeper nesting.
+        let _ = db.execute("SAVEPOINT sanguine_write", [])?
+        errdefer {
+            let _ = try db.execute("ROLLBACK TO sanguine_write", [])
+            let _ = try db.execute("RELEASE sanguine_write", [])
+        }
+        let result = work(mut db)?
+        let _ = db.execute("RELEASE sanguine_write", [])?
+        return result
+    }
+    db.writing = true
+    defer { db.writing = false }
     atomic(mut db, "BEGIN IMMEDIATE", work)?
 }
 

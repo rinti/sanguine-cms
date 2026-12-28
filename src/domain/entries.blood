@@ -1,0 +1,183 @@
+namespace sanguine.entries
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Missing,
+    Conflict,
+    InvalidDraft,
+    DuplicateSlug,
+    InvalidPosition,
+    Root,
+    Cycle,
+    PublishedBranch,
+    PathTaken,
+    UnpublishedParent,
+}
+
+@derive(Eq, Show)
+pub struct Key {
+    pub space_id: str,
+    pub id: str,
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: Key,
+    pub parent_id: Option<str>,
+    pub position: i64,
+    pub slug: str,
+    pub locale: str,
+    pub type_key: str,
+    pub version: i64,
+    pub draft_id: str,
+    pub published_id: Option<str>,
+    pub published_path: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct Draft {
+    pub slug: str,
+    pub author_id: str,
+    pub created_ms: i64,
+    pub schema_version: i64,
+    pub content: str,
+}
+
+@derive(Eq, Show)
+pub struct Revision {
+    pub key: Key,
+    pub id: str,
+    pub snapshot: Draft,
+}
+
+priv fn valid_label(s: str) -> bool {
+    if s.is_empty() || s.trim() != s { return false }
+    for c in s.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn validate(draft: Draft, root: bool) fails { Error } {
+    let slug = draft.slug
+    if root != slug.is_empty() || slug == "." || slug == ".." ||
+        slug.contains("/") || slug.contains("\\") || slug.contains("?") || slug.contains("#") ||
+        slug.contains("%") || (!root && !valid_label(slug)) {
+        fail .InvalidDraft
+    }
+    if draft.schema_version < 1 || !valid_label(draft.author_id) { fail .InvalidDraft }
+    let cursor = std.json.Cursor.new(draft.content)
+    cursor.skip_value() catch { std.json.Bad { .. } => fail .InvalidDraft }
+    if !cursor.at_end() { fail .InvalidDraft }
+}
+
+/// Create a Space and its sole root Entry atomically. The root has an empty slug.
+pub fn create_space(mut db: sanguine.storage.Connection, locale: str, type_key: str, draft: Draft) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    validate(draft, true)?
+    if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
+    db.transaction { mut tx =>
+        let key = insert_space(mut tx)?
+        insert_entry(mut tx, key, .None, 0, locale, type_key, draft)?
+    }?
+}
+
+/// Append to the parent's ordered children. Locale and type stay fixed for the Entry.
+pub fn create(mut db: sanguine.storage.Connection, parent: Key, locale: str, type_key: str, draft: Draft) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    validate(draft, false)?
+    if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
+    db.transaction { mut tx =>
+        let _ = read(mut tx, parent)?
+        let pos = child_count(mut tx, parent)?
+        let key = Key { space_id: parent.space_id.clone(), id: new_id(mut tx)? }
+        insert_entry(mut tx, key, .Some(parent.id.clone()), pos, locale, type_key, draft)?
+    }?
+}
+
+pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft: Draft) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.version != expected { fail Error.Conflict }
+        validate(draft, current.parent_id.is_none())?
+        let id = new_id(mut tx)?
+        append_revision(mut tx, key, id, draft)?
+        advance_draft(mut tx, current, id, draft.slug)?
+        read(mut tx, key)?
+    }?
+}
+
+/// Position is the final zero-based index. Reordering never rewrites content.
+pub fn reorder(mut db: sanguine.storage.Connection, key: Key, expected: i64, position: i64) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    relocate(mut db, key, expected, .None, position)?
+}
+
+pub fn move_to(mut db: sanguine.storage.Connection, key: Key, expected: i64, parent: Key, position: i64) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if key.space_id != parent.space_id { fail .Missing }
+    relocate(mut db, key, expected, .Some(parent.clone()), position)?
+}
+
+priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, destination: Option<Key>, position: i64) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let entry = read(mut tx, key)?
+        if entry.version != expected { fail Error.Conflict }
+        let .Some(id) = entry.parent_id else { fail Error.Root }
+        let source = Key { space_id: key.space_id.clone(), id: id.clone() }
+        let target = destination ?? source.clone()
+        let count = child_count(mut tx, source)?
+        if position < 0 { fail Error.InvalidPosition }
+        if target == source {
+            if position >= count { fail Error.InvalidPosition }
+            if position == entry.position { return entry }
+            park(mut tx, key, count)?
+            if position < entry.position {
+                shift(mut tx, source, count, position, entry.position, 1)?
+            } else {
+                shift(mut tx, source, count, entry.position + 1, position + 1, -1)?
+            }
+        } else {
+            let _ = read(mut tx, target)?
+            check_branch(mut tx, key, target.id)?
+            let size = child_count(mut tx, target)?
+            if position > size { fail Error.InvalidPosition }
+            shift(mut tx, target, size, position, size, 1)?
+        }
+        place(mut tx, entry, target, position)?
+        if target != source {
+            shift(mut tx, source, count, entry.position + 1, count, -1)?
+        }
+        read(mut tx, key)?
+    }?
+}
+
+/// Low-level publication boundary for trusted callers. Require the exact draft,
+/// derive its path from the parent's reservation and pin both fields together.
+pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, revision_id: str) -> Entry
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let entry = read(mut tx, key)?
+        if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
+        let path = "/"
+        if entry.parent_id is .Some(id) {
+            let parent = read(mut tx, Key { space_id: key.space_id.clone(), id: id.clone() })?
+            let .Some(base) = parent.published_path else { fail Error.UnpublishedParent }
+            if base != "/" { path = "$base/" }
+            path.push(entry.slug)
+        }
+        if entry.published_path is .Some(previous) {
+            if previous != path && has_published_children(mut tx, key)? { fail Error.PublishedBranch }
+        }
+        pin(mut tx, entry, path)?
+        read(mut tx, key)?
+    }?
+}
+
+@derive(Eq, Show)
+pub struct Reservation {
+    pub key: Key,
+    pub revision_id: str,
+}
