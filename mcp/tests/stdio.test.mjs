@@ -1102,6 +1102,11 @@ test("review policies, reviewer inbox and exact-stage decisions guard publicatio
   const status = await call(admin, "get_review_status", { id: entry.id });
   assert.equal(status.status, "pending");
   assert.deepEqual(status, await read(admin, `sanguine://entries/${entry.id}/reviews`));
+  // A reviewer can act on the inbox without receiving draft read access.
+  await call(reviewer, "get_review_status", { id: entry.id }, "not_found");
+  await call(reviewer, "get_entry_revision", { id: entry.id, rev_id: first.revision_id }, "not_found");
+  await call(reviewer, "approve_review", { ...guard(first), stage_index: -1 }, "invalid_arguments");
+  await call(reviewer, "approve_review", { ...guard(first), expected_version: "1" }, "invalid_arguments");
   await call(admin, "approve_review", guard(first), "forbidden");
   assert.deepEqual(await read(reviewer, "sanguine://reviews"), [first]);
   assert.deepEqual(await call(reviewer, "list_reviews", { offset: 1, limit: 1 }), []);

@@ -70,6 +70,73 @@ test commands, and known deployment limitations.
   - Caps stdio JSON-RPC line buffers at 32 MiB (`DEFAULT_MAX_LINE_BYTES`), discarding oversized lines and returning JSON-RPC `-32600` while staying alive for subsequent requests.
   - Redacts configured tokens, URL-encoded tokens, `Authorization: Bearer ...` headers, and URL credentials across all tool/resource responses and stderr diagnostics.
 
+## Authoring boundary
+
+The browser and [MCP tools](mcp.md) use the same management API. The service
+decides access using the credential's Space and the caller's current grants.
+Treat schema descriptions, enabled buttons and review inbox entries as
+guidance for the next request. Each action still needs its own permission.
+
+### Draft content and history
+
+- [Field permissions](schemas.md) apply inside records and Parts. Omit hidden
+  fields when saving. An explicit hidden value returns `403 field_forbidden`
+  even when unchanged. Keep existing Part IDs and kinds when reordering.
+  Protected notes follow their Part across positions. Read-only notes may
+  appear in an editor's response while remaining absent from public output.
+- [Composition](composition.md) validation limits a revision to 500 Parts,
+  eight levels of nested records and Parts, and 1 MiB of JSON. Part IDs
+  must be unique across the revision. [Rich text](rich-text.md) has separate
+  per-field depth, character, mark and link constraints. Render text as text,
+  including markup in titles, diffs, Part values and discussion comments.
+- [Entry references](references.md) require a visible target in the same
+  Space. [Reusable Entry expansion](reusable-entries.md) checks visibility
+  at each hop and bounds traversal by depth and node count. A cycle stops
+  expansion. Moving an Entry beneath its descendant is a tree conflict.
+- [Restore](entries.md#revision-history-and-restore) runs registered
+  [schema transforms](schema-evolution.md), merges writable content with
+  current protected values and validates references. It creates a new draft.
+  History and the live revision stay intact. If removing a Part or record
+  would erase protected values, restore returns `403 field_forbidden`.
+
+### Concurrent edits and publication
+
+- An [edit lease](entries.md#edit-leases) belongs to one credential.
+  Tabs sharing it still need the current `expected_version`. After a
+  `409 version_conflict`, compare local edits with the latest draft before
+  saving again. Switching Space closes the conflict view and clears local
+  input. Save any work you need before switching.
+- [Review](workflows.md) and `view_draft` are separate grants. A reviewer
+  can have a pending request while revision detail and draft review status
+  return `404`. Each decision needs the current request version and stage.
+  Restoring previously approved content starts review from stage zero on
+  resubmission. Publication remains a separate action.
+- A [scheduled release](workflows.md#run-due-schedules) checks the creator's
+  current principal and grants, the target draft and the effective review
+  policy at execution. Rotating the credential leaves the schedule in place.
+  Cancel unwanted schedules explicitly.
+- [Audit history](events.md#read-audit-history) uses current scope before
+  pagination. An auditor can see an archived Entry's events if still
+  authorized. Move events require visibility of both parents. Draft bodies
+  and discussion text stay out of audit records and outbox jobs. The ledger
+  stores optional review reasons, which the audit API omits. Keep sensitive
+  content out of decision reasons.
+
+### Regression coverage and limits
+
+| Contract | Permanent checks |
+| --- | --- |
+| Protected fields follow reordered Parts and stay out of public projections | `src/domain/schema_policy_tests.blood` |
+| A restore invalidates pending decisions and preserves the published revision | `tests/test_reviews.py` |
+| Audit-only readers see event IDs without draft or discussion text | `tests/test_discussions.py` |
+| Review arguments follow the tool schema and inbox membership grants no draft access | `mcp/tests/stdio.test.mjs` |
+| Switching Space during a stale save releases the lease and clears the conflict view | `admin/tests/leases.test.mjs` |
+
+The integration tests use disposable stores. The listed checks passed
+without runtime changes. A separate adversarial assessment of authoring
+remains outstanding. Browser checks cover the Sanguine admin only.
+External renderers must enforce their own output handling.
+
 ## Audit findings and remediations
 
 | ID | Area | Finding | Fix & permanent regression test |
@@ -91,7 +158,7 @@ blood test
 blood check
 blood lint
 blood build -o ./sanguine
-python3 -m unittest discover -s tests -v
+python3 -B -m unittest discover -s tests -v
 (cd mcp && npm test)
 (cd admin && PLAYWRIGHT_CHANNEL=chrome npm test)
 ```
@@ -99,7 +166,7 @@ python3 -m unittest discover -s tests -v
 To run only the dedicated adversarial security suites:
 
 ```sh
-python3 -m unittest discover -s tests -p test_security.py -v
+python3 -B -m unittest discover -s tests -p test_security.py -v
 (cd mcp && npm test)
 (cd admin && PLAYWRIGHT_CHANNEL=chrome node --test tests/security.test.mjs)
 ```

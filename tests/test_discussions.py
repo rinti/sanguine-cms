@@ -135,6 +135,34 @@ class Discussions(EntryApiCase):
             self.assertNotIn("private feedback", json.dumps(data))
             self.assertNotIn("second private note", json.dumps(data))
 
+    def test_audit_only_reader_gets_event_ids_without_draft_or_comment_text(self):
+        entry = self.create()
+        self.grant("entry", entry["id"], self.viewer, "audit")
+        copy = "Unpublished heading copy"
+        note = "Internal callout annotation"
+        feedback = "Discussion about the callout"
+        parts = [part("h", "heading", text=copy, level=2),
+                 part("c", "callout", text="Tip", tone="info", internal_note=note)]
+        saved = self.save(entry, parts)
+        self.assertEqual(saved["content"]["body"], parts)
+        thread = self.start(saved, part_id="c", body=feedback)
+        self.assertEqual(thread["comments"][0]["body"], feedback)
+        self.assertEqual(self.call("GET", path(saved), who="viewer", status=404), MISSING)
+        self.assertEqual(self.call("GET", history(saved), who="viewer", status=404), MISSING)
+        audit = self.call("GET", f"/v1/manage/audit?entry_id={entry['id']}", who="viewer")
+        events = [item for item in audit["items"] if item["revision_id"] == saved["draft_revision_id"]]
+        self.assertCountEqual([(e["action"], e["target_id"]) for e in events],
+                              [("entry.save", entry["id"]), ("discussion.open", thread["id"])])
+        ledger, jobs = self.snapshot("audit_events", "outbox")
+        for rows in (ledger, jobs):
+            ids = {(row[0], row[1]) for row in rows}
+            for event in events:
+                self.assertIn((self.space, event["event_id"]), ids)
+        for data in (audit, ledger, jobs):
+            encoded = json.dumps(data)
+            for text in (copy, note, feedback):
+                self.assertNotIn(text, encoded)
+
     def test_visibility_ownership_and_revocation(self):
         entry = self.create()
         other = self.create("other")

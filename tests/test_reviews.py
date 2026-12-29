@@ -140,6 +140,34 @@ class Reviews(EntryApiCase):
             ])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_restoring_approved_content_requires_fresh_review_and_keeps_live_revision(self):
+        self.assign(self.policy())
+        original = self.create("restored")
+        self.decide(self.decide(self.submit(original)), "viewer")
+        live = self.head(original, "publish")
+        changed = self.save(live)
+        pending = self.decide(self.submit(changed))
+
+        path = f"{ENTRIES}/{original['id']}"
+        source = original["draft_revision_id"]
+        restored = self.call("POST", f"{path}/revisions/{source}/restore",
+                             {"expected_version": changed["version"]})
+        self.assertEqual(restored["content"], original["content"])
+        self.assertNotIn(restored["draft_revision_id"], (source, changed["draft_revision_id"]))
+        self.assertEqual(restored["published_revision_id"], source)
+        self.assertEqual(self.call("GET", path + "/reviews")["status"], "unsubmitted")
+        self.assertEqual(self.call("GET", QUEUE, who="viewer"), [])
+        self.decide(pending, "viewer", status=409)
+        self.blocked(restored)
+
+        fresh = self.submit(restored)
+        self.assertEqual((fresh["revision_id"], fresh["stage_index"]), (restored["draft_revision_id"], 0))
+        second = self.decide(fresh)
+        self.blocked(restored)
+        self.decide(second, "viewer")
+        self.assertEqual(self.call("GET", path)["published_revision_id"], source)
+        self.assertEqual(self.head(restored, "publish")["published_revision_id"], restored["draft_revision_id"])
+
     def test_author_and_distinct_submitter_denied_changes_then_new_draft(self):
         for permission in ("edit_any", "view_draft"):
             self.grant("space", self.space, self.editor, permission)

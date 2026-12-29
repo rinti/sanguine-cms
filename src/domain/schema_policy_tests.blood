@@ -152,6 +152,26 @@ test "read redaction and public delivery projection enforce read_actions and def
     assert !page_public.contains("Secret")
 }
 
+test "reordering callouts keeps protected notes attached to their Part across editorial views" {
+    provide { std.sys.Random.Live } {
+        let page = page_v1()
+        let author: Vec<str> = ["view_draft", "edit_any"]
+        let heading = r#"{"id":"intro","kind":"heading","value":{"level":2,"text":"Welcome"}}"#
+        let first = r#"{"id":"first","kind":"callout","value":{"tone":"info","text":"One","review_note":"Check one","internal_note":"Private one"}}"#
+        let second = r#"{"id":"second","kind":"callout","value":{"tone":"info","text":"Two","review_note":"Check two","internal_note":"Private two"}}"#
+        let original = page.normalize_json("{\"title\":\"Guide\",\"body\":[$heading,$first,$second]}")?
+        let reordered = page.normalize_json("{\"title\":\"Guide\",\"body\":[$heading,$second,$first]}")?
+        let edit = r#"{"title":"Guide","body":[{"id":"intro","kind":"heading","value":{"level":2,"text":"Welcome"}},{"id":"second","kind":"callout","value":{"tone":"info","text":"Two"}},{"id":"first","kind":"callout","value":{"tone":"info","text":"One"}}]}"#
+        let value = page.enforce_and_merge_writes(edit, .Some(original), author, true)?
+        let merged = page.normalize_value(value)?
+        assert merged == reordered
+        let visible = page.redact_unreadable_json(merged, author)?
+        assert visible.contains("Check one") && visible.contains("Check two")
+        assert !visible.contains("Private")
+        assert page.redact_non_public_json(merged)? == page.redact_non_public_json(edit)?
+    }
+}
+
 priv fn expect_field_forbidden_path(
     schema: Schema,
     incoming: str,

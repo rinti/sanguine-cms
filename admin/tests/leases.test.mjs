@@ -93,6 +93,38 @@ test("two sessions, confirmed admin takeover at 360px, failed save and version c
   assert.equal((await read()).content.body[0].value.text, "Keep this paragraph")
 })
 
+test("switching Space during a version conflict releases the lease and clears local edits", async t => {
+  const { page, open, read, origin, admin, path, spaceB, adminB, issue } = await fixture(t)
+  const other = issue(spaceB, adminB).token
+  await open()
+  await held(page)
+  const initial = await read()
+  const localTitle = "<em>Local title</em>"
+  const localPart = "<strong>Unsent paragraph</strong>"
+  await title(page).fill(localTitle)
+  await paragraph(page).fill(localPart)
+  const saved = await apiJson(origin, admin, path + "/draft", {
+    method: "PUT",
+    body: { expected_version: initial.version, title: "Other tab", content: initial.content },
+  })
+  assert.equal(saved.status, 200)
+  await button(page, "Save draft").click()
+  await page.getByText("Version conflict (409)").waitFor()
+  assert.equal(await title(page).inputValue(), localTitle)
+  assert.equal(await paragraph(page).inputValue(), localPart)
+  await checkBrowserState(page, [admin, localTitle, localPart])
+
+  await exitAndCheck(page, button(page, "Switch Space"), read)
+  await signIn(page, other)
+  await page.getByRole("heading", { name: "Dashboard", exact: true }).waitFor()
+  assert.equal(await page.locator(".entry-form-conflict").count(), 0)
+  const privateValues = [initial.id, initial.draft_revision_id, localTitle, localPart, "Other tab"]
+  const screen = await page.locator("body").innerText()
+  for (const value of privateValues) assert.ok(!screen.includes(value))
+  await checkBrowserState(page, [admin, other, ...privateValues])
+  assert.equal((await read()).draft_revision_id, saved.data.draft_revision_id)
+})
+
 test("heartbeat renews the generation, expiry preserves composer edits and retry claims a fresh lock", async t => {
   const { page, open, read, path, dbPath } = await fixture(t)
   await page.clock.install()
