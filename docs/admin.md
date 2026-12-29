@@ -51,7 +51,8 @@ The dashboard displays your name, Space ID, credential scope and local
 expiry time. **My identity** opens `/admin/identity` and shows your principal
 ID. **Refresh identity** repeats the authenticated `GET /v1/manage/me`.
 Both `identity` and `manage` allow this lookup. The admin rejects service
-identities. Only `manage` opens **Media** at `/admin/media` and **Access** at `/admin/access`. Editorial
+identities. Only `manage` opens **Content** at `/admin/entries`, **Media** at
+`/admin/media` and **Access** at `/admin/access`. Editorial
 permissions depend on [policy grants](policy.md).
 
 Each credential selects exactly one Space. At sign-in and identity refresh,
@@ -74,6 +75,59 @@ A failed identity lookup returns to sign-in. For a rejected credential, check th
 you used the personal token and request a replacement if needed. After
 too many failed attempts wait five seconds before retrying. For connection
 errors check that both servers are running and the database is migrated.
+
+## Navigate the Entry tree
+
+With a personal `manage` credential, open **Content** at `/admin/entries` (or
+deep-link directly to `/admin/entries/:id`) to browse and organize the
+[Entry tree](entries.md#management-http-api-v1manageentries) wired to
+`/v1/manage/entries`.
+
+Try the following as Alice in the disposable workspace.
+
+1. Open **Content**. On an empty Space root, choose **Create first entry** (or
+   **New entry** / **New child entry** on a populated parent). Select a built-in
+   content type (`Index (section)`, `Article` or `Layout Page`), enter a title
+   and slug, and choose **Create entry**.
+2. Expand branches lazily in the **Entry tree** pane by clicking the chevron
+   toggle or pressing `ArrowRight`. Use `ArrowUp`, `ArrowDown`, `ArrowLeft`,
+   `ArrowRight`, `Home`, `End` and `Enter` (or `Space`) to move focus across
+   tree rows and open Entries. In the **Child entries** listing, use `ArrowUp`,
+   `ArrowDown`, `Home`, `End` and `Enter` to navigate and open child rows. Use
+   the clickable **Entry breadcrumb** trail to return to any authorized ancestor
+   or back to **Space root**.
+3. Check the explicit publication status badge on each Entry in both the tree
+   and child listing: `Draft`, `Live`, `Live + Draft` (a published Entry with a
+   newer draft revision), or `Archived` (visible when **Show archived** is
+   enabled).
+4. Use **Move up** and **Move down** to reorder siblings in place. Choose
+   **Move** to open the destination picker, which checks live
+   `/v1/manage/policy/can-move` permissions and disables the current parent, the
+   Entry's own branch, archived parents and destinations where you lack `move`
+   and `create`. Choose a permitted destination and **Confirm move**.
+5. Choose **Archive** on an empty, unpublished, unreferenced Entry to open the
+   confirmation dialog. Pressing Escape or choosing **Cancel** leaves the Entry
+   intact and restores focus to **Archive**. Choosing **Confirm archive** hides
+   the Entry from active listings.
+
+The explorer enforces live permissions and concurrency invariants:
+
+- Users with `identity` scope do not see **Content** in the navigation rail and
+  receive a manage-credential notice at `/admin/entries`.
+- Unauthorized siblings are filtered out by the server before pagination; actions
+  the user lacks (`create`, `move`, `delete`) are hidden or disabled in the UI
+  and still enforced on the server.
+- Opening an inaccessible, cross-Space or unknown `/admin/entries/:id` deep link
+  shows an **Entry unavailable** state with a **Back to Space root** action and
+  no cross-Space leakage.
+- Stale-version conflicts (`409 version_conflict`) and server-side rejections
+  (`403`, `409 published_branch`, `409 entry_has_children`, `409 entry_referenced`)
+  retain the current selection and surface an actionable **Refresh latest state**
+  prompt.
+- Switching Spaces, signing out, revoking the credential (`401`) or letting the
+  session expire immediately cancels pending requests, clears all cached tree
+  nodes, breadcrumbs and selection state, and scrubs any Space-scoped Entry ID
+  from `/admin/entries/:id`. All titles and slugs are rendered text-safely.
 
 ## Browse and upload media
 
@@ -185,8 +239,8 @@ listener and port, and serves static admin responses with
 `Referrer-Policy: no-referrer`. Use that exact address. Configure the static
 host proxy to verify the public Host and Origin against the configured site,
 reject foreign origins, set the same defensive headers on `/admin/` assets and
-strip the verified same-origin header before forwarding browser writes. Session
-expiry and `401` revocation clear Space-scoped URL query parameters and revoke
+strip the verified same-origin header before forwarding browser writes. Session expiry and `401` revocation clear Space-scoped URL query parameters
+and Entry deep-link IDs (`/admin/entries/:id` -> `/admin/entries`) and revoke
 all active `Blob` object URLs. Keep the API on loopback behind a trusted TLS
 terminator. Exclude credentials from proxy logging. Blood never serves the UI.
 
@@ -198,8 +252,13 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
-They cover two Spaces, delegation, stale writes, revocation, the last
-administrator, pagination, recovery after a failed refresh, PNG and PDF
+They cover two Spaces, Entry explorer deep links, empty roots, lazy branch
+expansion, filtered unauthorized siblings, `Draft`/`Live`/`Live + Draft`/`Archived`
+badges, tree and child-listing keyboard navigation, creating child Entries,
+sibling reorder, permitted vs prohibited moves, stale-version conflicts
+retaining selection, archive confirmation, reload persistence, complete state
+wipe on Space switch and session expiry, delegation, stale writes, revocation,
+the last administrator, pagination, recovery after a failed refresh, PNG and PDF
 uploads, rejected active or mismatched file types (`415`), oversized uploads
 (`413`), aborted upload recovery, inaccessible folders, `alt_text` and
 `attribution` persistence across reload, version conflicts, archive

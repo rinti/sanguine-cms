@@ -1,9 +1,11 @@
-import { ArrowRight, CircleUserRound, Images, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
+import { ArrowRight, CircleUserRound, FolderTree, Images, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
 import { useState } from "react"
 import { Link, NavLink, Navigate, Route, Routes } from "react-router"
 import { Access } from "./access"
 import type { Identity } from "./api"
 import { Action, Brand, Heading, Ribbon } from "./components"
+import { EntriesExplorer } from "./entries"
+import type { EntriesClient } from "./entries-api"
 import { Media } from "./media"
 import type { MediaClient } from "./media-api"
 import type { Policy } from "./policy"
@@ -27,6 +29,13 @@ function Dashboard({ user }: { user: Identity }) {
       <h2>Signed in as <bdi>{user.name}</bdi></h2>
       <SessionDetails user={user} />
       <Link to="/identity">View my identity <ArrowRight /></Link>
+    </section>
+    <section>
+      <h2>Content</h2>
+      {user.scope === "manage" ? <>
+        <p>Navigate the Entry tree, create child Entries, reorder siblings, move branches, and archive unused drafts.</p>
+        <Link to="/entries">Open content <ArrowRight /></Link>
+      </> : <p>Use a personal manage credential to browse or organize Entries.</p>}
     </section>
     <section>
       <h2>Media library</h2>
@@ -70,9 +79,10 @@ function IdentityPage({ user, busy, refresh }: {
   </>
 }
 
-export function Workspace({ user, policy, media, busy, refresh, logout }: {
+export function Workspace({ user, policy, media, entries, busy, refresh, logout }: {
   policy: Policy
   media: MediaClient
+  entries: EntriesClient
   user: Identity
   busy: boolean
   refresh: () => Promise<void>
@@ -86,6 +96,7 @@ export function Workspace({ user, policy, media, busy, refresh, logout }: {
       <nav aria-label="Workspace">
         <NavLink to="/" end><LayoutDashboard />Dashboard</NavLink>
         <NavLink to="/identity"><CircleUserRound />My identity</NavLink>
+        {user.scope === "manage" && <NavLink to="/entries"><FolderTree />Content</NavLink>}
         {user.scope === "manage" && <NavLink to="/media"><Images />Media</NavLink>}
         {user.scope === "manage" && <NavLink to="/access"><ShieldCheck />Access</NavLink>}
       </nav>
@@ -99,6 +110,12 @@ export function Workspace({ user, policy, media, busy, refresh, logout }: {
         <Routes>
           <Route index element={<Dashboard user={user} />} />
           <Route path="identity" element={<IdentityPage user={user} busy={busy} refresh={refresh} />} />
+          <Route path="entries" element={user.scope === "manage"
+            ? <EntriesExplorer key={`${user.space_id}:${user.principal_id}`} user={user} entries={entries} policy={policy} />
+            : <><Heading>Content</Heading><section><h2>Manage credential required</h2>
+              <p>Sign out and use a personal manage credential to browse or organize Entries.</p></section></>}>
+            <Route path=":id" element={null} />
+          </Route>
           <Route path="media" element={user.scope === "manage"
             ? <Media key={`${user.space_id}:${user.principal_id}`} user={user} media={media} policy={policy} />
             : <><Heading>Media</Heading><section><h2>Manage credential required</h2>

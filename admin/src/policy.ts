@@ -58,13 +58,22 @@ export function policyClient(token: string, session: AbortSignal, unauthorized: 
     }
   }
 
-  async function targets(kind: "entry" | "folder", signal: AbortSignal) {
+  async function visibleTargets(
+    kind: "entry" | "folder",
+    action: "admin" | "view_draft" | "media",
+    signal: AbortSignal,
+  ): Promise<string[]> {
     const ids = new Set<string>()
     for (let offset = 0; ; offset += limit) {
-      const page = await post<string[]>("targets", { kind, action: "admin", limit, offset }, signal)
+      const page = await post<string[]>("targets", { kind, action, limit, offset }, signal)
       for (const id of page) ids.add(id)
-      if (page.length < limit) return Array.from(ids, id => ({ kind, id }))
+      if (page.length < limit) return Array.from(ids)
     }
+  }
+
+  async function targets(kind: "entry" | "folder", signal: AbortSignal) {
+    const ids = await visibleTargets(kind, "admin", signal)
+    return ids.map(id => ({ kind, id }))
   }
 
   async function directory(scope: Scope, signal: AbortSignal) {
@@ -85,9 +94,12 @@ export function policyClient(token: string, session: AbortSignal, unauthorized: 
 
   return {
     targets,
+    visibleTargets,
     directory,
     capabilities: (scope: Scope, principal_id: string, signal: AbortSignal) =>
       post<Powers>("capabilities", { scope, principal_id }, signal),
+    canMove: (source_id: string, destination_id: string, signal: AbortSignal) =>
+      post<boolean>("can-move", { source_id, destination_id }, signal),
     change: (scope: Scope, version: number, { route, value }: Change, add: boolean, signal: AbortSignal) =>
       post<{ id: string, version: number }>(route, { scope, version, add, value }, signal),
   }

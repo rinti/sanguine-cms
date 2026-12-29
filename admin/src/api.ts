@@ -55,7 +55,7 @@ export function managementRequest(
   signal: AbortSignal,
   path: string,
   body?: object,
-  method: "GET" | "POST" | "PATCH" = body ? "POST" : "GET",
+  method: "GET" | "POST" | "PUT" | "PATCH" = body ? "POST" : "GET",
 ) {
   const headers = new Headers({ Authorization: "Bearer " + token, Accept: "application/json" })
   if (body !== undefined) headers.set("Content-Type", "application/json")

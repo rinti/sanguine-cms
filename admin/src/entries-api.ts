@@ -1,0 +1,258 @@
+import { managementRequest } from "./api"
+
+export type EntryStatus = "Draft" | "Live" | "Live + Draft" | "Archived"
+
+export interface EntryBreadcrumb {
+  id: string
+  slug: string
+  title: string
+  type_key: string
+}
+
+export interface EntrySummary {
+  id: string
+  space_id: string
+  parent_id: string | null
+  position: number
+  slug: string
+  title: string
+  locale: string
+  type_key: string
+  schema_version: number
+  version: number
+  draft_revision_id: string
+  published_revision_id: string | null
+  published_path: string | null
+  archived_at: number | null
+  restricted: boolean
+}
+
+export interface EntryPage {
+  parent_id: string | null
+  items: EntrySummary[]
+  limit: number
+  offset: number
+  has_more: boolean
+}
+
+export interface EntryDetail extends EntrySummary {
+  author_id: string
+  created_ms: number
+  breadcrumbs: EntryBreadcrumb[]
+  content: Record<string, unknown>
+}
+
+export interface CreateEntryPayload {
+  parent_id?: string | null
+  type_key: string
+  slug: string
+  title: string
+  content: Record<string, unknown>
+  position?: number
+  schema_version?: number
+  locale?: string
+}
+
+export interface MoveEntryPayload {
+  expected_version: number
+  destination_parent_id: string
+  position: number
+}
+
+export type QuickCreateType = "index" | "article" | "layout_page"
+
+export const QUICK_CREATE_TYPES: readonly { key: QuickCreateType, label: string, description: string }[] = [
+  { key: "index", label: "Index (section)", description: "Container Entry for organizing child Entries." },
+  { key: "article", label: "Article", description: "Structured editorial article." },
+  { key: "layout_page", label: "Layout Page", description: "Editorial page with an ordered Composition body." },
+]
+
+export function initialContentForType(typeKey: QuickCreateType, title: string, authorName: string): Record<string, unknown> {
+  switch (typeKey) {
+    case "index":
+      return { title }
+    case "article":
+      return {
+        title,
+        reading_minutes: 5,
+        featured: false,
+        category: "news",
+        author: { name: authorName.trim() || "Editor" },
+      }
+    case "layout_page":
+      return { title, body: [] }
+  }
+}
+
+export function suggestSlug(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+  if (slug === "." || slug === "..") return ""
+  return slug
+}
+
+export function entryStatus(
+  entry: Pick<EntrySummary, "archived_at" | "draft_revision_id" | "published_revision_id">,
+): EntryStatus {
+  if (entry.archived_at !== null) return "Archived"
+  if (entry.published_revision_id === null) return "Draft"
+  if (entry.published_revision_id === entry.draft_revision_id) return "Live"
+  return "Live + Draft"
+}
+
+export function entryDisplayTitle(entry: Pick<EntrySummary, "title" | "slug">): string {
+  if (entry.title.trim().length > 0) return entry.title
+  if (entry.slug.trim().length > 0) return entry.slug
+  return "Untitled entry"
+}
+
+export class EntriesError extends Error {
+  status: number
+  code: string
+  path: string
+
+  constructor(status: number, code: string, path: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+    this.path = path
+  }
+}
+
+async function parseErrorDetail(response: Response): Promise<{ code: string, path: string }> {
+  try {
+    const body = await response.json()
+    return {
+      code: typeof body?.error?.code === "string" ? body.error.code : "",
+      path: typeof body?.error?.path === "string" ? body.error.path : "",
+    }
+  } catch {
+    return { code: "", path: "" }
+  }
+}
+
+function conflictMessage(code: string): string {
+  switch (code) {
+    case "version_conflict":
+      return "Version conflict: this Entry changed elsewhere. Refresh to load the latest version."
+    case "duplicate_slug":
+      return "Another sibling Entry already uses that slug. Choose a different slug."
+    case "tree_cycle":
+      return "Cannot move an Entry into itself or one of its descendants."
+    case "published_branch":
+      return "Cannot move or archive a branch containing a published Entry."
+    case "entry_archived":
+      return "This Entry or target parent is archived."
+    case "entry_has_children":
+      return "Cannot archive an Entry that still has active child Entries."
+    case "entry_referenced":
+      return "Cannot archive an Entry while another active Entry references it."
+    case "cannot_modify_root":
+      return "The Space root Entry cannot be moved or archived."
+    default:
+      return "This Entry changed elsewhere or conflicts with the current tree state. Refresh and try again."
+  }
+}
+
+export function entriesClient(token: string, session: AbortSignal, unauthorized: () => void) {
+  async function requestJson<T>(
+    path: string,
+    signal: AbortSignal,
+    method: "GET" | "POST" | "PUT" | "PATCH" = "GET",
+    body?: object,
+  ): Promise<T> {
+    const combined = AbortSignal.any([session, signal])
+    const response = await managementRequest(token, combined, path, body, method)
+    combined.throwIfAborted()
+    if (response.ok) return response.json()
+
+    const { code, path: errorPath } = await parseErrorDetail(response)
+    switch (response.status) {
+      case 401:
+        unauthorized()
+        throw new EntriesError(401, code || "unauthorized", errorPath, "Sign in again.")
+      case 403:
+        throw new EntriesError(
+          403,
+          code || "forbidden",
+          errorPath,
+          "Permission denied. You do not have permission for this action.",
+        )
+      case 404:
+        throw new EntriesError(
+          404,
+          code || "not_found",
+          errorPath,
+          "This Entry is unavailable or you do not have access to it.",
+        )
+      case 409:
+        throw new EntriesError(409, code || "conflict", errorPath, conflictMessage(code))
+      case 422:
+        throw new EntriesError(
+          422,
+          code || "unprocessable_entity",
+          errorPath,
+          errorPath
+            ? `Validation failed (${code || "invalid"} at ${errorPath}). Check the entered values.`
+            : `Validation failed (${code || "invalid"}). Check the title, slug, and content type.`,
+        )
+      case 400:
+        if (code === "invalid_position") {
+          throw new EntriesError(400, code, errorPath, "Sibling position is out of date. Refresh and try again.")
+        }
+        throw new EntriesError(400, code || "bad_request", errorPath, "Check your input and try again.")
+      case 429:
+        throw new EntriesError(429, code || "rate_limited", errorPath, "Too many requests. Wait five seconds and try again.")
+      default:
+        throw new EntriesError(
+          response.status,
+          code || "internal_error",
+          errorPath,
+          "The service could not complete the request. Refresh and try again.",
+        )
+    }
+  }
+
+  function listChildren(
+    params: { parent_id?: string | null, include_archived?: boolean, limit?: number, offset?: number },
+    signal: AbortSignal,
+  ): Promise<EntryPage> {
+    const qs = new URLSearchParams({
+      limit: String(params.limit ?? 50),
+      offset: String(params.offset ?? 0),
+    })
+    if (params.parent_id) qs.set("parent_id", params.parent_id)
+    if (params.include_archived) qs.set("include_archived", "true")
+    return requestJson<EntryPage>(`entries?${qs}`, signal)
+  }
+
+  function getEntry(id: string, signal: AbortSignal): Promise<EntryDetail> {
+    return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}`, signal)
+  }
+
+  function createEntry(payload: CreateEntryPayload, signal: AbortSignal): Promise<EntryDetail> {
+    return requestJson<EntryDetail>("entries", signal, "POST", payload)
+  }
+
+  function moveEntry(id: string, payload: MoveEntryPayload, signal: AbortSignal): Promise<EntryDetail> {
+    return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}/move`, signal, "POST", payload)
+  }
+
+  function archiveEntry(id: string, expected_version: number, signal: AbortSignal): Promise<EntryDetail> {
+    return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}/archive`, signal, "POST", { expected_version })
+  }
+
+  return {
+    signal: session,
+    listChildren,
+    getEntry,
+    createEntry,
+    moveEntry,
+    archiveEntry,
+  }
+}
+
+export type EntriesClient = ReturnType<typeof entriesClient>

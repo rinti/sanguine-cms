@@ -11,13 +11,14 @@ function Admin() {
   const navigate = useNavigate()
   const location = useLocation()
   const scrubUrl = useCallback(() => {
-    if (location.search || location.hash) {
-      navigate(location.pathname, { replace: true })
+    const nextPath = location.pathname.startsWith("/entries/") ? "/entries" : location.pathname
+    if (nextPath !== location.pathname || location.search || location.hash) {
+      navigate(nextPath, { replace: true })
     }
   }, [location.pathname, location.search, location.hash, navigate])
   const { session, switching, busy, message, verify, end } = useSession(scrubUrl)
   if (!session) return <SignIn switching={switching} busy={busy} message={message} verify={verify} />
-  return <Workspace user={session.identity} policy={session.policy} media={session.media} busy={busy} refresh={() => verify()} logout={switchSpace => {
+  return <Workspace user={session.identity} policy={session.policy} media={session.media} entries={session.entries} busy={busy} refresh={() => verify()} logout={switchSpace => {
     end("", switchSpace)
     navigate("/", { replace: true })
   }} />

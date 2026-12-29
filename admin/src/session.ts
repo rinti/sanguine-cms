@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { currentIdentity, SignInError, type Identity } from "./api"
+import { entriesClient, type EntriesClient } from "./entries-api"
 import { mediaClient, type MediaClient } from "./media-api"
 import { policyClient, type Policy } from "./policy"
 
@@ -11,7 +12,12 @@ export function useSession(onTeardown?: () => void) {
   teardown.current = onTeardown
   const pending = useRef<AbortController | null>(null)
   const active = useRef<AbortController | null>(null)
-  const [session, setSession] = useState<{ identity: Identity, policy: Policy, media: MediaClient } | null>(null)
+  const [session, setSession] = useState<{
+    identity: Identity
+    policy: Policy
+    media: MediaClient
+    entries: EntriesClient
+  } | null>(null)
   const [switching, setSwitching] = useState(false)
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
@@ -73,7 +79,8 @@ export function useSession(onTeardown?: () => void) {
       const onUnauthorized = () => end("Invalid or expired credential. Sign in again.")
       const policy = policyClient(token, request.signal, onUnauthorized)
       const media = mediaClient(token, request.signal, onUnauthorized)
-      setSession({ identity: user, policy, media })
+      const entries = entriesClient(token, request.signal, onUnauthorized)
+      setSession({ identity: user, policy, media, entries })
       pending.current = null
       setBusy(false)
     } catch (error) {
