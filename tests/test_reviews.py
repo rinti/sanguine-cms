@@ -73,6 +73,38 @@ class Reviews(EntryApiCase):
         self.policy_version = result["version"]
         return result["id"]
 
+    def test_editorial_actions_and_draft_gate(self):
+        actions = "/v1/manage/policy/editorial-actions"
+        entry = self.create("status")
+        path = f"{ENTRIES}/{entry['id']}/reviews"
+        for url in (path, actions):
+            self.call("GET", url, who="identity_only", status=403)
+            self.call("GET", url + "?extra=1", status=400)
+            self.assertEqual(self.req("HEAD", url, None, "owner").status, 200)
+        self.call("GET", path, who="outsider", status=404)
+        self.call("GET", path, who="viewer", status=404)
+        self.assertEqual(self.call("GET", actions, who="author_b"), [])
+        self.grant("entry", entry["id"], self.author_b, "audit")
+        self.assertEqual(self.call("GET", actions, who="author_b"), ["audit"])
+        self.assertEqual(self.call("GET", path)["status"], "not_required")
+        self.assign(self.policy())
+        self.assertEqual(self.call("GET", path)["status"], "unsubmitted")
+        review = self.submit(entry)
+        second = self.decide(review)
+        self.assertEqual(self.call("GET", path), {
+            "status": "pending", "stage_index": 1, "stage_count": 2, "stale_approval": False,
+            "revision_id": entry["draft_revision_id"], "change_reason": None,
+        })
+        self.decide(second, "viewer", "request-changes", reason="Revise copy")
+        self.grant("entry", entry["id"], self.viewer, "view_draft")
+        self.assertIsNone(self.call("GET", path, who="viewer")["change_reason"])
+        self.assertEqual(self.call("GET", path)["change_reason"], "Revise copy")
+        updated = self.save(entry)
+        self.assertTrue(self.call("GET", path)["stale_approval"])
+        self.decide(self.decide(self.submit(updated)), "viewer")
+        self.assertEqual(self.call("GET", path)["status"], "approved")
+        self.assertFalse(self.call("GET", path)["stale_approval"])
+
     def test_exact_revision_separate_publish_and_audit(self):
         entry = self.create("story")
         self.submit(entry, status=409)

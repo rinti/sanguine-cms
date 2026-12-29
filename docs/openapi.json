@@ -1093,7 +1093,63 @@
         }
       }
     },
+    "/v1/manage/policy/editorial-actions": {
+      "get": {
+        "operationId": "listEditorialActions",
+        "summary": "List editorial actions held anywhere in this Space. Check individual targets separately.",
+        "security": [{"bearer": []}],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "List editorial actions held anywhere in this Space. Check individual targets separately.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EditorialActions"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listEditorialActionsHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}},
+        "parameters": []
+      }
+    },
     "/v1/manage/entries/{id}/reviews": {
+      "get": {
+        "operationId": "getReviewStatus",
+        "summary": "Read the current draft review gate with view_draft. Only editors see change reasons.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "responses": {
+          "200": {
+            "description": "Read the current draft review gate with view_draft. Only editors see change reasons.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewStatus"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getReviewStatusHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}},
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}]
+      },
       "post": {
         "operationId": "submitReview",
         "summary": "Submit the exact draft with view_draft and edit permission.",
@@ -2324,6 +2380,19 @@
             "maxLength": 1000,
             "description": "Optional editorial reason, up to 1000 UTF-8 bytes. Stored in the audit ledger."
           }
+        }
+      },
+      "EditorialActions": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/components/schemas/PolicyAction"}},
+      "ReviewStatus": {
+        "type": "object",
+        "required": ["revision_id", "status", "stage_index", "stage_count", "stale_approval", "change_reason"],
+        "properties": {
+          "revision_id": {"type": "string"},
+          "status": {"enum": ["not_required", "unsubmitted", "pending", "changes_requested", "approved"]},
+          "stage_index": {"type": "integer", "minimum": 0},
+          "stage_count": {"type": "integer", "minimum": 0},
+          "stale_approval": {"type": "boolean"},
+          "change_reason": {"type": ["string", "null"]}
         }
       },
       "ReviewRequest": {

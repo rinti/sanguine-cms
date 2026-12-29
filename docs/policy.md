@@ -93,6 +93,13 @@ last-administrator rule.
 
 ## Management API
 
+Use `GET /v1/manage/policy/editorial-actions` with a `manage` credential,
+no body and no parameters to discover the signed-in principal's editorial
+actions anywhere in this Space. The sorted array includes Entry and group
+grants. An empty array indicates no editorial grants. Use this for navigation
+only. Check `capabilities` at each target before offering actions there.
+`HEAD` returns the same status and headers without a body.
+
 Send JSON with `POST` to `/v1/manage/policy/` followed by the route below.
 See the [OpenAPI schemas](openapi.json) for field types. Pages use an
 integer `limit` of 1–100 and a nonnegative `offset`.

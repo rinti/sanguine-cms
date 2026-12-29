@@ -401,7 +401,7 @@ priv fn entries_request(
             http.Response.json(201, sanguine.entries.create_schedules(mut db, actor, id, input, request_id)?)
         },
         REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
-        REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL => {
+        REVIEW_STATUS | REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL => {
             review_request(mut db, actor, req, request_id)?
         },
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE => {
@@ -479,7 +479,8 @@ priv fn entries_api(
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
     let readonly = req.route_id == AUDIT_LIST || req.route_id == DISCUSSION_LIST ||
-        req.route_id == SCHEDULE_LIST || req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
+        req.route_id == SCHEDULE_LIST || req.route_id == REVIEW_STATUS ||
+        req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
         req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
         req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }

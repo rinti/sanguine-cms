@@ -131,6 +131,8 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_update_review_policy` | `updateReviewPolicy` | `PUT /v1/manage/review-policies/{id}` | `false` | `true` | `false` | Replace the expected policy version as Space admin and invalidate affected reviews. |
 | `sanguine_assign_review_policy` | `assignReviewPolicy` | `PUT /v1/manage/review-policies/assignments` | `false` | `true` | `false` | Assign a policy to an empty Space or Entry anchor with admin there. |
 | `sanguine_unassign_review_policy` | `unassignReviewPolicy` | `DELETE /v1/manage/review-policies/assignments` | `false` | `true` | `false` | Remove the exact assignment with admin at its scope. The next closest policy applies. |
+| `sanguine_list_editorial_actions` | `listEditorialActions` | `GET /v1/manage/policy/editorial-actions` | `true` | `false` | `true` | Discover actions anywhere in the Space. Check individual targets separately. |
+| `sanguine_get_review_status` | `getReviewStatus` | `GET /v1/manage/entries/{id}/reviews` | `true` | `false` | `true` | Read draft review status with view_draft. Only editors see change reasons. |
 | `sanguine_submit_review` | `submitReview` | `POST /v1/manage/entries/{id}/reviews` | `false` | `false` | `false` | Submit the exact draft with view_draft and edit permission. |
 | `sanguine_list_reviews` | `listReviews` | `GET /v1/manage/reviews` | `true` | `false` | `true` | List pending reviews with current stage membership and scoped review permission before pagination. |
 | `sanguine_approve_review` | `approveReview` | `POST /v1/manage/reviews/{review_id}/approve` | `false` | `true` | `false` | Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate. |
@@ -162,6 +164,11 @@ permissions including both recorded parents for moves. See
 [audit history](events.md#read-audit-history) for scope and field details.
 
 ### Review a draft
+
+Call `sanguine_get_review_status` with the Entry's `id` to check the draft
+revision, current stage and any stale approvals. A status of `not_required`
+means no review policy applies. A status of `unsubmitted` means a submission
+is needed.
 
 Use separate authenticated sessions for the submitter and reviewers.
 Pass `id`, `expected_version` and `revision_id` from the current Entry to
@@ -256,14 +263,16 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
 | `sanguine://review-policies` | `GET /v1/manage/review-policies` | `SANGUINE_API_TOKEN` | Space admin policy directory and assignments. |
+| `sanguine://editorial-actions` | `GET /v1/manage/policy/editorial-actions` | `SANGUINE_API_TOKEN` | Current editorial actions across the Space. |
 | `sanguine://reviews` | `GET /v1/manage/reviews` | `SANGUINE_API_TOKEN` | First 50 pending requests for the current reviewer. |
 | `sanguine://audit` | `GET /v1/manage/audit` | `SANGUINE_API_TOKEN` | First 50 visible audit summaries. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
-Use `resources/templates/list` to discover six read-only templates for
+Use `resources/templates/list` to discover seven read-only templates for
 generated Entry and revision IDs. Each requires `SANGUINE_API_TOKEN` and
 the same access as its corresponding tool.
 
+- `sanguine://entries/{id}/reviews` returns the current draft review gate.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.
 - `sanguine://entries/{id}/schedules` returns the first 50 schedules by run time. Page with `sanguine_list_entry_schedules`.
 - `sanguine://entries/{id}/lease` returns the current edit lease status.

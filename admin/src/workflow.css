@@ -1,0 +1,55 @@
+.workflow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .85rem;
+  min-width: 0;
+}
+.workflow :is(p, label, .action, a) { margin: 0 }
+.workflow button:disabled { cursor: not-allowed }
+.workflow :is(article, form) {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .75rem;
+}
+.workflow article {
+  border-top: 1px solid var(--border);
+  padding-block: 1rem .25rem;
+}
+.workflow :is(input, select, textarea) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: .35rem;
+  background: white;
+  padding: .65rem;
+  font: inherit;
+  font-weight: 400;
+  color: inherit;
+  border: 1px solid #cdc3c2;
+  border-radius: .55rem;
+}
+.workflow :focus-visible { outline: 3px solid #2767ba; outline-offset: 3px }
+.workflow textarea { resize: vertical }
+.workflow-fields {
+  display: grid;
+  gap: .75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+}
+.workflow .action { width: auto; min-height: 2.6rem; padding: .55rem 1rem }
+.workflow .comment-body { white-space: pre-wrap; color: inherit }
+.workflow .workflow-warning { color: #854500 }
+.workflow .revision-actions > * { min-width: 0; max-width: 100% }
+.workflow time { font-size: .9rem; color: var(--muted) }
+.review-gate { border-left: .2rem solid var(--red); padding-left: .8rem; gap: .4rem }
+.workflow-panel {
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: .9rem;
+  margin-top: .8rem;
+  padding-inline: 1rem;
+}
+.workflow-panel summary { font-size: 1rem; padding-block: .9rem }
+.workflow-panel[open] { padding-bottom: 1rem }
+.workflow-panel[open] svg:not(.lucide-chevron-down) { transform: none }
+.workflow-note { background: #fbf9f7; border-radius: .55rem; padding: .8rem }

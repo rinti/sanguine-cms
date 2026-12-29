@@ -1,3 +1,4 @@
+import { workflowClient } from "./workflow-api"
 import { managementRequest } from "./api"
 
 export type EntryStatus = "Draft" | "Live" | "Live + Draft" | "Archived"
@@ -204,7 +205,7 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
   async function requestJson<T>(
     path: string,
     signal: AbortSignal,
-    method: "GET" | "POST" | "PUT" | "PATCH" = "GET",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = "GET",
     body?: object,
   ): Promise<T> {
     const combined = AbortSignal.any([session, signal])
@@ -363,6 +364,7 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
 
   return {
     signal: session,
+    workflow: workflowClient(requestJson),
     listChildren,
     getEntry,
     getLease,

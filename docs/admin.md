@@ -362,6 +362,82 @@ and the expected Entry version on each write.
   required live reference, publish the referring Entry without that reference
   or withdraw it. Refresh the original Entry and retry.
 
+## Review and discuss a draft
+
+Use a personal `manage` credential. The navigation rail checks your
+[editorial actions](policy.md#management-api) at sign-in and identity refresh.
+An Entry-level grant can enable **Reviews** or **Audit**. After a grant
+changes, choose **My identity** and **Refresh identity**. Direct links
+explain missing permissions. The server checks each read and decision again.
+
+1. Configure a [review policy](workflows.md#configure-a-policy) through
+   the management API or MCP. As an editor with `view_draft`, save the
+   Entry and choose **Submit for review**. The editor shows the current
+   stage, starting at 1. **Publish** waits for approval of that exact
+   revision at every assigned stage. Without an assignment, publishers
+   can publish directly. Withdrawal is independent of review.
+2. As a reviewer, open **Reviews** at `/admin/reviews`. The oldest
+   pending assignments appear first. You need `review` and current stage
+   membership. A reviewer with no assigned work sees an empty inbox.
+   **Inspect revision** opens that exact saved snapshot, even after
+   another edit. **Open draft and discussions** opens the current draft.
+   Both content views also require `view_draft`. Compare revision IDs
+   before commenting or deciding.
+3. In the editor, expand **Discussions**. Choose **Whole revision** or
+   a saved Part by kind and stable ID. Enter a comment and choose **Open
+   thread**. Feedback is literal text, visible to draft readers. Keep
+   restricted fields and credentials out of it. Use **Reply** on open
+   threads and **Older comments** for earlier messages. Each comment
+   accepts up to 4000 UTF-8 bytes. The creator, reviewers and administrators
+   can **Resolve** and **Reopen**. A concurrent change can cause a conflict.
+   Use **Refresh discussions** and read intervening replies before retrying.
+   The original revision link and field or Part location stay visible.
+   A repositioned Part shows `moved`. Earlier whole revisions and missing
+   or replaced anchors show `outdated`. See [anchor rules](workflows.md#discuss-a-revision).
+4. Return to **Reviews**. **Approve** advances one stage. Authors and
+   submitters cannot approve their revision. **Request changes** requires
+   a reason in the browser, up to 1000 UTF-8 bytes. An editor can read it
+   after **Refresh entry** and must save a new draft before resubmitting.
+   **Cancel** allows submission of the same draft again. If a decision
+   fails, refresh the inbox and check membership and access.
+5. Saving a new draft invalidates previous approvals. Check the stale
+   approval warning and submit the new revision. After final approval,
+   refresh the Entry and publish or schedule it separately.
+
+## Schedule publication and expiry
+
+Expand **Schedule** in the editor. Draft readers can inspect history.
+Publishers can set one or both future times after saving their edits.
+The browser uses its local time zone and shows its identifier, the offset
+and the UTC instant. A skipped clock hour is invalid. For a repeated hour
+the browser selects the earlier instant. Verify the UTC preview before
+choosing **Review schedule** and **Confirm schedule**. Use **Edit times**
+to revise the proposal.
+
+Publication targets the saved draft. Expiry targets the pending release,
+including one scheduled together with it, or the current live instance.
+Cancel each pending action separately. On a conflict, refresh schedules
+and the Entry, then check for duplicate actions or a missing expiry target.
+Schedule creation does not publish. Run the [schedule worker](workflows.md#run-due-schedules)
+periodically for each Space. It checks access and approvals at execution.
+**Refresh schedules** shows pending, executed, cancelled, skipped and failed
+actions in time order. For example, `review_incomplete` means the draft
+still needed approval at release time. Complete review and schedule again.
+
+## Filter audit history
+
+Open **Audit** at `/admin/audit` with `audit` permission. Use exact Entry
+and actor IDs, an action such as `discussion.open`, and inclusive UTC
+start and end times. **Apply filters** starts a fresh search. **Load more**
+appends up to ten older events using the same filters and cursor.
+**Clear filters** returns to the latest visible events. An Entry filter
+matches only that Entry. Missing access and zero matches have separate
+messages. See [audit visibility](events.md#read-audit-history).
+
+Results show time, action, outcome, actor, target and applicable revision
+IDs. They omit credentials, draft bodies, reasons and comments. Filters,
+pages, feedback and schedule forms are discarded on Space switch.
+
 ## Browse and upload media
 
 With a personal `manage` credential, open **Media** at `/admin/media` to work
@@ -486,6 +562,9 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
+The workflow cases exercise submission, self-approval denial, Part discussions,
+change requests, approval, scheduled release and cancellation, worker outcomes,
+audit pagination and Space teardown.
 They cover edit lock contention, takeover, renewal, expiry, offline recovery,
 release on exit, publication and withdrawal with live permission changes, concurrent
 sessions, blocked withdrawals, cross-page revision comparison, restore conflicts

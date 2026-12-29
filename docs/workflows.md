@@ -44,6 +44,18 @@ restores direct publication.
 
 ## Submit and decide
 
+Read `GET /entries/{id}/reviews` with `view_draft` for the effective gate on
+the current `revision_id`. Send no parameters or body. `HEAD` omits the body.
+The response gives the zero-based `stage_index`, `stage_count` and status
+`not_required` (zero stages), `unsubmitted` (including after cancellation),
+`pending`, `changes_requested` or `approved`. The index defaults to zero
+before submission. Only editors can see the current `change_reason`, which
+is null otherwise. No reviewer directory is returned. For a required,
+unapproved draft, `stale_approval` indicates an invalidated earlier revision
+received at least one approval. Refresh after edits and decisions. Publication
+rechecks the policy in its write transaction. These reads use the existing
+tables and need no further migration.
+
 - With `view_draft` and edit access, send `POST /entries/{id}/reviews`
   with the Entry's `version` as `expected_version` and its
   `draft_revision_id` as `revision_id`. The 201 response starts a new

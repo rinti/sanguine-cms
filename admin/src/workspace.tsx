@@ -1,5 +1,9 @@
-import { ArrowRight, CircleUserRound, FolderTree, Images, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
-import { useState } from "react"
+import { Audit } from "./audit"
+import { Reviews } from "./reviews"
+import { Feedback, useOperation } from "./workflow-state"
+import "./workflow.css"
+import { ClipboardCheck, ScrollText, ArrowRight, CircleUserRound, FolderTree, Images, Layers, LayoutDashboard, LogOut, RefreshCw, ShieldCheck, ArrowLeftRight } from "lucide-react"
+import { useEffect, useState } from "react"
 import { Link, NavLink, Navigate, Route, Routes } from "react-router"
 import { Access } from "./access"
 import type { Identity } from "./api"
@@ -103,6 +107,27 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
   logout: (switching?: boolean) => void
 }) {
   const sessionKey = `${user.space_id}:${user.principal_id}`
+  const [actions, setActions] = useState<string[]>()
+  const { run, busy: checking, error } = useOperation()
+  const api = entries.workflow
+  useEffect(() => {
+    setActions(undefined)
+    if (user.scope === "manage") run(api.actions, setActions)
+  }, [api, user.scope, run])
+  const reviews = actions?.includes("review")
+  const audit = actions?.includes("audit")
+  function denied(title: string, action: string) {
+    if (user.scope !== "manage") return <ManageCredentialRequired title={title}
+      detail="Sign in with a personal manage credential to check access." />
+    return <>
+      <Heading>{title}</Heading>
+      <section>
+        <Feedback busy={checking} error={error} />
+        {actions && !checking && <p role="alert">Access denied. Ask for {action} permission in this Space.</p>}
+        <button disabled={checking} onClick={() => run(api.actions, setActions)}>Check access again</button>
+      </section>
+    </>
+  }
   return <div className="workspace">
     <a className="skip" href="#content">Skip to content</a>
     <aside>
@@ -112,6 +137,8 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
         <NavLink to="/" end><LayoutDashboard />Dashboard</NavLink>
         <NavLink to="/identity"><CircleUserRound />My identity</NavLink>
         {user.scope === "manage" && <NavLink to="/entries"><FolderTree />Content</NavLink>}
+        {reviews && <NavLink to="/reviews"><ClipboardCheck />Reviews</NavLink>}
+        {audit && <NavLink to="/audit"><ScrollText />Audit</NavLink>}
         {user.scope === "manage" && <NavLink to="/media"><Images />Media</NavLink>}
         {user.scope === "manage" && <NavLink to="/access"><ShieldCheck />Access</NavLink>}
       </nav>
@@ -122,7 +149,14 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
         <button onClick={() => logout(true)}><ArrowLeftRight />Switch Space</button>
       </header>
       <main id="content" tabIndex={-1}>
+        {error && <div role="alert" className="entries-alert">Could not check Reviews and Audit access.
+          <button disabled={checking} onClick={() => run(api.actions, setActions)}>Retry access</button>
+        </div>}
         <Routes>
+          <Route path="reviews" element={reviews
+            ? <Reviews key={sessionKey} api={api} principal={user.principal_id} /> : denied("Reviews", "Review")} />
+          <Route path="audit" element={audit
+            ? <Audit key={sessionKey} api={api} /> : denied("Audit", "Audit")} />
           <Route index element={<Dashboard user={user} />} />
           <Route path="identity" element={<IdentityPage user={user} busy={busy} refresh={refresh} />} />
           <Route path="entries/new" element={user.scope === "manage"

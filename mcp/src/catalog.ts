@@ -1240,6 +1240,30 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
   {
+    name: "sanguine_list_editorial_actions",
+    description: "List editorial actions held anywhere in this Space. Check individual targets separately.",
+    operationId: "listEditorialActions",
+    method: "GET",
+    path: "/v1/manage/policy/editorial-actions",
+    auth: "manage",
+    inputSchema: EMPTY_OBJECT_SCHEMA,
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_review_status",
+    description: "Read the current draft review gate with view_draft. Only editors see change reasons.",
+    operationId: "getReviewStatus",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/reviews",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object", required: ["id"], additionalProperties: false,
+      properties: { id: ENTRY_ID },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_submit_review",
     description: "Submit the exact draft with view_draft and edit permission.",
     operationId: "submitReview",
@@ -1571,6 +1595,12 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     mimeType: "application/json",
   },
   {
+    uri: "sanguine://editorial-actions",
+    name: "Editorial actions",
+    description: "Actions held somewhere in this Space, subject to target checks.",
+    mimeType: "application/json",
+  },
+  {
     uri: "sanguine://reviews",
     name: "Pending reviews",
     description: "First page of pending reviews assigned to this reviewer.",
@@ -1585,6 +1615,7 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 ];
 
 export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://entries/{id}/reviews", name: "Draft review status", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/schedules", name: "Entry schedules", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/lease", name: "Entry edit lease", mimeType: "application/json" },

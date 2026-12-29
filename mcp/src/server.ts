@@ -468,7 +468,7 @@ export class McpServer {
     }
 
     // Match only the advertised templates, excluding dot segments and encoded separators.
-    const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions)$/.exec(uri);
+    const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions|reviews)$/.exec(uri);
     if (entryResource) {
       return this.#readApiResource(id, uri, `/v1/manage/entries/${entryResource[1]}/${entryResource[2]}`, "manage");
     }
@@ -521,6 +521,8 @@ export class McpServer {
       case "sanguine://audit":
         return this.#readApiResource(id, uri, "/v1/manage/audit", "manage");
 
+      case "sanguine://editorial-actions":
+        return this.#readApiResource(id, uri, "/v1/manage/policy/editorial-actions", "manage");
       case "sanguine://reviews":
         return this.#readApiResource(id, uri, "/v1/manage/reviews", "manage");
 

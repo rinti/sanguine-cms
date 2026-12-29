@@ -136,7 +136,7 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
             let ids: Vec<str> = [actor.space_id.clone()]
             http.Response.json(200, ids)
         },
-        DIRECTORY | CAPABILITIES | TARGETS | GROUPS | MEMBERS | GRANTS | CAN_MOVE => {
+        EDITORIAL_ACTIONS | DIRECTORY | CAPABILITIES | TARGETS | GROUPS | MEMBERS | GRANTS | CAN_MOVE => {
             policy_api(path, actor, req, request_id) catch { fault => problem(fault) }
         },
         FOLDERS_LIST | FOLDERS_CREATE | ASSETS_LIST | ASSETS_UPLOAD | ASSET_GET | ASSET_PATCH | ASSET_ARCHIVE | ASSET_CONTENT | ASSET_VARIANTS | ASSET_VARIANT => {
@@ -146,7 +146,7 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         DISCUSSION_LIST | DISCUSSION_OPEN | DISCUSSION_REPLY | DISCUSSION_RESOLVE | DISCUSSION_REOPEN |
         SCHEDULE_LIST | SCHEDULE_CREATE | SCHEDULE_CANCEL |
         REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
-        REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL |
+        REVIEW_STATUS | REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL |
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE |
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
@@ -178,6 +178,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Get, "/v1/manage/audit", AUDIT_LIST)?
         builder.add(.Get, "/v1/manage/spaces", SPACES)?
         builder.add(.Post, "/v1/manage/policy/directory", DIRECTORY)?
+        builder.add(.Get, "/v1/manage/policy/editorial-actions", EDITORIAL_ACTIONS)?
         builder.add(.Post, "/v1/manage/policy/capabilities", CAPABILITIES)?
         builder.add(.Post, "/v1/manage/policy/targets", TARGETS)?
         builder.add(.Post, "/v1/manage/policy/can-move", CAN_MOVE)?
@@ -207,6 +208,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Put, "/v1/manage/review-policies/assignments", REVIEW_ASSIGN)?
         builder.add(.Delete, "/v1/manage/review-policies/assignments", REVIEW_UNASSIGN)?
         builder.add(.Put, "/v1/manage/review-policies/{id}", REVIEW_UPDATE)?
+        builder.add(.Get, "/v1/manage/entries/{id}/reviews", REVIEW_STATUS)?
         builder.add(.Post, "/v1/manage/entries/{id}/reviews", REVIEW_SUBMIT)?
         builder.add(.Get, "/v1/manage/reviews", REVIEW_QUEUE)?
         builder.add(.Post, "/v1/manage/reviews/{review_id}/approve", REVIEW_APPROVE)?
@@ -249,6 +251,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
                 req.route_id == DISCUSSION_LIST || req.route_id == SCHEDULE_LIST || req.route_id == SCHEDULE_CANCEL ||
+                req.route_id == REVIEW_STATUS || req.route_id == EDITORIAL_ACTIONS ||
                 req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
                 req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
                 req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF ||

@@ -8,6 +8,7 @@ priv const GROUPS: u32 = 7
 priv const MEMBERS: u32 = 8
 priv const GRANTS: u32 = 9
 priv const CAN_MOVE: u32 = 10
+priv const EDITORIAL_ACTIONS: u32 = 59
 
 @derive(std.Json)
 priv struct Placement {
@@ -41,6 +42,11 @@ priv fn policy_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error, sanguine.policy.Error, std.json.Bad } {
     let body = req.body_bytes()
     match req.route_id {
+        EDITORIAL_ACTIONS => {
+            if !req.query().is_empty() { fail sanguine.policy.Error.Invalid }
+            let actions = sanguine.policy.space_editorial_actions(mut db, actor.space_id, actor.principal_id)?
+            http.Response.json(200, actions).with_header("Cache-Control", "private, no-store")
+        },
         DIRECTORY => {
             let q = std.json.decode_bytes<DirectoryPage>(body)?
             http.Response.json(200, sanguine.policy.directory(mut db, actor, q.scope, q.limit, q.offset)?)
@@ -82,7 +88,7 @@ priv fn policy_api(path: str, actor: sanguine.identity.Identity,
     req: http.Request, request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Fault } {
     let readonly = req.route_id == DIRECTORY || req.route_id == CAPABILITIES ||
-        req.route_id == TARGETS || req.route_id == CAN_MOVE
+        req.route_id == TARGETS || req.route_id == CAN_MOVE || req.route_id == EDITORIAL_ACTIONS
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
     let db = sanguine.storage.Connection.open(path, access) catch { _ => fail .Internal }
     defer sanguine.storage.Connection.close(move db)

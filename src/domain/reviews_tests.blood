@@ -10,6 +10,7 @@ test "review binds all publication paths to the exact approved revision without 
             type_key: "index", slug: "story", title: "Story", content: "{}",
         })?
         let key = Key { space_id: space.clone(), id: entry.id.clone() }
+        assert review_status(mut db, admin, entry.id)?.status == "not_required"
         let pv = grant_entry(mut db, admin, root_id, editor.principal_id, "review", 1)?
         let _ = grant_entry(mut db, admin, root_id, other.principal_id, "review", pv)?
         let stages: Vec<ReviewStage> = [
@@ -20,6 +21,7 @@ test "review binds all publication paths to the exact approved revision without 
         let scope = sanguine.policy.Scope { kind: "space", id: space.clone() }
         let _ = change_review_assignment(mut db, admin, scope, p.id, .None, "")?
         assert review_directory(mut db, admin)?.policies[0].stages.len() == 2
+        assert review_status(mut db, admin, entry.id)?.status == "unsubmitted"
         let draft = entry.draft_revision_id
         assert (try { let _ = reserve(mut db, key, 1, draft)?; false } catch { Error.ReviewIncomplete => true, _ => ? })
         assert (try { let _ = publish_typed(mut db, reg, key, 1, draft)?; false } catch { Error.ReviewIncomplete => true, _ => ? })
@@ -29,17 +31,21 @@ test "review binds all publication paths to the exact approved revision without 
         let first = ReviewDecision { expected_version: 1, stage_index: 0 }
         assert (try { let _ = decide_review(mut db, admin, r.id, .Approve, first, "")?; false } catch { Error.Forbidden => true, _ => ? })
         let mid = decide_review(mut db, editor, r.id, .Approve, first, "")?
+        assert review_status(mut db, admin, entry.id)?.stage_index == 1
         assert mid.stage_index == 1 && mid.version == 2 && mid.status == "pending"
         assert (try { let _ = change_publication(mut db, reg, admin, entry.id, .Publish, 1, draft)?; false } catch { Error.ReviewIncomplete => true, _ => ? })
         let second = ReviewDecision { expected_version: 2, stage_index: 1 }
         let done = decide_review(mut db, other, r.id, .Approve, second, "")?
         assert done.status == "approved" && read(mut db, key)?.published_id.is_none()
+        assert review_status(mut db, admin, entry.id)?.status == "approved"
         let live = change_publication(mut db, reg, admin, entry.id, .Publish, 1, draft)?
         assert live.published_revision_id == .Some(draft.clone())
         let revised = save_draft_managed(mut db, reg, admin, entry.id, SaveDraftInput {
             expected_version: live.version, title: .Some("Edited"), content: "{}",
         })?
         assert (try { let _ = publish_typed(mut db, reg, key, revised.version, revised.draft_revision_id)?; false } catch { Error.ReviewIncomplete => true, _ => ? })
+        let status = review_status(mut db, admin, entry.id)?
+        assert status.status == "unsubmitted" && status.stale_approval && status.revision_id == revised.draft_revision_id
         assert read_published(mut db, reg, key)?.revision_id == draft
     }
 }

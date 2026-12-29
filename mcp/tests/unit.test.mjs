@@ -331,7 +331,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 57\/57/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 59\/59/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 

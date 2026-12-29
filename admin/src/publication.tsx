@@ -1,3 +1,4 @@
+import { ReviewGate, useReviewGate } from "./reviews"
 import { useLayoutEffect, useRef, useState } from "react"
 import { Link } from "react-router"
 import { History, RefreshCw } from "lucide-react"
@@ -13,6 +14,8 @@ function failureMessage(error: unknown) {
     return "Could not confirm the result. Check your connection and refresh before retrying."
   }
   switch (error.code) {
+    case "review_incomplete":
+      return "Review incomplete. Refresh entry to check the required approvals."
     case "published_branch":
       return "Published descendants depend on this path. Withdraw those entries first, then refresh."
     case "entry_referenced":
@@ -103,10 +106,11 @@ export function RevisionPointers({ entry }: { entry: EntryDetail }) {
   </div>
 }
 
-export function Publication({ entries, entry, permitted, dirty, saving, refresh, updated }: {
+export function Publication({ entries, entry, permitted, editable, dirty, saving, refresh, updated }: {
   entries: EntriesClient
   entry: EntryDetail
   permitted: boolean
+  editable: boolean
   dirty: boolean
   saving: boolean
   refresh: () => void
@@ -114,16 +118,18 @@ export function Publication({ entries, entry, permitted, dirty, saving, refresh,
 }) {
   const [action, setAction] = useState<"publish" | "withdraw" | null>(null)
   const [error, setError] = useState("")
+  const review = useReviewGate(entries.workflow, entry)
   const changed = entry.draft_revision_id !== entry.published_revision_id
   const disabled = !permitted || dirty || saving || !!error || entry.archived_at !== null
   return <section className="publication" aria-label="Publication">
     <RevisionPointers entry={entry} />
+    <ReviewGate review={review} editable={editable} dirty={dirty} saving={saving} />
     <div className="revision-actions">
       {changed && <span className="form-dirty-badge dirty">Unpublished changes</span>}
       <span className="entries-muted">Last updated {new Date(entry.created_ms).toLocaleString()} by <code>{entry.author_id}</code></span>
     </div>
     <div className="revision-actions">
-      <button className="action" disabled={disabled || !changed} onClick={() => setAction("publish")}>Publish</button>
+      <button className="action" disabled={disabled || !changed || !review.allowed} onClick={() => setAction("publish")}>Publish</button>
       <button className="entries-secondary-btn" disabled={disabled || !entry.published_revision_id}
         onClick={() => setAction("withdraw")}>Withdraw</button>
       <Link to={`/entries/${encodeURIComponent(entry.id)}/history`}><History />History</Link>

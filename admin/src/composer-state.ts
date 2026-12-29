@@ -148,7 +148,7 @@ export function generateFreshPartId(usedIds: Set<string>): string {
   return id
 }
 
-function walkParts(
+export function walkParts(
   fields: PermittedField[],
   obj: Record<string, unknown>,
   onPart: (part: CompositionPart, partKind: PartKindDescription | undefined) => void,

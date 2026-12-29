@@ -1,5 +1,6 @@
 namespace sanguine.transport
 
+priv const REVIEW_STATUS: u32 = 58
 priv const REVIEW_POLICIES: u32 = 39
 priv const REVIEW_CREATE: u32 = 40
 priv const REVIEW_UPDATE: u32 = 41
@@ -69,6 +70,11 @@ priv fn review_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
     if !req.query().is_empty() { fail EntryHttpError.Fault(.BadRequest, "") }
     let body = req.body_bytes()
     match req.route_id {
+        REVIEW_STATUS => {
+            let .Some(id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            http.Response.json(200, sanguine.entries.review_status(mut db, actor, id)?)
+                .with_header("Cache-Control", "private, no-store")
+        },
         REVIEW_POLICIES => http.Response.json(200, sanguine.entries.review_directory(mut db, actor)?),
         REVIEW_CREATE | REVIEW_UPDATE => {
             let input = decode_workflow<PolicyInput>(body, ["name", "stages", "expected_version"])?

@@ -283,7 +283,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 57);
+  assert.equal(toolsList.result.tools.length, 59);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -324,6 +324,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
       "sanguine://entries",
       "sanguine://schemas",
       "sanguine://review-policies",
+      "sanguine://editorial-actions",
       "sanguine://reviews",
       "sanguine://audit",
     ],
@@ -576,7 +577,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 6);
+  assert.equal(templates.result.resourceTemplates.length, 7);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1095,6 +1096,12 @@ test("review policies, reviewer inbox and exact-stage decisions guard publicatio
   const guard = (review) => ({ review_id: review.id, expected_version: review.version, stage_index: review.stage_index });
   await call(admin, "publish_entry", target, "review_incomplete");
   const first = await call(admin, "submit_review", target);
+  const actions = await call(reviewer, "list_editorial_actions");
+  assert.ok(actions.includes("review"));
+  assert.deepEqual(actions, await read(reviewer, "sanguine://editorial-actions"));
+  const status = await call(admin, "get_review_status", { id: entry.id });
+  assert.equal(status.status, "pending");
+  assert.deepEqual(status, await read(admin, `sanguine://entries/${entry.id}/reviews`));
   await call(admin, "approve_review", guard(first), "forbidden");
   assert.deepEqual(await read(reviewer, "sanguine://reviews"), [first]);
   assert.deepEqual(await call(reviewer, "list_reviews", { offset: 1, limit: 1 }), []);

@@ -1,3 +1,6 @@
+import { WorkflowPanel } from "./workflow-state"
+import { Discussions } from "./discussions"
+import { SchedulePanel } from "./schedule"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Link, useBlocker, useLocation, useNavigate, useParams, useSearchParams } from "react-router"
 import {
@@ -979,7 +982,7 @@ export function EntryFormPage({
   }
 
   function handleFormKeyDown(e: React.KeyboardEvent) {
-    if (!canEditForm || submitting || (e.target as Element).closest("dialog")) return
+    if (!canEditForm || submitting || (e.target as Element).closest("dialog, .workflow-panel")) return
     const key = e.key.toLowerCase()
     if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "z") {
       if (e.shiftKey) {
@@ -1083,7 +1086,7 @@ export function EntryFormPage({
 
     {mode === "edit" && entryDetail && !loading && !loadError && (
       <Publication key={`${entryDetail.id}:${entryDetail.version}`} entry={entryDetail} entries={entries}
-        permitted={!!caps?.actions.includes("publish")} dirty={isDirty} saving={submitting}
+        editable={editable} permitted={!!caps?.actions.includes("publish")} dirty={isDirty} saving={submitting}
         refresh={() => {
           setNotice("")
           handleReloadPermissions()
@@ -1093,6 +1096,18 @@ export function EntryFormPage({
           setNotice(message)
         }} />
     )}
+
+    {mode === "edit" && entryDetail && activeSchema && caps && !loading && !loadError && <>
+      <WorkflowPanel title="Discussions">
+        <Discussions key={entryDetail.draft_revision_id} api={entries.workflow} entry={entryDetail}
+          fields={activeSchema.fields} principal={user.principal_id}
+          moderate={caps.actions.includes("review") || caps.actions.includes("admin")} />
+      </WorkflowPanel>
+      <WorkflowPanel title="Schedule">
+        <SchedulePanel key={entryDetail.id + entryDetail.version} api={entries.workflow} entry={entryDetail}
+          permitted={caps.actions.includes("publish")} dirty={isDirty || submitting} />
+      </WorkflowPanel>
+    </>}
 
     <nav className="entries-breadcrumbs" aria-label="Entry breadcrumb">
       <ol>

@@ -187,3 +187,46 @@ pub fn decide_review(mut db: sanguine.storage.Connection, actor: sanguine.identi
         review
     }?
 }
+
+@derive(std.Json)
+pub struct ReviewStatus {
+    pub revision_id: str,
+    pub status: str,
+    pub stage_index: i64,
+    pub stage_count: i64,
+    pub stale_approval: bool,
+    pub change_reason: Option<str>,
+}
+
+/// Use the same assignment and draft as publication. Do not expose the policy
+/// directory or reviewer identities to draft readers. Only editors see feedback.
+pub fn review_status(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, entry_id: str) -> ReviewStatus
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let (entry, caps) = require_entry_permission_with_caps(mut db, actor, entry_id, "view_draft")?
+    let rows = db.query("""
+        SELECT coalesce(r.status,'unsubmitted'),coalesce(r.stage_index,0),json_array_length(p.stages),
+            EXISTS (SELECT 1 FROM review_requests old JOIN review_decisions d
+                ON d.space_id=old.space_id AND d.review_id=old.id AND d.decision='approve'
+                WHERE old.space_id=?1 AND old.entry_id=?2 AND old.status='invalidated' AND old.revision_id<>?3),
+            c.reason
+        FROM effective_reviews e JOIN review_policies p
+          ON p.space_id=e.space_id AND p.id=e.policy_id AND p.version=e.policy_version
+        LEFT JOIN review_requests r ON r.space_id=e.space_id AND r.entry_id=e.entry_id
+          AND r.assignment_id=e.assignment_id AND r.policy_id=e.policy_id AND r.policy_version=e.policy_version
+          AND r.revision_id=?3 AND r.status IN ('pending','approved','changes_requested')
+        LEFT JOIN review_decisions c ON c.space_id=r.space_id AND c.review_id=r.id
+          AND c.stage_index=r.stage_index AND c.decision='request_changes'
+        WHERE e.space_id=?1 AND e.entry_id=?2
+        """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(entry.draft_id.clone())])?
+    if rows.is_empty() {
+        return ReviewStatus { revision_id: entry.draft_id.clone(), status: "not_required", stage_index: 0,
+            stage_count: 0, stale_approval: false, change_reason: .None }
+    }
+    let row = rows[0]
+    let status = text(row[0])?
+    ReviewStatus {
+        revision_id: entry.draft_id.clone(), status: status.clone(), stage_index: integer(row[1])?,
+        stage_count: integer(row[2])?, stale_approval: status != "approved" && integer(row[3])? != 0,
+        change_reason: if caps.can_edit { optional(row[4])? } else { .None },
+    }
+}

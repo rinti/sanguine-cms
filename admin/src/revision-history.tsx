@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Link, useParams } from "react-router"
+import { Link, useParams, useSearchParams } from "react-router"
 import { ArrowLeft, RefreshCw } from "lucide-react"
 import { Heading } from "./components"
 import {
@@ -104,7 +104,11 @@ function HistoryPage({ principal, entries, policy, id }: HistoryProps & { id: st
   const [notice, setNotice] = useState("")
   const [from, setFrom] = useState("")
   const [to, setTo] = useState("")
-  const [selection, setSelection] = useState<Inspection>()
+  const [params] = useSearchParams()
+  const [selection, setSelection] = useState<Inspection | undefined>(() => {
+    const revision = params.get("revision")
+    return revision && /^[A-Za-z0-9_-]{1,128}$/.test(revision) ? { revision } : undefined
+  })
   const [restore, setRestore] = useState("")
   const [rejection, setRejection] = useState("")
   const alert = useRef<HTMLDivElement>(null)
