@@ -100,6 +100,7 @@ async function setup(t, { production = false } = {}) {
 
   return {
     page,
+    dbPath,
     origin,
     cli,
     spaceA,

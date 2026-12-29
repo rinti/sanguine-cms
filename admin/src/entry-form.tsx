@@ -23,6 +23,7 @@ import {
   type PathSegment,
 } from "./composer-state"
 import { ComposerProvider } from "./composition-editor"
+import { EditLock, useEditLease } from "./edit-lease"
 import {
   EntriesError,
   entryDisplayTitle,
@@ -78,7 +79,6 @@ interface SummaryErrorItem {
 
 interface ConflictState {
   staleVersion: number
-  message: string
   copyJson: string
   copied: boolean
   showCopyPanel: boolean
@@ -533,17 +533,23 @@ export function EntryFormPage({
 
   const isRootEntry = mode === "edit" && entryDetail !== null && entryDetail.parent_id === null
   const isArchived = mode === "edit" && entryDetail !== null && entryDetail.archived_at !== null
-  const canEditForm = mode === "create"
+  const editable = mode === "create"
     ? !permissionBlocked && activeSchema !== null
     : Boolean(caps?.can_edit) && !isArchived && activeSchema !== null
+  const leaseId = mode === "edit" && !loading && !loadError && !isArchived && entryDetail?.id === routeEntryId
+    ? routeEntryId ?? null : null
+  const lease = useEditLease(entries, leaseId, editable, version => {
+    if (entryDetail && version !== entryDetail.version) showConflict()
+  })
+  const canEditForm = editable && (mode === "create" || (!!leaseId && lease.lock?.kind === "held"))
 
   const currentSnapshot = useMemo(
     () => (activeSchema ? buildComparableSnapshot(activeSchema, title, slug, draft) : null),
     [activeSchema, title, slug, draft],
   )
   const isDirty = useMemo(
-    () => canEditForm && isSnapshotDirty(baseline, currentSnapshot),
-    [canEditForm, baseline, currentSnapshot],
+    () => editable && isSnapshotDirty(baseline, currentSnapshot),
+    [editable, baseline, currentSnapshot],
   )
 
   const isDirtyRef = useRef(isDirty)
@@ -786,9 +792,26 @@ export function EntryFormPage({
     requestAnimationFrame(() => errorSummaryRef.current?.focus())
   }
 
+  function showConflict() {
+    if (!entryDetail || !activeSchema) return
+    setConflict({
+      staleVersion: entryDetail.version,
+      copyJson: JSON.stringify({
+        title,
+        ...(entryDetail.parent_id !== null ? { slug } : {}),
+        content: serializeContentForSubmit(activeSchema, draft),
+      }, null, 2),
+      copied: false,
+      showCopyPanel: false,
+      resolving: false,
+    })
+    requestAnimationFrame(() => conflictRef.current?.focus())
+  }
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault()
-    if (submitting || !activeSchema || !canEditForm) return
+    if (submitting || conflict || !activeSchema || !canEditForm) return
+    if (mode === "edit" && !lease.canSave()) return
 
     setSubmitting(true)
     setFieldErrors({})
@@ -842,25 +865,11 @@ export function EntryFormPage({
       if (err instanceof DOMException && err.name === "AbortError") return
       setSubmitting(false)
 
+      if (entryDetail && (!(err instanceof EntriesError) || err.code === "lease_held" || err.status >= 500)) {
+        return lease.saveFailed(err)
+      }
       if (err instanceof EntriesError) {
-        if (err.status === 409 && err.code === "version_conflict" && entryDetail) {
-          // Preserve all user edits untouched!
-          const snapshotForCopy = JSON.stringify({
-            title,
-            ...(entryDetail.parent_id !== null ? { slug } : {}),
-            content,
-          }, null, 2)
-          setConflict({
-            staleVersion: entryDetail.version,
-            message: err.message,
-            copyJson: snapshotForCopy,
-            copied: false,
-            showCopyPanel: false,
-            resolving: false,
-          })
-          requestAnimationFrame(() => conflictRef.current?.focus())
-          return
-        }
+        if (entryDetail && err.code === "version_conflict") return showConflict()
         mapServerError(err)
       } else {
         setSummaryErrors([{
@@ -1031,7 +1040,7 @@ export function EntryFormPage({
             {entryDetail && (
               <span className="entry-form-meta-chip">Version {entryDetail.version}</span>
             )}
-            {canEditForm && (
+            {(canEditForm || isDirty) && (
               <span className={isDirty ? "form-dirty-badge dirty" : "form-dirty-badge clean"} role="status">
                 {isDirty ? "Unsaved changes" : "No unsaved changes"}
               </span>
@@ -1068,6 +1077,9 @@ export function EntryFormPage({
         </Link>
       </div>
     </div>
+
+    {leaseId && lease.lock && <EditLock lock={lease.lock} retry={lease.retry}
+      admin={!!caps?.actions.includes("admin")} editable={editable} />}
 
     {mode === "edit" && entryDetail && !loading && !loadError && (
       <Publication key={`${entryDetail.id}:${entryDetail.version}`} entry={entryDetail} entries={entries}
@@ -1179,7 +1191,7 @@ export function EntryFormPage({
               <button
                 type="button"
                 className="action"
-                disabled={conflict.resolving}
+                disabled={conflict.resolving || !canEditForm}
                 onClick={() => void handleConflictKeepEdits()}
               >
                 {conflict.resolving ? <><LoaderCircle className="spin" />Checking…</> : "Keep my edits on latest version"}
@@ -1410,7 +1422,7 @@ export function EntryFormPage({
 
           <div className="entry-form-actions">
             {canEditForm && (
-              <button type="submit" className="action" disabled={submitting}>
+              <button type="submit" className="action" disabled={submitting || !!conflict}>
                 {submitting
                   ? <><LoaderCircle className="spin" />{mode === "create" ? "Creating…" : "Saving…"}</>
                   : mode === "create"

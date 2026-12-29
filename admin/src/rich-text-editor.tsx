@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from "react"
+import { Fragment, useEffect, useMemo, useState } from "react"
 import {
   ArrowDown,
   ArrowUp,
@@ -800,6 +800,9 @@ export function RichTextFieldEditor({
   const overChars = charCount > maxChars
 
   const [entryPickerCallback, setEntryPickerCallback] = useState<((entry: EntrySummary) => void) | null>(null)
+  useEffect(() => {
+    if (readOnly) setEntryPickerCallback(null)
+  }, [readOnly])
 
   const referencedIds = useMemo(() => {
     const ids: string[] = []

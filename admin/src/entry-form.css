@@ -115,6 +115,22 @@
   color: #3f3538;
 }
 
+.edit-lock {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.edit-lock > p {
+  flex: 1 1 20rem;
+}
+
+.edit-lock svg {
+  width: 1em;
+  height: 1em;
+  vertical-align: middle;
+}
+
 /* Conflict banner */
 .entry-form-conflict {
   margin-top: 1rem;

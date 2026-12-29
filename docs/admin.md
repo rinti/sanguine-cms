@@ -162,8 +162,8 @@ Try the following as Alice in the disposable workspace.
    dirty state accurately (distinguishing `false`, `0`, `""` and unset), an
    in-app confirmation dialog guards route changes, and `beforeunload` guards
    browser unload or reload.
-5. Simulate a concurrent edit (for example via another tab or API call that
-   advances the Entry version) and choose **Save draft**. A `409` stale-version
+5. Simulate a concurrent edit with an API call using the same credential
+   to advance the Entry version. Choose **Save draft**. A `409` stale-version
    conflict banner appears without discarding your unsaved inputs, offering
    **Keep my edits on latest version**, **Reload latest server state**, and
    **Copy my edits (JSON)**.
@@ -192,6 +192,45 @@ Form permissions, value fidelity and round-trip preservation follow these rules:
   or letting the session expire immediately clears the schema ETag cache, drops
   in-memory draft state and scrubs `/admin/entries/new?parent=...` and
   `/admin/entries/:id/edit` back to `/admin/entries`.
+
+## Edit locks and recovery
+
+Opening `/admin/entries/:id/edit` with edit permission requests a
+[120-second lease](entries.md#edit-leases) for that Entry. The header shows
+the expiry in local time. The editor renews every 60 seconds while visible
+and checks the lock when you return to the tab. A hidden tab can lose its
+lock. Viewers can inspect lock status without claiming a lease. Archived
+Entries stay read-only. Publication and withdrawal retain their separate
+permission and revision checks.
+
+Use a distinct personal management credential for each browser session.
+Tabs sharing a credential share one lock and either tab can release it.
+To try a handoff in a disposable Space, give Remy **View drafts** and
+**Edit any**. Open a draft as Remy and change a paragraph without saving.
+Open the same draft as Alice in a second browser session.
+
+1. Alice sees a read-only form, Remy's name and the expiry. **Retry lock**
+   checks again after release or expiry. Only an administrator on the Entry
+   sees **Take over lock**. Confirming records the override and transfers the
+   lock to Alice. An administrator without edit permission can only clear it.
+2. Remy sees **Lock lost** on the next failed save or renewal. The same
+   warning appears on expiry or a dropped connection. Leave the tab open.
+   The form, Parts, undo history and unsaved-change warning stay in memory.
+   Reloading, leaving the editor or ending the session discards unsaved work.
+3. Save a change as Alice and leave the editor. As Remy, reconnect if needed
+   and choose **Retry lock**. On a successful retry, the editor compares
+   the current server version with the one loaded in the tab. If unchanged,
+   choose **Save draft**. The editor never resubmits automatically.
+4. If the version changed, saving stays disabled. Use **Copy my edits (JSON)**
+   to keep a copy. **Reload latest server state** discards local changes.
+   **Keep my edits on latest version** retains local editable values and
+   updates `expected_version`. Review before saving because this can replace
+   another editor's changes. Every save still checks the version on the server.
+
+Navigation away, **Sign out**, **Switch Space** and page exit attempt to
+release the current `lease_generation`. If the browser cannot send the
+release, the lock expires after the last successful renewal. A delayed
+release cannot clear a newer generation.
 
 ## Arrange nested content in the visual composer
 
@@ -424,7 +463,8 @@ and history fallback as development. Both servers are for local testing.
 For static hosting, mount the **contents** of `admin/dist/` at `/admin/`.
 Serve existing files there and fall back to `/admin/index.html` for
 admin page navigations. Route `/v1/` separately to Blood on the same origin,
-preserving Authorization, `GET`/`POST`/`PUT`/`PATCH` methods, streaming binary upload
+preserving Authorization, `GET`/`POST`/`PUT`/`PATCH`/`DELETE` methods, JSON
+request bodies including lease releases on `DELETE`, streaming binary upload
 bodies up to `SANGUINE_MAX_UPLOAD_BYTES`, JSON status codes and
 `Cache-Control: no-store`. Blood denies requests carrying an Origin header.
 Vite removes it only when the Host and Origin match its own `http://127.0.0.1`
@@ -446,7 +486,8 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
-They cover publication and withdrawal with live permission changes, concurrent
+They cover edit lock contention, takeover, renewal, expiry, offline recovery,
+release on exit, publication and withdrawal with live permission changes, concurrent
 sessions, blocked withdrawals, cross-page revision comparison, restore conflicts
 and live revision preservation. They also cover two Spaces, Entry explorer deep links, empty roots, lazy branch
 expansion, filtered unauthorized siblings, `Draft`/`Live`/`Live + Draft`/`Archived`

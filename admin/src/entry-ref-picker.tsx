@@ -382,6 +382,9 @@ export function EntryRefFieldEditor({
   const describedBy = [errorId, helpId, constraintId].filter((id): id is string => Boolean(id)).join(" ") || undefined
 
   const [pickerOpen, setPickerOpen] = useState(false)
+  useEffect(() => {
+    if (readOnly) setPickerOpen(false)
+  }, [readOnly])
   const triggerRef = useRef<HTMLButtonElement>(null)
 
   const singleId = !constraints.multiple && typeof value === "string" ? value : ""

@@ -55,7 +55,7 @@ export function managementRequest(
   signal: AbortSignal,
   path: string,
   body?: object,
-  method: "GET" | "POST" | "PUT" | "PATCH" = body ? "POST" : "GET",
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" = body ? "POST" : "GET",
   extraHeaders?: Record<string, string>,
 ) {
   const headers = new Headers({ Authorization: "Bearer " + token, Accept: "application/json" })
@@ -67,6 +67,7 @@ export function managementRequest(
   }
   return fetch("/v1/manage/" + path, {
     method,
+    keepalive: method === "DELETE",
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: "omit",

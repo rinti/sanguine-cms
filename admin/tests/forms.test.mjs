@@ -269,6 +269,7 @@ test("read-only and hidden fields, mid-flight 403 field_forbidden, viewer read-o
   await signIn(page, credAuthor.token)
   await heading(page, "Edit Policy Article")
 
+  await button(page, "Save draft").waitFor()
   assert.equal(await editorialStatusSelect.isDisabled(), false, "review grant must make Editorial Status editable")
   await editorialStatusSelect.selectOption("embargoed")
 
@@ -294,14 +295,17 @@ test("read-only and hidden fields, mid-flight 403 field_forbidden, viewer read-o
   await page.getByLabel("Reading Minutes", { exact: true }).fill("12")
   await page.locator("fieldset.form-record").getByLabel("Bio", { exact: true }).fill("Preserved local bio")
 
-  // Out-of-band Admin bumps version 2 -> version 3!
-  const bump3 = await apiJson(origin, credAdmin.token, `entries/${entry.id}/draft`, {
+  // Another tab sharing the holder credential still races on expected_version.
+  const authorContent = ({ title, category, featured, reading_minutes, author }) => ({
+    title, category, featured, reading_minutes, author: { name: author.name },
+  })
+  const bump3 = await apiJson(origin, credAuthor.token, `entries/${entry.id}/draft`, {
     method: "PUT",
     body: {
       expected_version: 2,
       title: "Policy Article",
       content: {
-        ...adminRead.data.content,
+        ...authorContent(adminRead.data.content),
         summary: "Server remote v3 summary",
         reading_minutes: 9,
       },
@@ -346,13 +350,13 @@ test("read-only and hidden fields, mid-flight 403 field_forbidden, viewer read-o
   assert.equal(v4.data.content.author.bio, "Preserved local bio")
 
   // Trigger a second 409 conflict and use Reload latest server state -> resets to latest server v5 cleanly!
-  const bump5 = await apiJson(origin, credAdmin.token, `entries/${entry.id}/draft`, {
+  const bump5 = await apiJson(origin, credAuthor.token, `entries/${entry.id}/draft`, {
     method: "PUT",
     body: {
       expected_version: 4,
       title: "Policy Article",
       content: {
-        ...v4.data.content,
+        ...authorContent(v4.data.content),
         summary: "Latest server winner v5",
       },
     },

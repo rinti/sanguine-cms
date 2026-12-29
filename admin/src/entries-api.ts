@@ -42,6 +42,15 @@ export interface EntryDetail extends EntrySummary {
   content: Record<string, unknown>
 }
 
+export type ActiveLease = {
+  active: true
+  holder_name: string
+  acquired_at_ms: number
+  expires_at_ms: number
+} & ({ held_by_me: true, lease_generation: string } | { held_by_me: false, lease_generation: null })
+
+export type LeaseStatus = ActiveLease | { active: false, held_by_me: false, lease_generation: null }
+
 export interface Revision {
   revision_id: string
   created_at: number
@@ -143,7 +152,7 @@ export class EntriesError extends Error {
   code: string
   path: string
 
-  constructor(status: number, code: string, path: string, message: string) {
+  constructor(status: number, code: string, path: string, message: string, readonly lease?: ActiveLease) {
     super(message)
     this.status = status
     this.code = code
@@ -151,12 +160,13 @@ export class EntriesError extends Error {
   }
 }
 
-async function parseErrorDetail(response: Response): Promise<{ code: string, path: string }> {
+async function parseErrorDetail(response: Response): Promise<{ code: string, path: string, lease?: ActiveLease }> {
   try {
     const body = await response.json()
     return {
       code: typeof body?.error?.code === "string" ? body.error.code : "",
       path: typeof body?.error?.path === "string" ? body.error.path : "",
+      lease: body?.lease,
     }
   } catch {
     return { code: "", path: "" }
@@ -165,6 +175,10 @@ async function parseErrorDetail(response: Response): Promise<{ code: string, pat
 
 function conflictMessage(code: string): string {
   switch (code) {
+    case "lease_held":
+      return "Another session holds an edit lock. Wait for release or expiry and try again."
+    case "stale_lease":
+      return "The lock expired or changed. Retry to check the current lock."
     case "version_conflict":
       return "Version conflict: this Entry changed elsewhere. Refresh to load the latest version."
     case "duplicate_slug":
@@ -198,7 +212,7 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
     combined.throwIfAborted()
     if (response.ok) return response.json()
 
-    const { code, path: errorPath } = await parseErrorDetail(response)
+    const { code, path: errorPath, lease } = await parseErrorDetail(response)
     switch (response.status) {
       case 401:
         unauthorized()
@@ -228,7 +242,7 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
           "This Entry is unavailable or you do not have access to it.",
         )
       case 409:
-        throw new EntriesError(409, code || "conflict", errorPath, conflictMessage(code))
+        throw new EntriesError(409, code || "conflict", errorPath, conflictMessage(code), lease)
       case 422:
         throw new EntriesError(
           422,
@@ -277,6 +291,27 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
 
   function getEntry(id: string, signal: AbortSignal): Promise<EntryDetail> {
     return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}`, signal)
+  }
+
+  const leasePath = (id: string) => `entries/${encodeURIComponent(id)}/lease`
+
+  function getLease(id: string, signal: AbortSignal) {
+    return requestJson<LeaseStatus>(leasePath(id), signal)
+  }
+
+  function claimLease(id: string, signal: AbortSignal, generation?: string) {
+    return requestJson<ActiveLease>(leasePath(id), signal, "POST", generation ? { lease_generation: generation } : {})
+  }
+
+  function overrideLease(id: string, signal: AbortSignal) {
+    return requestJson<LeaseStatus>(leasePath(id) + "/override", signal, "POST", {})
+  }
+
+  function releaseLease(id: string, generation: string) {
+    // Teardown aborts the session signal first. This bounded cleanup must survive
+    // pagehide and must never sign out a subsequent session on a late 401.
+    void managementRequest(token, AbortSignal.timeout(5000), leasePath(id),
+      { lease_generation: generation }, "DELETE").catch(() => {})
   }
 
   function createEntry(payload: CreateEntryPayload, signal: AbortSignal): Promise<EntryDetail> {
@@ -330,6 +365,10 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
     signal: session,
     listChildren,
     getEntry,
+    getLease,
+    claimLease,
+    overrideLease,
+    releaseLease,
     createEntry,
     saveDraft,
     moveEntry,
