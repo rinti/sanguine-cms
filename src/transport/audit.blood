@@ -1,0 +1,56 @@
+namespace sanguine.transport
+
+priv const AUDIT_LIST: u32 = 52
+
+priv struct AuditQuery {
+    filters: sanguine.entries.AuditFilters,
+    limit: i64,
+    cursor: Option<str>,
+}
+
+priv fn audit_number(value: str) -> i64 fails { Fault } {
+    for c in value.chars() {
+        if c < 48 || c > 57 { fail .BadRequest }
+    }
+    parse_i64_strict(value)?
+}
+
+priv fn valid_audit_action(value: str) -> bool {
+    if value.len() > 128 { return false }
+    let parts = value.split(".")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if (c < 97 || c > 122) && c != 95 { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_audit_query(raw: [u8]) -> AuditQuery fails { Fault } {
+    let filters = sanguine.entries.AuditFilters {}
+    let limit: i64 = 50
+    let cursor: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    for pair in parse_query_str(raw)? {
+        let (key, value) = pair
+        if value.is_empty() || !seen.insert(key.clone()) { fail .BadRequest }
+        match key {
+            "entry_id" | "actor_id" => {
+                if !sanguine.schema.valid_entry_id(value) { fail .BadRequest }
+                if key == "entry_id" { filters.entry_id = value.clone() } else { filters.actor_id = value.clone() }
+            },
+            "action" => {
+                if !valid_audit_action(value) { fail .BadRequest }
+                filters.action = value.clone()
+            },
+            "from_ms" => filters.from_ms = .Some(audit_number(value)?),
+            "to_ms" => filters.to_ms = .Some(audit_number(value)?),
+            "limit" => limit = audit_number(value)?,
+            "cursor" => cursor = .Some(value.clone()),
+            _ => fail .BadRequest,
+        }
+    }
+    AuditQuery { filters, limit, cursor }
+}

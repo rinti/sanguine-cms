@@ -283,8 +283,9 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 51);
+  assert.equal(toolsList.result.tools.length, 52);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
+  assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
   assert.equal(byName.get("sanguine_health").annotations.idempotentHint, true);
@@ -324,6 +325,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
       "sanguine://schemas",
       "sanguine://review-policies",
       "sanguine://reviews",
+      "sanguine://audit",
     ],
   );
 
@@ -1160,4 +1162,47 @@ test("schedule tools and resource follow worker outcomes and idempotent cancella
   const resource = await client.request("resources/read", { uri });
   assert.deepEqual(JSON.parse(resource.result.contents[0].text), history);
   assert.equal((await call(cancel, { id, schedule_id: expire.id })).status, "cancelled");
+});
+
+test("audit tool and resource restrict history and bind continuation filters", async (t) => {
+  const srv = await setupServer(t);
+  const connect = async (principal) => {
+    const { token } = srv.issue(principal);
+    const client = new StdioMcpClient(
+      { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: token }, [token],
+    );
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  };
+  const admin = await connect(srv.owner);
+  const editor = await connect(srv.editor);
+  const tool = "sanguine_list_audit_events";
+  assert.equal((await editor.callTool(tool, {})).payload.error.code, "forbidden");
+  assert.equal((await admin.callTool(tool, { limit: 101 })).payload.error.code, "invalid_arguments");
+  const create = async (slug) => (await admin.callTool("sanguine_create_entry", {
+    type_key: "index", title: slug, slug, content: { title: "private draft" },
+  })).payload;
+  const entry = await create("visible");
+  const hidden = await create("hidden");
+  const grant = await admin.callTool("sanguine_edit_grant", {
+    scope: { kind: "entry", id: entry.id }, version: 1, add: true,
+    value: { subject: "principal", id: srv.editor, action: "audit" },
+  });
+  assert.equal(grant.isError, false);
+  const query = { entry_id: entry.id, actor_id: srv.owner, from_ms: 0, to_ms: Date.now() + 10000 };
+  const history = (await editor.callTool(tool, query)).payload;
+  assert.deepEqual(history.items.map((row) => row.action).sort(), ["entry.create", "grant.add"]);
+  const resource = await editor.request("resources/read", { uri: "sanguine://audit" });
+  assert.deepEqual(JSON.parse(resource.result.contents[0].text), history);
+  assert.ok(!JSON.stringify(history).includes(hidden.id));
+  assert.ok(!JSON.stringify(history).includes("private draft"));
+  const first = (await editor.callTool(tool, { ...query, limit: 1 })).payload;
+  const cursor = first.next_cursor;
+  assert.ok(cursor);
+  const changed = await editor.callTool(tool, { ...query, action: "entry.create", cursor });
+  assert.equal(changed.payload.error.code, "bad_request");
+  const next = (await editor.callTool(tool, { ...query, cursor })).payload;
+  assert.deepEqual([...first.items, ...next.items], history.items);
+  assert.equal(next.next_cursor, null);
 });

@@ -359,9 +359,14 @@ priv fn entries_request(
     req: http.Request,
     request_id: str,
 ) -> http.Response
-    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError, sanguine.entries.Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
     match req.route_id {
+        AUDIT_LIST => {
+            let query = parse_audit_query(req.query()) catch { fault => fail EntryHttpError.Fault(fault, "") }
+            let page = sanguine.entries.audit_history(mut db, actor, query.filters, query.limit, query.cursor)?
+            http.Response.json(200, page).with_header("Cache-Control", "private, no-store")
+        },
         ENTRIES_LIST => {
             let q = parse_list_entries_query(req.query())?
             let page = sanguine.entries.list_entries_managed(mut db, actor, q)?
@@ -468,9 +473,9 @@ priv fn entries_api(
     req: http.Request,
     request_id: str,
 ) -> http.Response
-    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
-    let readonly = req.route_id == SCHEDULE_LIST || req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
+    let readonly = req.route_id == AUDIT_LIST || req.route_id == SCHEDULE_LIST || req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
         req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
         req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }

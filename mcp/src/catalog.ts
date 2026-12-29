@@ -1284,6 +1284,28 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
   {
+    name: "sanguine_list_audit_events",
+    description: "List visible audit summaries newest first. Pass next_cursor as cursor with the same filters to continue.",
+    operationId: "listAuditEvents",
+    method: "GET",
+    path: "/v1/manage/audit",
+    auth: "manage",
+    queryParams: ["entry_id", "actor_id", "action", "from_ms", "to_ms", "limit", "cursor"],
+    inputSchema: {
+      type: "object", required: [], additionalProperties: false,
+      properties: {
+        entry_id: ENTRY_ID,
+        actor_id: { type: "string", minLength: 1, maxLength: 128, description: "Principal ID or local." },
+        action: { type: "string", minLength: 1, maxLength: 128, description: "Exact event action such as entry.publish." },
+        from_ms: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Inclusive UTC Unix milliseconds." },
+        to_ms: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "Inclusive UTC Unix milliseconds." },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        cursor: { type: "string", minLength: 1, maxLength: 512 },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_list_entry_schedules",
     description: "List schedule history in run order with view_draft.",
     operationId: "listEntrySchedules",
@@ -1469,6 +1491,12 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     uri: "sanguine://reviews",
     name: "Pending reviews",
     description: "First page of pending reviews assigned to this reviewer.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "sanguine://audit",
+    name: "Audit history",
+    description: "First page of audit events within current grants.",
     mimeType: "application/json",
   },
 ];

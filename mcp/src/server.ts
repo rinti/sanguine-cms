@@ -518,6 +518,9 @@ export class McpServer {
       case "sanguine://review-policies":
         return this.#readApiResource(id, uri, "/v1/manage/review-policies", "manage");
 
+      case "sanguine://audit":
+        return this.#readApiResource(id, uri, "/v1/manage/audit", "manage");
+
       case "sanguine://reviews":
         return this.#readApiResource(id, uri, "/v1/manage/reviews", "manage");
 

@@ -13,10 +13,12 @@ use the same primary key, `(space_id, event_id)`. Foreign keys require both
 rows at commit. Failure of either write rolls back the mutation. SQLite
 rejects updates, deletes and replacements of audit records. Keep the
 database private and back up both tables together. There is no automatic
-pruning or audit HTTP route.
+pruning. The management API provides read-only history.
 
 | Actions | Target and context |
 | --- | --- |
+| `entry.archive`, `entry.visibility_changed` | Affected Entry and working revision. Soft archive retains its policy scope and history. |
+| `folder.create`, `asset.create`, `asset.update`, `asset.move`, `asset.archive` | Folder or asset ID. Folder creation records the parent or Space. Asset changes record the folder and moves record both folders. |
 | `schedule.create`, `schedule.cancelled`, `schedule.executed`, `schedule.skipped`, `schedule.failed` | Schedule ID, Entry scope, target revision and actor. Join `entry_schedules` by Space and target ID for timing and outcome. The creation event ID is the schedule ID. |
 | `entry.publish`, `entry.withdraw` | Entry and exact revision. For [scheduled changes](workflows.md#run-due-schedules), the schedule ID correlates the transition and outcome as their request ID. |
 | `review_policy.create`, `review_policy.update`, `review_policy.assign`, `review_policy.unassign` | Policy ID, acting administrator and target scope. |
@@ -41,6 +43,58 @@ For new domain operations call `tx.record(space, event)?` inside the owning
 `db.transaction`. Pass trusted IDs and controlled action names. Only review decisions accept a bounded reason. Use the
 existing event when composing a command from a writer that already records
 it. Raw SQL changes outside the domain writers bypass this instrumentation.
+
+## Read audit history
+
+Call `GET /v1/manage/audit` without a body using a `manage` bearer credential.
+The reader uses existing ledger rows and needs no additional migration or
+backfill. `HEAD` returns the same status and headers without a body. Other
+methods return `405`. Missing or inactive credentials return `401`. Identity-only
+credentials and callers without any applicable `audit` grant receive `403`.
+
+[Current grants](policy.md) apply on every page, including group membership.
+Space-wide `audit` or Space `admin` covers the Space, Entries and media.
+An Entry `audit` grant covers that Entry and its current descendants, including
+soft-archived targets. Narrow `admin`, `view_draft` and `media` grants alone
+give no audit access. The query checks each event's recorded scope before
+pagination. Moves and reorders also require both recorded parents to exist
+and be visible. Missing scopes, inaccessible targets and foreign Spaces
+contribute no IDs, counts or continuation hints.
+
+All parameters are optional. Combine them to narrow the results.
+
+| Parameter | Meaning |
+| --- | --- |
+| `entry_id` | Exact Entry scope, including reviews, schedules and policy changes at that Entry. Excludes descendants. |
+| `actor_id` | Exact principal ID or `local` for CLI administration. Both ID filters accept 1–128 printable ASCII characters without spaces. |
+| `action` | Exact action such as `entry.save`. Use two lowercase words separated by a dot. Underscores are allowed. Maximum 128 characters. |
+| `from_ms`, `to_ms` | Inclusive UTC Unix millisecond bounds. Use nonnegative decimal integers within signed 64-bit range. |
+| `limit` | Page size from 1 through 100, default 50. |
+| `cursor` | Opaque `next_cursor` from the preceding response. Keep the same principal, Space and filters. Page size can change. |
+
+For example, `GET /v1/manage/audit?actor_id=local&limit=1` returns at most
+one local action. Send the next request with the same parameters and append
+`&cursor=` followed by the URL-encoded `next_cursor`. Stop at `null`.
+The [response](openapi.json) contains `items`, `limit` and `next_cursor`.
+Malformed, empty, unknown or repeated parameters, reversed bounds and invalid
+or mismatched cursors return `400`. A valid filter with no visible matches
+returns an empty `items` array.
+
+Results descend by `created_at_ms` then `event_id`. Each page starts strictly
+below the last returned pair. Newer inserts appear on refresh. Each request
+uses a fresh read snapshot, so newly visible rows below the boundary may
+appear on later pages. A cursor checksum detects mismatches. Authorization
+always uses live policy.
+
+Each item reports the event ID, time, `correlation_id` from the ledger's
+`request_id`, action, outcome, target kind and ID. `secondary_target_id`
+is the destination parent on moves and reorders. It and `revision_id` are
+null when inapplicable. The outcome is `success` for committed changes,
+`skipped` for `schedule.skipped` and `failed` for `schedule.failed`. The
+`actor` contains only `principal_id`, `kind` and `name` from the same Space.
+System actors such as `local` use kind `system` and their ID as the name.
+Responses exclude credentials, digests, lease generations, draft content,
+review reasons and discussion text.
 
 ## Run a worker
 
@@ -107,6 +161,7 @@ Run the following against temporary databases. The HTTP tests bind to
 loopback. The Blood tests use a test clock for expiry and retry boundaries.
 
 ```sh
-blood test src/jobs/outbox_tests.blood src/domain/entries_tests.blood src/storage/migrations_tests.blood
+blood test src/domain/audit_tests.blood src/jobs/outbox_tests.blood src/domain/entries_tests.blood src/storage/migrations_tests.blood
 python3 -B tests/test_events.py -v
+python3 -B tests/test_audit_api.py
 ```

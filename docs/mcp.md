@@ -136,6 +136,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_approve_review` | `approveReview` | `POST /v1/manage/reviews/{review_id}/approve` | `false` | `true` | `false` | Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate. |
 | `sanguine_request_review_changes` | `requestReviewChanges` | `POST /v1/manage/reviews/{review_id}/request-changes` | `false` | `true` | `false` | Require a new draft as a current stage reviewer with review permission. |
 | `sanguine_cancel_review` | `cancelReview` | `POST /v1/manage/reviews/{review_id}/cancel` | `false` | `true` | `false` | Cancel the pending request as a current stage reviewer with review permission. |
+| `sanguine_list_audit_events` | `listAuditEvents` | `GET /v1/manage/audit` | `true` | `false` | `true` | Read summaries within current audit grants, newest first. |
 | `sanguine_list_entry_schedules` | `listEntrySchedules` | `GET /v1/manage/entries/{id}/schedules` | `true` | `false` | `true` | List schedule history with `view_draft`, `limit` and `offset`. |
 | `sanguine_create_entry_schedules` | `createEntrySchedules` | `POST /v1/manage/entries/{id}/schedules` | `false` | `true` | `false` | Schedule publication, expiry or both with `view_draft` and `publish`. |
 | `sanguine_cancel_entry_schedule` | `cancelEntrySchedule` | `DELETE /v1/manage/entries/{id}/schedules/{schedule_id}` | `false` | `true` | `true` | Cancel a pending schedule with `view_draft` and `publish`. |
@@ -143,6 +144,17 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
+
+### Read scoped audit history
+
+Use `sanguine_list_audit_events` with a `manage` credential and scoped
+`audit` permission. Filter by `entry_id`, `actor_id`, `action`, `from_ms`
+and `to_ms`. Both UTC millisecond bounds are inclusive. MCP accepts
+nonnegative JavaScript safe integers. Set `limit` to 1–100 (default 50).
+Pass `next_cursor` as `cursor` with the same filters and principal until
+it is null. A filter mismatch returns `bad_request`. Each page rechecks
+permissions including both recorded parents for moves. See
+[audit history](events.md#read-audit-history) for scope and field details.
 
 ### Review a draft
 
@@ -227,6 +239,7 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
 | `sanguine://review-policies` | `GET /v1/manage/review-policies` | `SANGUINE_API_TOKEN` | Space admin policy directory and assignments. |
 | `sanguine://reviews` | `GET /v1/manage/reviews` | `SANGUINE_API_TOKEN` | First 50 pending requests for the current reviewer. |
+| `sanguine://audit` | `GET /v1/manage/audit` | `SANGUINE_API_TOKEN` | First 50 visible audit summaries. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
 Use `resources/templates/list` to discover five read-only templates for
@@ -305,6 +318,7 @@ const requests = [
   { jsonrpc: "2.0", method: "notifications/initialized" },
   { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "sanguine_health", arguments: {} } },
   { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "sanguine_current_spaces", arguments: {} } },
+  { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "sanguine_list_audit_events", arguments: { action: "space.create" } } },
 ];
 for (const msg of requests) mcp.stdin.write(JSON.stringify(msg) + "\n");
 mcp.stdin.end();

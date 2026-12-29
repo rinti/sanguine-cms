@@ -1,0 +1,42 @@
+namespace sanguine.entries
+
+test "audit cursor walks tied events once and is bound to the caller and normalized filters" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let (_, root_id, admin, editor, _) = setup_manage_space(mut db)?
+        let filters = AuditFilters {}
+        assert (try {
+            let _ = audit_history(mut db, editor, filters, 1, .None)?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+        let _ = grant_entry(mut db, admin, root_id, editor.principal_id, "audit", 1)?
+        let all = audit_history(mut db, admin, filters, 100, .None)?
+        assert all.items.len() == 6 && all.next_cursor.is_none()
+        let first = audit_history(mut db, admin, filters, 1, .None)?
+        assert first.items[0].event_id == all.items[0].event_id
+        let changed = AuditFilters { from_ms: .Some(0) }
+        assert (try {
+            let _ = audit_history(mut db, admin, changed, 1, first.next_cursor)?
+            false
+        } catch { Error.InvalidQuery => true, _ => ? })
+        assert (try {
+            let _ = audit_history(mut db, editor, filters, 1, first.next_cursor)?
+            false
+        } catch { Error.InvalidQuery => true, _ => ? })
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        let _ = sanguine.identity.provision(mut db, admin.space_id, "user", "Later")?
+        let cursor = first.next_cursor.clone()
+        for i in 1..all.items.len() {
+            assert cursor.is_some()
+            let page = audit_history(mut db, admin, filters, 1, cursor)?
+            assert page.items.len() == 1
+            assert page.items[0].event_id == all.items[i].event_id
+            assert page.items[0].created_at_ms == first.items[0].created_at_ms
+            cursor = page.next_cursor
+        }
+        assert cursor.is_none()
+        let branch = audit_history(mut db, editor, filters, 100, .None)?
+        assert branch.items.len() == 2 && branch.next_cursor.is_none()
+    }
+}

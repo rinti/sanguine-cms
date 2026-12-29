@@ -142,7 +142,7 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         FOLDERS_LIST | FOLDERS_CREATE | ASSETS_LIST | ASSETS_UPLOAD | ASSET_GET | ASSET_PATCH | ASSET_ARCHIVE | ASSET_CONTENT | ASSET_VARIANTS | ASSET_VARIANT => {
             media_api(path, media_dir, max_upload_bytes, actor, req, variants, request_id) catch { fault => problem(fault) }
         },
-        ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE | ENTRY_PUBLISH | ENTRY_WITHDRAW |
+        AUDIT_LIST | ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE | ENTRY_PUBLISH | ENTRY_WITHDRAW |
         SCHEDULE_LIST | SCHEDULE_CREATE | SCHEDULE_CANCEL |
         REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
         REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL |
@@ -174,6 +174,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
         builder.add(.Get, "/v1/manage/me", ME)?
+        builder.add(.Get, "/v1/manage/audit", AUDIT_LIST)?
         builder.add(.Get, "/v1/manage/spaces", SPACES)?
         builder.add(.Post, "/v1/manage/policy/directory", DIRECTORY)?
         builder.add(.Post, "/v1/manage/policy/capabilities", CAPABILITIES)?
@@ -237,7 +238,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         if req.route_id != ASSETS_UPLOAD && body.len() > 0 {
             if !json_type(req.header("Content-Type") ?? "") { return problem(.UnsupportedMedia) }
             validate_json(body) catch { fault => return problem(fault) }
-            if req.route_id == HEALTH || req.route_id == ME || req.route_id == SPACES ||
+            if req.route_id == HEALTH || req.route_id == AUDIT_LIST || req.route_id == ME || req.route_id == SPACES ||
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||

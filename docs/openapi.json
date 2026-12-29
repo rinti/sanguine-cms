@@ -3,6 +3,52 @@
   "info": {"title": "Sanguine HTTP API", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8080"}],
   "paths": {
+    "/v1/manage/audit": {
+      "get": {
+        "operationId": "listAuditEvents",
+        "summary": "List audit summaries within current audit grants",
+        "description": "Checks recorded scopes, including both parents for moves, before paging by created_at_ms and event_id descending. Invalid bounds, duplicate or unknown parameters and mismatched cursors return 400.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "query", "name": "entry_id", "description": "Exact Entry scope, including reviews and schedules", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+          {"in": "query", "name": "actor_id", "description": "Principal ID or local", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+          {"in": "query", "name": "action", "schema": {"type": "string", "pattern": "^[a-z_]+[.][a-z_]+$", "maxLength": 128}},
+          {"in": "query", "name": "from_ms", "description": "Inclusive UTC Unix milliseconds", "schema": {"type": "integer", "format": "int64", "minimum": 0}},
+          {"in": "query", "name": "to_ms", "description": "Inclusive UTC Unix milliseconds at or after from_ms", "schema": {"type": "integer", "format": "int64", "minimum": 0}},
+          {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"in": "query", "name": "cursor", "description": "Prior next_cursor for this principal, Space and filter set", "schema": {"type": "string", "minLength": 1, "maxLength": 512}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Visible events only, with no total count",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuditPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "405": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listAuditEventsHeaders",
+        "summary": "Return the audit status and headers without a body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "query", "name": "entry_id", "description": "Exact Entry scope, including reviews and schedules", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+          {"in": "query", "name": "actor_id", "description": "Principal ID or local", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+          {"in": "query", "name": "action", "schema": {"type": "string", "pattern": "^[a-z_]+[.][a-z_]+$", "maxLength": 128}},
+          {"in": "query", "name": "from_ms", "description": "Inclusive UTC Unix milliseconds", "schema": {"type": "integer", "format": "int64", "minimum": 0}},
+          {"in": "query", "name": "to_ms", "description": "Inclusive UTC Unix milliseconds at or after from_ms", "schema": {"type": "integer", "format": "int64", "minimum": 0}},
+          {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"in": "query", "name": "cursor", "description": "Prior next_cursor for this principal, Space and filter set", "schema": {"type": "string", "minLength": 1, "maxLength": 512}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      }
+    },
     "/v1/manage/me": {
       "get": {
         "operationId": "currentIdentity",
@@ -1834,6 +1880,39 @@
           "restored_from_revision_id": {"type": ["string", "null"]},
           "is_draft": {"type": "boolean"},
           "is_published": {"type": "boolean"}
+        }
+      },
+      "AuditPage": {
+        "type": "object", "additionalProperties": false,
+        "required": ["items", "limit", "next_cursor"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/AuditSummary"}},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "next_cursor": {"type": ["string", "null"], "maxLength": 512}
+        }
+      },
+      "AuditSummary": {
+        "type": "object", "additionalProperties": false,
+        "required": ["event_id", "created_at_ms", "correlation_id", "action", "outcome", "target_kind", "target_id", "secondary_target_id", "revision_id", "actor"],
+        "properties": {
+          "event_id": {"type": "string"},
+          "created_at_ms": {"type": "integer", "format": "int64"},
+          "correlation_id": {"type": "string", "description": "Ledger request_id"},
+          "action": {"type": "string"},
+          "outcome": {"type": "string", "enum": ["success", "failed", "skipped"]},
+          "target_kind": {"type": "string"},
+          "target_id": {"type": "string"},
+          "secondary_target_id": {"type": ["string", "null"], "description": "Destination parent for moves and reorders"},
+          "revision_id": {"type": ["string", "null"]},
+          "actor": {
+            "type": "object", "additionalProperties": false,
+            "required": ["principal_id", "kind", "name"],
+            "properties": {
+              "principal_id": {"type": "string"},
+              "kind": {"type": "string", "enum": ["user", "service", "system"]},
+              "name": {"type": "string"}
+            }
+          }
         }
       },
       "RevisionPage": {

@@ -1,0 +1,155 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+pub struct AuditFilters {
+    pub entry_id: str = "",
+    pub actor_id: str = "",
+    pub action: str = "",
+    pub from_ms: Option<i64> = .None,
+    pub to_ms: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct AuditActor {
+    pub principal_id: str,
+    pub kind: str,
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct AuditSummary {
+    pub event_id: str,
+    pub created_at_ms: i64,
+    pub correlation_id: str,
+    pub action: str,
+    pub outcome: str,
+    pub target_kind: str,
+    pub target_id: str,
+    pub secondary_target_id: Option<str>,
+    pub revision_id: Option<str>,
+    pub actor: AuditActor,
+}
+
+@derive(std.Json)
+pub struct AuditPage {
+    pub items: Vec<AuditSummary>,
+    pub limit: i64,
+    pub next_cursor: Option<str>,
+}
+
+@derive(std.Json)
+priv struct AuditBoundary {
+    time: i64,
+    id: str,
+}
+
+// A checksum catches filter changes and malformed continuations. The boundary
+// never grants access or asks the database whether a supplied event exists.
+priv fn audit_cursor(actor: sanguine.identity.Identity, filters: AuditFilters, key: AuditBoundary) -> str
+    needs { sanguine.identity.Digest } fails { sanguine.storage.Error } {
+    let payload = std.json.encode(key)
+    let material = "audit-v1\n${actor.space_id}\n${actor.principal_id}\n${std.json.encode(filters)}\n$payload"
+    let bytes = Vec.filled<u8>(32, 0)
+    let dst = bytes.items.slice_mut(0, 32)
+    if sanguine.identity.Digest.sha256(material, mut dst) != 1 { fail .InvalidValue }
+    "${std.enc.base64_str(payload, .UrlNoPad)}.${std.enc.base64_str(bytes, .UrlNoPad)}"
+}
+
+priv fn audit_boundary(actor: sanguine.identity.Identity, filters: AuditFilters, cursor: str) -> AuditBoundary
+    needs { sanguine.identity.Digest } fails { Error, sanguine.storage.Error } {
+    if cursor.len() > 512 { fail .InvalidQuery }
+    let parts = cursor.split(".")
+    if parts.len() != 2 { fail .InvalidQuery }
+    let raw = std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => fail .InvalidQuery }
+    let payload = std.text.from_utf8(raw) catch { _ => fail .InvalidQuery }
+    let key = std.json.decode<AuditBoundary>(payload) catch { _ => fail .InvalidQuery }
+    if audit_cursor(actor, filters, key)? != cursor { fail .InvalidQuery }
+    key
+}
+
+// Folder audit is available only through Space-wide audit. A branch grant
+// follows current descendants, including archived Entries retained in policy_nodes.
+priv fn audit_scopes(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity) -> str
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    let caps = sanguine.policy.effective(mut db, actor.space_id, actor.principal_id,
+        sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+    if caps.actions.contains("audit") {
+        return "SELECT kind,id FROM policy_nodes WHERE space_id=?1"
+    }
+    let actions = sanguine.policy.space_editorial_actions(mut db, actor.space_id, actor.principal_id)?
+    if !actions.contains("audit") { fail .Forbidden }
+    """
+    SELECT 'entry',e.id FROM principal_grants g
+    JOIN entries e ON e.space_id=g.space_id AND e.id=g.target
+    WHERE g.space_id=?1 AND g.principal_id=?2 AND g.kind='entry' AND g.action='audit'
+    UNION
+    SELECT 'entry',e.id FROM visible v JOIN entries e ON e.space_id=?1 AND e.parent_id=v.id
+    """
+}
+
+/// Run in the authenticated read snapshot. Only the permitted projection
+/// reaches Blood, including the one visible lookahead row.
+pub fn audit_history(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    filters: AuditFilters, limit: i64, cursor: Option<str>) -> AuditPage
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest } fails { Error, sanguine.storage.Error } {
+    let scopes = audit_scopes(mut db, actor)?
+    let start = filters.from_ms ?? 0
+    let end = filters.to_ms ?? std.i64.MAX
+    if limit < 1 || limit > 100 || start < 0 || start > end { fail .InvalidQuery }
+    let params: Vec<sanguine.storage.Value> = [
+        .Text(actor.space_id.clone()), .Text(actor.principal_id.clone()),
+        .Text(filters.entry_id.clone()), .Text(filters.actor_id.clone()), .Text(filters.action.clone()),
+        .Integer(start), .Integer(end), .Integer(limit + 1),
+    ]
+    let boundary = ""
+    if cursor is .Some(token) {
+        let key = audit_boundary(actor, filters, token)?
+        boundary = "AND (a.occurred_ms,a.event_id) < (?9,?10)"
+        params.push(.Integer(key.time))
+        params.push(.Text(key.id.clone()))
+    }
+    let rows = db.query("""
+        WITH RECURSIVE visible(kind,id) AS ($scopes)
+        SELECT a.event_id,a.occurred_ms,a.request_id,a.action,a.target_kind,a.target_id,
+               CASE WHEN a.action IN ('entry.move','entry.reorder','asset.move') THEN a.destination_parent_id END,
+               a.revision_id,a.actor_id,coalesce(p.kind,'system'),coalesce(p.name,a.actor_id)
+        FROM audit_events a
+        LEFT JOIN principals p ON p.space_id=a.space_id AND p.id=a.actor_id
+        WHERE a.space_id=?1 AND a.occurred_ms BETWEEN ?6 AND ?7 $boundary
+          AND (?3='' OR (a.scope_kind='entry' AND a.scope_id=?3))
+          AND (?4='' OR a.actor_id=?4) AND (?5='' OR a.action=?5)
+          AND (a.scope_kind,a.scope_id) IN visible
+          AND (a.target_kind!='entry' OR (a.scope_kind='entry' AND a.scope_id=a.target_id))
+          AND (a.action NOT IN ('entry.move','entry.reorder','asset.move') OR (
+              ((a.action IN ('entry.move','entry.reorder') AND a.scope_kind='entry' AND a.target_kind='entry')
+                OR (a.action='asset.move' AND a.scope_kind='folder' AND a.target_kind='asset'))
+              AND (a.scope_kind,a.source_parent_id) IN visible
+              AND (a.scope_kind,a.destination_parent_id) IN visible))
+        ORDER BY a.occurred_ms DESC,a.event_id DESC LIMIT ?8
+        """, params)?
+    let items: Vec<AuditSummary> = []
+    let next_cursor: Option<str> = .None
+    for row in rows {
+        if items.len() == limit.to_u64() {
+            let last = items[items.len() - 1]
+            next_cursor = .Some(audit_cursor(actor, filters, AuditBoundary {
+                time: last.created_at_ms, id: last.event_id.clone(),
+            })?)
+            break
+        }
+        let action = text(row[3])?
+        let outcome = match action {
+            "schedule.failed" => "failed",
+            "schedule.skipped" => "skipped",
+            _ => "success",
+        }
+        items.push(AuditSummary {
+            event_id: text(row[0])?, created_at_ms: integer(row[1])?, correlation_id: text(row[2])?,
+            action, outcome, target_kind: text(row[4])?, target_id: text(row[5])?,
+            secondary_target_id: optional(row[6])?, revision_id: optional(row[7])?,
+            actor: AuditActor { principal_id: text(row[8])?, kind: text(row[9])?, name: text(row[10])? },
+        })
+    }
+    AuditPage { items, limit, next_cursor }
+}
