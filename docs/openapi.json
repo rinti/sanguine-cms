@@ -3,6 +3,42 @@
   "info": {"title": "Sanguine HTTP API", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8080"}],
   "paths": {
+    "/v1/delivery/entries/{id}": {
+      "parameters": [
+        {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+      ],
+      "get": {
+        "operationId": "getPublishedEntry",
+        "summary": "Read the current public revision in the delivery service's Space",
+        "description": "Accepts no body or query parameters. Checks the published pointer, ancestor visibility and field policy in one snapshot. Management credentials cannot access this operation.",
+        "security": [{"deliveryBearer": []}],
+        "responses": {
+          "200": {
+            "description": "Published JSON with public fields only",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntry"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {
+            "description": "Missing, foreign, draft-only, withdrawn, archived or restricted Entry, including a hidden ancestor",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}, "example": {"error": {"code": "not_found", "path": ""}}}}
+          },
+          "405": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getPublishedEntryHeaders",
+        "summary": "Check the published Entry with the same access and visibility rules as GET",
+        "security": [{"deliveryBearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      }
+    },
     "/v1/manage/audit": {
       "get": {
         "operationId": "listAuditEvents",
@@ -1696,6 +1732,7 @@
   },
   "components": {
     "securitySchemes": {
+      "deliveryBearer": {"type": "http", "scheme": "bearer", "bearerFormat": "opaque", "description": "Service principal credential with delivery scope bound to one Space."},
       "bearer": {"type": "http", "scheme": "bearer", "bearerFormat": "opaque"}
     },
     "headers": {
@@ -1723,6 +1760,23 @@
       }
     },
     "schemas": {
+      "PublicEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "type": {"type": "string", "description": "Registered content type key"},
+          "schema_version": {"type": "integer", "minimum": 1},
+          "slug": {"type": "string"},
+          "path": {"type": ["string", "null"], "description": "Reserved public path, null for reusable Entries"},
+          "title": {"type": "string"},
+          "published_at_ms": {"type": "integer", "format": "int64", "description": "UTC Unix milliseconds of this publication"},
+          "revision_id": {"type": "string"},
+          "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references"}
+        }
+      },
       "Identity": {
         "type": "object",
         "required": ["space_id", "principal_id", "kind", "name", "credential_id", "scope", "expires_ms"],

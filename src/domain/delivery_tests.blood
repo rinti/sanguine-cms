@@ -1,0 +1,72 @@
+namespace sanguine.entries
+
+priv fn delivery_missing(mut db: sanguine.storage.Connection, reg: sanguine.schema.Registry, key: Key) -> bool
+    needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.storage.Error, sanguine.schema.ValidationError, std.json.Bad } {
+    let _ = published_json(mut db, reg, key) catch { Error.Missing => return true, _ => ? }
+    false
+}
+
+test "delivery writes only public data from the published revision and its pin time" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "page", slug: "first", title: "First",
+            content: r#"{"title":"Public","body":[{"id":"h","kind":"heading","value":{"level":2,"text":"Welcome"}},{"id":"tip","kind":"callout","value":{"tone":"info","text":"Hello","review_note":"private","internal_note":"hidden"}}]}"#,
+        })?
+        let key = Key { space_id: space.clone(), id: item.id.clone() }
+        assert delivery_missing(mut db, reg, key)?
+        std.sys.Clock.TestControl.advance(std.time.millis(123))
+        let live = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?
+        std.sys.Clock.TestControl.advance(std.time.millis(456))
+        let draft = save_draft_managed(mut db, reg, admin, item.id, SaveDraftInput {
+            expected_version: live.version, slug: .Some("new"), title: .Some("New"),
+            content: r#"{"title":"Draft","body":[{"id":"p","kind":"heading","value":{"level":2,"text":"Draft"}}]}"#,
+        })?
+        let body = db.snapshot { mut tx => published_json(mut tx, reg, key)? }?
+        let content = r#"{"title":"Public","body":[{"id":"h","kind":"heading","value":{"level":2,"text":"Welcome"}},{"id":"tip","kind":"callout","value":{"tone":"info","text":"Hello"}}]}"#
+        assert body == "{\"id\":\"${item.id}\",\"space_id\":\"$space\",\"type\":\"page\",\"schema_version\":1,\"slug\":\"first\",\"path\":\"/first\",\"title\":\"First\",\"published_at_ms\":123,\"revision_id\":\"${item.draft_revision_id}\",\"content\":$content}"
+        for missing in [Key { space_id: "other", id: item.id.clone() }, Key { space_id: space.clone(), id: "absent" }] {
+            assert delivery_missing(mut db, reg, missing)?
+        }
+        let hidden = set_restricted(mut db, key, draft.version, true)?
+        assert delivery_missing(mut db, reg, key)?
+        let visible = set_restricted(mut db, key, hidden.version, false)?
+        let off = change_publication(mut db, reg, admin, item.id, .Withdraw, visible.version, item.draft_revision_id)?
+        assert delivery_missing(mut db, reg, key)?
+        let _ = archive(mut db, key, off.version)?
+        assert delivery_missing(mut db, reg, key)?
+    }
+}
+
+test "delivery keeps one snapshot across a concurrent ancestor restriction" {
+    provide { std.sys.Host, sanguine.storage.SQLite, sanguine.identity.Digest } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("delivery.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+        let _ = db.query("PRAGMA journal_mode=WAL", [])?
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let parent = root(mut db, space)?
+        let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "index", title: "Index", content: "{}",
+        })?
+        let key = Key { space_id: space.clone(), id: item.id.clone() }
+        let _ = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?
+        let reader = sanguine.storage.Connection.open(path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move reader)
+        let pinned = reader.snapshot { mut tx =>
+            let _ = read(mut tx, key)?
+            let _ = set_restricted(mut db, parent, 1, true)?
+            read_published(mut tx, reg, key)?
+        }?
+        assert pinned.revision_id == item.draft_revision_id
+        assert delivery_missing(mut reader, reg, key)?
+    }
+}

@@ -1,0 +1,46 @@
+{
+  "id": "guide",
+  "space_id": "library",
+  "type": "linked_article",
+  "schema_version": 2,
+  "slug": "guide",
+  "path": "/guide",
+  "title": "Field guide",
+  "published_at_ms": 1735689600000,
+  "revision_id": "edition1",
+  "content": {
+    "title": "Field guide",
+    "sections": [
+      {
+        "id": "resources",
+        "kind": "group",
+        "value": {
+          "heading": "Resources",
+          "items": [
+            {
+              "id": "zebra",
+              "kind": "ref_card",
+              "value": {
+                "entry": "atlas",
+                "summary": {
+                  "version": 1,
+                  "blocks": [
+                    {
+                      "type": "paragraph",
+                      "children": [
+                        {"type": "text", "text": "Öland ", "marks": ["strong"]},
+                        {"type": "entry_link", "target_id": "atlas", "children": [{"type": "text", "text": "map"}]}
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            {"id": "alpine", "kind": "ref_card", "value": {"entry": "atlas"}}
+          ]
+        }
+      },
+      {"id": "appendix", "kind": "ref_card", "value": {"entry": "atlas"}}
+    ]
+  }
+}

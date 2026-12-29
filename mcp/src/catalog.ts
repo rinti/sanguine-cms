@@ -912,6 +912,23 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
   },
   {
+    name: "sanguine_get_published_entry",
+    description: "Read a published Entry with public content only in the configured delivery Space.",
+    operationId: "getPublishedEntry",
+    method: "GET",
+    path: "/v1/delivery/entries/{id}",
+    auth: "delivery",
+    requestKind: "query",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: { type: "string", minLength: 1, maxLength: 128 } },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_get_entry",
     description: "Fetch Entry metadata, authorized tree breadcrumbs, revision pointers, and current draft revision payload.",
     operationId: "getEntry",
@@ -1615,6 +1632,7 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 ];
 
 export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://delivery/entries/{id}", name: "Published Entry", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/reviews", name: "Draft review status", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/schedules", name: "Entry schedules", mimeType: "application/json" },

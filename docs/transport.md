@@ -19,15 +19,15 @@ credentials, opens no database and makes no assertion about migrations or
 storage availability. HEAD returns the same headers without a body. See the [identity guide](identity.md)
 for the authenticated GET and HEAD route at `/v1/manage/me`.
 See [editorial permissions](policy.md) for the Space listing and policy POST routes.
-There are no delivery or preview routes yet.
+[Published Entry delivery](delivery.md) accepts a separate service token at
+`GET` and `HEAD /v1/delivery/entries/{id}`. Preview remains unavailable.
 
 ## Limits and access
 
 The [configuration table](../README.md#configuration) gives accepted ranges.
 The listener defaults to `127.0.0.1:8080` and also accepts IPv6 loopback.
-Invalid settings exit 2. Failure to bind or start exits 1. This is a serial
-HTTP/1.1 service with one request per connection. A slow client can delay
-the next client. Keep it behind a trusted TLS terminator. Blood is pre-alpha
+Invalid settings exit 2. Failure to bind or start exits 1. The HTTP/1.1 service uses 16 workers with one
+request per connection and a bounded accept queue. Keep it behind a trusted TLS terminator. Blood is pre-alpha
 and this service uses cleartext loopback sockets.
 
 - Requests with an Origin header, including browser preflights, are denied.
@@ -73,7 +73,7 @@ inside a field name.
 
 Register each method and pattern with a unique ID in `Api.routes` in
 [src/transport/api.blood](../src/transport/api.blood). The router compiles
-before binding. The public health route is explicit. Other registered routes
+before binding. The public health and authenticated delivery handlers are explicit. Other registered routes
 default to `management`, which authenticates and checks credential scope.
 Add management handlers there, enforce Space and action permissions before
 touching domain data, and update the contract and tests together.

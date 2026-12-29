@@ -96,6 +96,7 @@ async function setupServer(t) {
 
   return {
     cli,
+    dbPath,
     apiUrl: `http://${listen}`,
     listen,
     space,
@@ -245,7 +246,7 @@ class StdioMcpClient {
 test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, policy CRUD, conflicts and resources", async (t) => {
   const srv = await setupServer(t);
   const ownerCred = srv.issue(srv.owner, "manage");
-  const deliverySecret = "reserved_delivery_secret_abc123";
+  const deliverySecret = "unused_delivery_secret_abc123";
   const scope = { kind: "space", id: srv.space };
 
   const client = new StdioMcpClient(
@@ -283,7 +284,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 59);
+  assert.equal(toolsList.result.tools.length, 60);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -577,7 +578,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 7);
+  assert.equal(templates.result.resourceTemplates.length, 8);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1279,4 +1280,93 @@ test("discussion tools and resource follow draft access, stable Parts and thread
   assert.ok(!JSON.stringify(audit).includes(body));
   await grant(false, access.version);
   await call(editor, list, { id }, "not_found");
+});
+
+test("delivery tool and resource use only the service token and return the public revision", async (t) => {
+  const srv = await setupServer(t);
+  const service = srv.manage("provision", "--kind", "service", "--name", "Website");
+  const delivery = srv.issue(service, "delivery").token;
+  const manage = srv.issue(srv.owner).token;
+  const connect = async (token) => {
+    const client = new StdioMcpClient({
+      ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: manage,
+      SANGUINE_DELIVERY_TOKEN: token,
+    }, srv.secrets);
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  };
+  const client = await connect(delivery);
+  const tool = "sanguine_get_published_entry";
+  const uri = (id) => `sanguine://delivery/entries/${id}`;
+  const call = async (name, args) => {
+    const result = await client.callTool(`sanguine_${name}`, args);
+    assert.equal(result.isError, false, JSON.stringify(result.payload.error));
+    return result.payload;
+  };
+  const missing = async (id, reader = client) => {
+    const { error } = (await reader.callTool(tool, { id })).payload;
+    assert.deepEqual([error.status, error.code, error.path], [404, "not_found", ""]);
+    const resource = await reader.request("resources/read", { uri: uri(id) });
+    assert.equal(resource.error.data.error.code, "not_found");
+  };
+  const publish = (e) => call("publish_entry", {
+    id: e.id, expected_version: e.version, revision_id: e.draft_revision_id,
+  });
+  const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
+  assert.ok(templates.some((r) => r.uriTemplate === uri("{id}")));
+  await missing("absent");
+  const atlas = await publish(await call("create_entry", {
+    type_key: "article", title: "Atlas", slug: "atlas",
+    content: { title: "Atlas", category: "guide", reading_minutes: 5, featured: false,
+      author: { name: "Public", internal_email: "hidden@example.invalid" }, internal_notes: "private" },
+  }));
+  const article = await call("get_published_entry", { id: atlas.id });
+  assert.deepEqual(article.content.author, { name: "Public" });
+  assert.equal(article.content.internal_notes, undefined);
+  const example = await readFile(join(repoDir, "docs", "delivery-example.json"), "utf8");
+  const fixture = JSON.parse(example.replaceAll('"atlas"', JSON.stringify(atlas.id)));
+  const draft = await call("create_entry", {
+    type_key: fixture.type, title: fixture.title, slug: fixture.slug, content: fixture.content,
+  });
+  const { id } = draft;
+  await missing(id);
+  const live = await publish(draft);
+  const edited = await call("save_entry_draft", {
+    id, expected_version: live.version, slug: "later", content: { title: "Later" },
+  });
+  const output = await call("get_published_entry", { id });
+  assert.ok(Number.isSafeInteger(output.published_at_ms));
+  assert.deepEqual(output, { ...fixture, space_id: srv.space, id,
+    revision_id: draft.draft_revision_id, published_at_ms: output.published_at_ms });
+  const resource = await client.request("resources/read", { uri: uri(id) });
+  assert.deepEqual(JSON.parse(resource.result.contents[0].text), output);
+
+  const noToken = await connect("");
+  assert.equal((await noToken.callTool(tool, { id })).payload.error.code, "missing_credential");
+  assert.equal((await noToken.request("resources/read", { uri: uri(id) })).error.data.error.code, "missing_credential");
+  const other = srv.cli("identity", "create-space", "--locale", "en");
+  const principal = srv.cli("identity", "provision", "--space", other, "--kind", "service", "--name", "Other");
+  const foreign = JSON.parse(srv.cli("identity", "issue", "--space", other, "--principal", principal,
+    "--scope", "delivery", "--ttl", "300")).token;
+  srv.secrets.push(foreign);
+  await missing(id, await connect(foreign));
+
+  // Visibility has no management route. Change only the disposable fixture.
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(srv.dbPath);
+  try {
+    const restrict = db.prepare("UPDATE entries SET restricted=? WHERE space_id=? AND id=?");
+    restrict.run(1, srv.space, id);
+    await missing(id);
+    restrict.run(0, srv.space, id);
+  } finally {
+    db.close();
+  }
+  const off = await call("withdraw_entry", {
+    id, expected_version: edited.version, revision_id: draft.draft_revision_id,
+  });
+  await missing(id);
+  await call("archive_entry", { id, expected_version: off.version });
+  await missing(id);
 });

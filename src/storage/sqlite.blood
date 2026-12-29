@@ -52,6 +52,7 @@ priv fn check(code: i32) fails { Error } {
 pub linear struct Connection {
     priv handle: Handle,
     priv writing: bool = false,
+    priv reading: bool = false,
 }
 
 priv const READ_ONLY: i32 = 1
@@ -176,7 +177,10 @@ pub fn Connection.transaction<T>(mut db: Connection, work: (mut Connection) -> T
 
 /// Run read statements against one consistent snapshot without taking a writer lock.
 pub fn Connection.snapshot<T>(mut db: Connection, work: (mut Connection) -> T fails E) -> T needs { SQLite } fails { Error, E } {
-    if db.writing { return work(mut db)? }
+    // A resolver called from an authenticated read must share its caller's snapshot.
+    if db.writing || db.reading { return work(mut db)? }
+    db.reading = true
+    defer { db.reading = false }
     atomic(mut db, "BEGIN DEFERRED", work)?
 }
 

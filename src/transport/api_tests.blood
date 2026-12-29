@@ -85,3 +85,12 @@ test "if_none_match_matches handles strong, weak, wildcard, and comma-separated 
     assert !if_none_match_matches("", etag)
     assert !if_none_match_matches("abcd1234", etag)
 }
+
+test "delivery scope is disjoint from management and identity" {
+    assert in_scope("delivery", DELIVERY_ENTRY)
+    assert !in_scope("manage", DELIVERY_ENTRY)
+    assert !in_scope("identity", DELIVERY_ENTRY)
+    assert !in_scope("delivery", ME)
+    assert !in_scope("delivery", ENTRY_GET)
+    assert !in_scope("delivery", ENTRY_PUBLISH)
+}

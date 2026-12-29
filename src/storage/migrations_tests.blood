@@ -483,3 +483,27 @@ test "upgrade live Entries with stable publication instances and no schedules" {
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "delivery upgrade retains credential scopes, revocations and referenced leases" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 2))?
+        let _ = legacy_space(mut db)?
+        let _ = apply(mut db, migrations().slice(0, 16))?
+        let _ = db.execute("INSERT INTO principals VALUES ('s','p','user','Alice',0)", [])?
+        let _ = db.execute("""
+            INSERT INTO credentials VALUES
+                ('s','session','p','manage',hex(randomblob(32)),1,1000,0),
+                ('s','old','p','identity',hex(randomblob(32)),2,2000,1)
+            """, [])?
+        let _ = db.execute("INSERT INTO entry_leases VALUES ('s','root','p','session','g',10,500)", [])?
+        let before = db.query("SELECT * FROM credentials ORDER BY id", [])?
+        let leases = db.query("SELECT * FROM entry_leases", [])?
+        let _ = apply(mut db, migrations())?
+        assert db.query("SELECT * FROM credentials ORDER BY id", [])? == before
+        assert db.query("SELECT * FROM entry_leases", [])? == leases
+        assert (try db.execute("DELETE FROM credentials WHERE id='session'", [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

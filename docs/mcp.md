@@ -34,7 +34,7 @@ Git.
 | `SANGUINE_LISTEN` | Unset | Used as `http://$SANGUINE_LISTEN` when `SANGUINE_API_URL` is unset. Must be a `host:port` loopback address without scheme or credentials. |
 | `SANGUINE_ALLOW_INSECURE_HTTP` | `false` | `true`, `false`, `1`, or `0`. Set `true` only to opt in to plain `http://` against a non-loopback host on a trusted private network. |
 | `SANGUINE_API_TOKEN` | Unset | Opaque bearer token issued with [`./sanguine identity issue`](identity.md#local-administration) for `/v1/manage/*`. Optional at startup so public health and OpenAPI inspection still work; required for management tools and resources. Must not contain whitespace or ASCII control characters. |
-| `SANGUINE_DELIVERY_TOKEN` | Unset | Reserved for future `/v1/delivery/*` operations. Validated and redacted across all outputs. |
+| `SANGUINE_DELIVERY_TOKEN` | Unset | Service token with [delivery scope](delivery.md) for published reads. Optional at startup. No fallback to `SANGUINE_API_TOKEN`. |
 | `SANGUINE_REQUEST_TIMEOUT_MS` | `10000` | Integer from `1` to `300000` milliseconds, decimal digits only. |
 
 Invalid configuration writes a redacted diagnostic to `stderr` and exits with
@@ -55,6 +55,7 @@ URLs:
       "env": {
         "SANGUINE_API_URL": "http://127.0.0.1:8080",
         "SANGUINE_API_TOKEN": "<manage-bearer-token>",
+        "SANGUINE_DELIVERY_TOKEN": "<delivery-service-token>",
         "SANGUINE_REQUEST_TIMEOUT_MS": "10000"
       }
     }
@@ -75,8 +76,8 @@ Issue a scoped `manage` token locally with `./sanguine identity issue` (see the
   other than `initialize` and `ping` are rejected before initialization.
 - **No `Origin` header**: Outbound requests never send an `Origin` header (the
   Sanguine transport rejects browser cross-origin requests with `403`).
-- **Scoped authentication**: `Authorization: Bearer ...` is sent only to
-  `/v1/manage/*` routes and never to `/v1/health`. HTTP redirects are rejected
+- **Scoped authentication**: Management and delivery requests use their respective
+  tokens. Health sends no credentials. HTTP redirects are rejected
   (`redirect: "error"`) to avoid credential leakage.
 - **Secret redaction**: Configured tokens (`SANGUINE_API_TOKEN`,
   `SANGUINE_DELIVERY_TOKEN`, and their URL-encoded forms), `Authorization: Bearer`
@@ -93,6 +94,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | Tool | OpenAPI `operationId` | HTTP Route | Read-only | Destructive | Idempotent | Summary |
 | --- | --- | --- | --- | --- | --- | --- |
 | `sanguine_health` | `health` | `GET /v1/health` | `true` | `false` | `true` | Process liveness check (no credential required). |
+| `sanguine_get_published_entry` | `getPublishedEntry` | `GET /v1/delivery/entries/{id}` | `true` | `false` | `true` | Supply only `id` to read [published JSON](delivery.md). Hidden and missing Entries return the same `404 not_found`. |
 | `sanguine_current_identity` | `currentIdentity` | `GET /v1/manage/me` | `true` | `false` | `true` | Read principal, Space, credential ID, scope and expiry. |
 | `sanguine_current_spaces` | `currentSpaces` | `GET /v1/manage/spaces` | `true` | `false` | `true` | List Space IDs bound to the `manage` credential. |
 | `sanguine_policy_directory` | `policyDirectory` | `POST /v1/manage/policy/directory` | `true` | `false` | `true` | Read policy `version` and paginated `principals`, `groups`, `members` and `grants` for a `scope` (`limit` 1–100, `offset` >= 0). |
@@ -268,10 +270,12 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://audit` | `GET /v1/manage/audit` | `SANGUINE_API_TOKEN` | First 50 visible audit summaries. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
-Use `resources/templates/list` to discover seven read-only templates for
-generated Entry and revision IDs. Each requires `SANGUINE_API_TOKEN` and
-the same access as its corresponding tool.
+Use `resources/templates/list` to discover read-only templates for generated
+Entry and revision IDs. The delivery template and tool use only
+`SANGUINE_DELIVERY_TOKEN`. If it is unset, both report `missing_credential`.
+The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 
+- `sanguine://delivery/entries/{id}` returns the [public projection](delivery-example.json) in the service's Space.
 - `sanguine://entries/{id}/reviews` returns the current draft review gate.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.
 - `sanguine://entries/{id}/schedules` returns the first 50 schedules by run time. Page with `sanguine_list_entry_schedules`.
@@ -364,8 +368,6 @@ JS
 
 ## Limitations
 
-- `/v1/delivery/*` routes do not exist yet, so `SANGUINE_DELIVERY_TOKEN` is
-  reserved and no delivery tools are registered.
 - Each credential is bound to a single Space. Switching Spaces requires a
   credential issued for that Space.
 - Loopback HTTP is cleartext; use a trusted TLS terminator and `https://` for

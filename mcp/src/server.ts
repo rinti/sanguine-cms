@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { RESOURCES, ENTRY_TEMPLATES, TOOLS, type ToolDefinition } from "./catalog.js";
+import { RESOURCES, ENTRY_TEMPLATES, TOOLS, type AuthRequirement, type ToolDefinition } from "./catalog.js";
 import type { Config } from "./config.js";
 import type { SanguineHttpClient } from "./http.js";
 import { redactText, redactUnknown } from "./redact.js";
@@ -468,6 +468,10 @@ export class McpServer {
     }
 
     // Match only the advertised templates, excluding dot segments and encoded separators.
+    const published = /^sanguine:\/\/delivery\/entries\/([A-Za-z0-9_-]{1,128})$/.exec(uri);
+    if (published) {
+      return this.#readApiResource(id, uri, `/v1/delivery/entries/${published[1]}`, "delivery");
+    }
     const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions|reviews)$/.exec(uri);
     if (entryResource) {
       return this.#readApiResource(id, uri, `/v1/manage/entries/${entryResource[1]}/${entryResource[2]}`, "manage");
@@ -538,7 +542,7 @@ export class McpServer {
     id: JsonRpcId,
     uri: string,
     path: string,
-    auth: "none" | "manage",
+    auth: AuthRequirement,
   ): Promise<JsonRpcResponse> {
     const result = await this.#client.request({ method: "GET", path, auth });
     if (!result.ok) {

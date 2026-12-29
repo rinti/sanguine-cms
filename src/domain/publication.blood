@@ -165,14 +165,3 @@ priv fn check_live_dependents(mut tx: sanguine.storage.Connection, registry: san
         }
     }
 }
-
-/// Read the public projection from one snapshot. No draft fallback, private
-/// fields, editorial metadata or IDs of invisible reference targets.
-pub fn read_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    key: Key) -> ResolvedEntry needs { sanguine.storage.SQLite }
-    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
-    let doc = resolve(mut db, registry, key, ResolveOptions {
-        context: .Public, require_published_ancestors: true,
-    })?
-    doc.root
-}

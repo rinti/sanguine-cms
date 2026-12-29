@@ -1,0 +1,25 @@
+namespace sanguine.transport
+
+priv const DELIVERY_ENTRY: u32 = 60
+
+priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Request,
+    failures: ratelimit.AtomicLimiter) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } fails { Fault } {
+    let actor = authorize(path, req, failures)?
+    if !req.query().is_empty() { fail .BadRequest }
+    let .Some(id) = req.param(0) else { fail .NotFound }
+    let key = sanguine.entries.Key { space_id: actor.space_id.clone(), id: id.clone() }
+    let db = sanguine.storage.Connection.open(path, .ReadOnly) catch { _ => fail .Internal }
+    defer sanguine.storage.Connection.close(move db)
+    let body = try {
+        db.snapshot { mut tx =>
+            if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+            sanguine.entries.published_json(mut tx, registry, key)?
+        }?
+    } catch {
+        Fault.Unauthorized => fail .Unauthorized,
+        sanguine.entries.Error.Missing => fail .NotFound,
+        _ => fail .Internal,
+    }
+    http.Response.text(200, body).with_content_type("application/json")
+}

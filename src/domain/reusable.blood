@@ -74,6 +74,7 @@ pub struct ResolvedEntry {
     pub type_key: str,
     pub reusable: bool,
     pub published_path: Option<str>,
+    pub published_at_ms: Option<i64>,
     pub schema_version: i64,
     pub content: str,
 }
@@ -162,8 +163,11 @@ priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguin
     let .Some(schema) = registry.get(rev.type_key, rev.snapshot.schema_version) else {
         return .None
     }
-    if strict_ancestors && context is .Public && schema.routable() && entry.published_path.is_none() {
-        return .None
+    if strict_ancestors && context is .Public {
+        if entry.published_ms.is_none() || (schema.routable() && entry.published_path.is_none()) { return .None }
+        // Older storage-only imports may predate typed publication. Never pass
+        // unknown Part kinds or malformed nested values to the public renderer.
+        schema.validate_persisted_json(rev.snapshot.content) catch { sanguine.schema.ValidationError { .. } => return .None }
     }
     .Some(LoadedNode { entry, rev, schema, actor_actions })
 }
@@ -207,6 +211,7 @@ priv fn to_resolved_entry(node: LoadedNode, redacted_content: str) -> ResolvedEn
         type_key: node.entry.type_key.clone(),
         reusable: node.schema.reusable,
         published_path: pub_path,
+        published_at_ms: if node.entry.published_id == .Some(node.rev.id.clone()) { node.entry.published_ms } else { .None },
         schema_version: node.rev.snapshot.schema_version,
         content: redacted_content.clone(),
     }

@@ -258,8 +258,8 @@ For a public domain read, call `sanguine.entries.read_published(mut db, registry
 It returns a [ResolvedEntry](reusable-entries.md) from one snapshot with the
 published revision's slug, title and redacted content. Draft-only, withdrawn,
 archived, restricted, missing and cross-Space Entries fail with `Error.Missing`.
-The same visibility checks apply to reference targets. This build has no
-public delivery HTTP route.
+The same visibility checks apply to reference targets. The [delivery API](delivery.md)
+uses this read for `GET` and `HEAD /v1/delivery/entries/{id}`.
 
 ### Anti-enumeration and error codes
 

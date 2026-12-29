@@ -1,0 +1,46 @@
+namespace sanguine.entries
+
+/// Read the public projection from one snapshot. No draft fallback, private
+/// fields, editorial metadata or IDs of invisible reference targets.
+pub fn read_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key) -> ResolvedEntry needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let doc = resolve(mut db, registry, key, ResolveOptions {
+        context: .Public, require_published_ancestors: true,
+    })?
+    doc.root
+}
+
+/// Write only the public wire fields. Callers can embed this object in a
+/// larger document without re-encoding content or serializing resolver state.
+priv fn ResolvedEntry.write_public(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.json.Bad } {
+    w.begin_object()
+    w.field_str("id", entry.entry_id)
+    w.field_str("space_id", entry.space_id)
+    w.field_str("type", entry.type_key)
+    w.field_i64("schema_version", entry.schema_version)
+    w.field_str("slug", entry.slug)
+    match entry.published_path {
+        .Some(path) => w.field_str("path", path),
+        .None => w.field_null("path"),
+    }
+    w.field_str("title", entry.title)
+    match entry.published_at_ms {
+        .Some(ms) => w.field_i64("published_at_ms", ms),
+        .None => w.field_null("published_at_ms"),
+    }
+    w.field_str("revision_id", entry.revision_id)
+    w.field_raw("content", entry.content)?
+    w.end_object()
+}
+
+/// Keep the public serializer paired with the strict resolver. An authorized
+/// editorial preview can contain private fields and must never be serialized here.
+pub fn published_json(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key) -> str needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
+    let entry = read_published(mut db, registry, key)?
+    let w = std.json.Writer.new()
+    entry.write_public(mut w)?
+    w.finish()
+}
