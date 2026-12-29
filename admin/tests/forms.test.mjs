@@ -623,12 +623,12 @@ test("unknown and unsupported field preservation (composition, rich_text, mocked
   assert.equal(richRes.status, 201, JSON.stringify(richRes.data))
   const richArticle = richRes.data
 
-  // 2. Edit layout_page title in browser -> Composition `body` with Part IDs is preserved verbatim!
+  // 2. Edit layout_page title in browser -> Composition `body` renders interactively and preserves Part IDs verbatim!
   await page.goto(`/admin/entries/${layoutPage.id}/edit`)
   await signIn(page, credAdminA.token)
   await heading(page, "Edit Landing Layout")
-  await page.getByText("Preserved on save", { exact: true }).waitFor()
-  await page.locator(".form-preserved-json", { hasText: "part-hero-1" }).waitFor()
+  await page.locator('[data-composer-part][data-part-id="part-hero-1"]').waitFor()
+  await page.locator(".composer-part-id", { hasText: "part-hero-1" }).waitFor()
 
   await page.getByLabel("Entry title", { exact: true }).fill("Landing Layout Updated")
   await page.getByLabel("Title", { exact: true }).fill("Landing Layout Updated")
@@ -639,11 +639,11 @@ test("unknown and unsupported field preservation (composition, rich_text, mocked
   assert.equal(layoutAfter.data.title, "Landing Layout Updated")
   assert.deepEqual(layoutAfter.data.content.body, layoutPage.content.body)
 
-  // 3. Edit rich_article title in browser -> RichText `intro` and `body` are preserved verbatim!
+  // 3. Edit rich_article title in browser -> RichText `intro` and `body` render interactively and preserve verbatim!
   await page.goto(`/admin/entries/${richArticle.id}/edit`)
   await signIn(page, credAdminA.token)
   await heading(page, "Edit Rich Story")
-  await page.locator(".form-preserved-json", { hasText: "Preserved intro text." }).waitFor()
+  await page.locator(".rt-preview-content", { hasText: "Preserved intro text." }).waitFor()
 
   await page.getByLabel("Title", { exact: true }).fill("Rich Story Updated")
   await button(page, "Save draft").click()

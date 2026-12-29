@@ -1,3 +1,12 @@
+import {
+  asCompositionParts,
+  getCompositionConstraints,
+  getEntryRefConstraints,
+  getRichTextConstraints,
+  getValueAtPath,
+  updateValueAtPath,
+  type PathSegment,
+} from "./composer-state"
 import type {
   CompositionConstraints,
   EntryRefConstraints,
@@ -10,7 +19,18 @@ import type {
   TextConstraints,
 } from "./schemas-api"
 
-export const SUPPORTED_FIELD_KINDS = new Set(["text", "integer", "boolean", "enum", "record"])
+export { getValueAtPath, updateValueAtPath, type PathSegment }
+
+export const SUPPORTED_FIELD_KINDS = new Set([
+  "text",
+  "integer",
+  "boolean",
+  "enum",
+  "record",
+  "composition",
+  "rich_text",
+  "entry_ref",
+])
 
 export function isSupportedFieldKind(kind: string): boolean {
   return SUPPORTED_FIELD_KINDS.has(kind)
@@ -179,7 +199,7 @@ export function describeFieldConstraints(field: PermittedField): string {
     case "composition": {
       const c = field.constraints as CompositionConstraints
       const names = Array.isArray(c.parts) ? c.parts.map(p => p.label || p.kind) : []
-      if (names.length > 0) parts.push(`Parts: ${names.join(", ")}`)
+      if (names.length > 0) parts.push(`Allowed parts: ${names.join(", ")}`)
       if (typeof c.min_items === "number" && typeof c.max_items === "number") {
         parts.push(`${c.min_items}–${c.max_items} items`)
       } else if (typeof c.min_items === "number") {
@@ -192,12 +212,21 @@ export function describeFieldConstraints(field: PermittedField): string {
     case "rich_text": {
       const c = field.constraints as RichTextConstraints
       if (Array.isArray(c.blocks) && c.blocks.length > 0) parts.push(`Blocks: ${c.blocks.join(", ")}`)
+      if (Array.isArray(c.marks) && c.marks.length > 0) parts.push(`Marks: ${c.marks.join(", ")}`)
+      if (c.links) parts.push("External links")
+      if (c.entry_links) parts.push("Entry links")
+      if (typeof c.max_depth === "number") parts.push(`Max depth ${c.max_depth}`)
       if (typeof c.max_chars === "number") parts.push(`Max ${c.max_chars} chars`)
       break
     }
     case "entry_ref": {
       const c = field.constraints as EntryRefConstraints
       parts.push(c.multiple ? "Multiple entry references" : "Single entry reference")
+      if (c.multiple && typeof c.min_items === "number" && typeof c.max_items === "number") {
+        parts.push(`${c.min_items}–${c.max_items} entries`)
+      } else if (c.multiple && typeof c.max_items === "number") {
+        parts.push(`Max ${c.max_items} entries`)
+      }
       if (Array.isArray(c.allowed_types) && c.allowed_types.length > 0) {
         parts.push(`Types: ${c.allowed_types.join(", ")}`)
       }
@@ -234,23 +263,31 @@ export function latestSchemasByType(schemas: PermittedSchema[]): PermittedSchema
 export interface DraftContentState {
   /** Editable and preserved values mirroring the content JSON structure. */
   values: Record<string, unknown>
-  /** Raw string values for integer fields keyed by RFC 6901 pointer (e.g. "/content/reading_minutes"). */
+  /**
+   * Raw string values for integer fields keyed by stable key:
+   * - outside compositions: RFC 6901 pointer (e.g. "/content/reading_minutes")
+   * - inside a composition Part: `@part:${part.id}/${fieldKey}` so integer input survives moves!
+   */
   rawIntegers: Record<string, string>
+}
+
+export function joinRawIntegerKey(rawBase: string, key: string): string {
+  return joinPointer(rawBase, key)
 }
 
 function initRecordForCreate(
   fields: PermittedField[],
-  basePath: string,
+  rawBase: string,
   rawIntegers: Record<string, string>,
 ): Record<string, unknown> {
   const obj: Record<string, unknown> = {}
   for (const field of fields) {
-    const ptr = joinPointer(basePath, field.key)
+    const rawKey = joinRawIntegerKey(rawBase, field.key)
     if (!field.editable) continue
 
     if (field.default !== undefined) {
       if (field.kind === "integer" && typeof field.default === "number") {
-        rawIntegers[ptr] = String(field.default)
+        rawIntegers[rawKey] = String(field.default)
         obj[field.key] = field.default
       } else {
         obj[field.key] = deepCloneJson(field.default)
@@ -264,13 +301,31 @@ function initRecordForCreate(
         break
       case "record":
         if (field.required) {
-          obj[field.key] = initRecordForCreate(getRecordFields(field), ptr, rawIntegers)
+          obj[field.key] = initRecordForCreate(getRecordFields(field), rawKey, rawIntegers)
         }
         break
       case "composition": {
-        const c = field.constraints as CompositionConstraints
-        const minItems = typeof c.min_items === "number" ? c.min_items : 0
-        if (field.required && minItems === 0) {
+        if (field.required) {
+          obj[field.key] = []
+        }
+        break
+      }
+      case "rich_text": {
+        if (field.required) {
+          const c = getRichTextConstraints(field)
+          const first = c.blocks && c.blocks.length > 0 ? c.blocks[0]! : "paragraph"
+          obj[field.key] = {
+            version: 1,
+            blocks: first === "heading"
+              ? [{ type: "heading", level: 2, children: [{ type: "text", text: "" }] }]
+              : [{ type: "paragraph", children: [{ type: "text", text: "" }] }],
+          }
+        }
+        break
+      }
+      case "entry_ref": {
+        const c = getEntryRefConstraints(field)
+        if (field.required && c.multiple) {
           obj[field.key] = []
         }
         break
@@ -291,19 +346,31 @@ export function buildInitialDraftForCreate(schema: PermittedSchema): DraftConten
 function extractRawIntegers(
   fields: PermittedField[],
   obj: Record<string, unknown>,
-  basePath: string,
+  rawBase: string,
   rawIntegers: Record<string, string>,
 ) {
   for (const field of fields) {
-    const ptr = joinPointer(basePath, field.key)
+    const rawKey = joinRawIntegerKey(rawBase, field.key)
     if (!hasOwn(obj, field.key)) continue
     const val = obj[field.key]
     if (field.kind === "integer") {
       if (typeof val === "number" || typeof val === "string") {
-        rawIntegers[ptr] = String(val)
+        rawIntegers[rawKey] = String(val)
       }
     } else if (field.kind === "record" && isPlainObject(val)) {
-      extractRawIntegers(getRecordFields(field), val, ptr, rawIntegers)
+      extractRawIntegers(getRecordFields(field), val, rawKey, rawIntegers)
+    } else if (field.kind === "composition" && Array.isArray(val)) {
+      const c = getCompositionConstraints(field)
+      const partKindMap = new Map((c.parts ?? []).map(p => [p.kind, p]))
+      for (const item of val) {
+        if (!isPlainObject(item)) continue
+        const partId = typeof item.id === "string" ? item.id : ""
+        const kind = typeof item.kind === "string" ? item.kind : ""
+        const pk = partKindMap.get(kind)
+        if (pk && isPlainObject(item.value) && partId) {
+          extractRawIntegers(pk.fields, item.value, `@part:${partId}`, rawIntegers)
+        }
+      }
     }
   }
 }
@@ -321,15 +388,8 @@ export function buildInitialDraftFromEntry(
 /**
  * Immutably read a value at a relative path of keys inside `obj`.
  */
-export function getValueAtKeys(obj: Record<string, unknown>, keys: string[]): { present: boolean, value: unknown } {
-  let cursor: unknown = obj
-  for (const key of keys) {
-    if (!isPlainObject(cursor) || !hasOwn(cursor, key)) {
-      return { present: false, value: undefined }
-    }
-    cursor = cursor[key]
-  }
-  return { present: true, value: cursor }
+export function getValueAtKeys(obj: Record<string, unknown>, keys: PathSegment[]): { present: boolean, value: unknown } {
+  return getValueAtPath(obj, keys)
 }
 
 /**
@@ -338,24 +398,10 @@ export function getValueAtKeys(obj: Record<string, unknown>, keys: string[]): { 
  */
 export function updateValueAtKeys(
   obj: Record<string, unknown>,
-  keys: string[],
+  keys: PathSegment[],
   update: { present: true, value: unknown } | { present: false },
 ): Record<string, unknown> {
-  if (keys.length === 0) return obj
-  const [head, ...rest] = keys
-  const next: Record<string, unknown> = { ...obj }
-  if (rest.length === 0) {
-    if (update.present) {
-      next[head!] = update.value
-    } else {
-      delete next[head!]
-    }
-    return next
-  }
-  const existingChild = isPlainObject(obj[head!]) ? (obj[head!] as Record<string, unknown>) : {}
-  const updatedChild = updateValueAtKeys(existingChild, rest, update)
-  next[head!] = updatedChild
-  return next
+  return updateValueAtPath(obj, keys, update)
 }
 
 function parseIntegerRaw(raw: string | undefined): { present: false } | { present: true, value: unknown } {
@@ -372,18 +418,45 @@ function parseIntegerRaw(raw: string | undefined): { present: false } | { presen
   return { present: true, value: trimmed }
 }
 
+function serializeComposition(
+  field: PermittedField,
+  rawList: unknown,
+  rawIntegers: Record<string, string>,
+): unknown[] {
+  if (!Array.isArray(rawList)) return []
+  const c = getCompositionConstraints(field)
+  const partKindMap = new Map((c.parts ?? []).map(p => [p.kind, p]))
+
+  return rawList.map(item => {
+    if (!isPlainObject(item)) return deepCloneJson(item)
+    const kind = typeof item.kind === "string" ? item.kind : ""
+    const partId = typeof item.id === "string" ? item.id : ""
+    const pk = partKindMap.get(kind)
+    if (!pk || !isPlainObject(item.value)) {
+      return deepCloneJson(item)
+    }
+    const rawBase = partId ? `@part:${partId}` : `@part:anon`
+    const serializedVal = serializeRecord(pk.fields, item.value, rawIntegers, rawBase)
+    const out: Record<string, unknown> = {}
+    if (partId) out.id = partId
+    out.kind = kind
+    out.value = serializedVal
+    return out
+  })
+}
+
 function serializeRecord(
   fields: PermittedField[],
   draftObj: Record<string, unknown> | undefined,
   rawIntegers: Record<string, string>,
-  basePath: string,
+  rawBase: string,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {}
   const declaredKeys = new Set<string>()
 
   for (const field of fields) {
     declaredKeys.add(field.key)
-    const ptr = joinPointer(basePath, field.key)
+    const rawKey = joinRawIntegerKey(rawBase, field.key)
 
     // Non-editable (read-only) fields are omitted on both POST and PUT:
     // on POST, sending a read-only field fails 403 field_forbidden;
@@ -397,7 +470,7 @@ function serializeRecord(
       const existingSub = draftObj && isPlainObject(draftObj[field.key])
         ? (draftObj[field.key] as Record<string, unknown>)
         : undefined
-      const serializedSub = serializeRecord(subFields, existingSub, rawIntegers, ptr)
+      const serializedSub = serializeRecord(subFields, existingSub, rawIntegers, rawKey)
       const hasAnyValue = Object.keys(serializedSub).length > 0
       const hasReadOnlyExisting = existingSub !== undefined && subFields.some(sf => !sf.editable && hasOwn(existingSub, sf.key))
       if (field.required || hasAnyValue || hasReadOnlyExisting) {
@@ -406,24 +479,43 @@ function serializeRecord(
       continue
     }
 
+    if (field.kind === "composition") {
+      if (draftObj && hasOwn(draftObj, field.key) && draftObj[field.key] !== undefined) {
+        out[field.key] = serializeComposition(field, draftObj[field.key], rawIntegers)
+      }
+      continue
+    }
+
     if (field.kind === "integer") {
-      if (hasOwn(rawIntegers, ptr)) {
-        const parsed = parseIntegerRaw(rawIntegers[ptr])
+      if (hasOwn(rawIntegers, rawKey)) {
+        const parsed = parseIntegerRaw(rawIntegers[rawKey])
         if (parsed.present) out[field.key] = parsed.value
       } else if (draftObj && hasOwn(draftObj, field.key) && draftObj[field.key] !== undefined) {
-        out[field.key] = draftObj[field.key]
+        const existing = draftObj[field.key]
+        if (typeof existing === "string") {
+          const parsed = parseIntegerRaw(existing)
+          if (parsed.present) out[field.key] = parsed.value
+        } else {
+          out[field.key] = existing
+        }
       }
       continue
     }
 
-    if (field.kind === "text" || field.kind === "boolean" || field.kind === "enum") {
+    if (
+      field.kind === "text" ||
+      field.kind === "boolean" ||
+      field.kind === "enum" ||
+      field.kind === "rich_text" ||
+      field.kind === "entry_ref"
+    ) {
       if (draftObj && hasOwn(draftObj, field.key) && draftObj[field.key] !== undefined) {
-        out[field.key] = draftObj[field.key]
+        out[field.key] = deepCloneJson(draftObj[field.key])
       }
       continue
     }
 
-    // Unsupported or future field kinds (composition, rich_text, entry_ref, unknown kinds):
+    // Unsupported or future field kinds (unknown kinds):
     // preserve exact deep-cloned value untouched without stripping or coercing!
     if (draftObj && hasOwn(draftObj, field.key) && draftObj[field.key] !== undefined) {
       out[field.key] = deepCloneJson(draftObj[field.key])
@@ -495,8 +587,60 @@ export interface ResolvedFieldTarget {
   domId: string
 }
 
+function collectRichTextTargets(
+  field: PermittedField,
+  value: unknown,
+  basePtr: string,
+  fullLabel: string,
+  out: Map<string, ResolvedFieldTarget>,
+) {
+  if (!isPlainObject(value) || !Array.isArray(value.blocks)) return
+  const blocks = value.blocks
+  for (let b = 0; b < blocks.length; b++) {
+    const block = blocks[b]
+    const blockPtr = `${basePtr}/blocks/${b}`
+    out.set(blockPtr, {
+      pointer: blockPtr,
+      label: `${fullLabel} / Block #${b + 1}`,
+      field,
+      domId: pointerToDomId(blockPtr),
+    })
+    if (isPlainObject(block) && Array.isArray(block.children)) {
+      if (block.type === "paragraph" || block.type === "heading") {
+        for (let c = 0; c < block.children.length; c++) {
+          const child = block.children[c]
+          const childPtr = `${blockPtr}/children/${c}`
+          out.set(childPtr, {
+            pointer: childPtr,
+            label: `${fullLabel} / Block #${b + 1} / Segment #${c + 1}`,
+            field,
+            domId: pointerToDomId(childPtr),
+          })
+          if (isPlainObject(child) && child.type === "link") {
+            out.set(`${childPtr}/href`, {
+              pointer: `${childPtr}/href`,
+              label: `${fullLabel} / Block #${b + 1} / Link URL`,
+              field,
+              domId: pointerToDomId(`${childPtr}/href`),
+            })
+          }
+          if (isPlainObject(child) && child.type === "entry_link") {
+            out.set(`${childPtr}/target_id`, {
+              pointer: `${childPtr}/target_id`,
+              label: `${fullLabel} / Block #${b + 1} / Entry link`,
+              field,
+              domId: pointerToDomId(`${childPtr}/target_id`),
+            })
+          }
+        }
+      }
+    }
+  }
+}
+
 function collectFieldTargets(
   fields: PermittedField[],
+  valuesObj: Record<string, unknown> | undefined,
   basePath: string,
   labelPrefix: string[],
   out: Map<string, ResolvedFieldTarget>,
@@ -510,18 +654,65 @@ function collectFieldTargets(
       field,
       domId: pointerToDomId(ptr),
     })
+    const fieldVal = valuesObj && hasOwn(valuesObj, field.key) ? valuesObj[field.key] : undefined
     if (field.kind === "record") {
-      collectFieldTargets(getRecordFields(field), ptr, [...labelPrefix, field.label], out)
+      collectFieldTargets(
+        getRecordFields(field),
+        isPlainObject(fieldVal) ? fieldVal : undefined,
+        ptr,
+        [...labelPrefix, field.label],
+        out,
+      )
+    } else if (field.kind === "composition") {
+      const c = getCompositionConstraints(field)
+      const partKindMap = new Map((c.parts ?? []).map(p => [p.kind, p]))
+      const parts = asCompositionParts(fieldVal)
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!
+        const partPtr = `${ptr}/${i}`
+        const pk = partKindMap.get(part.kind)
+        const partLabel = `${pk?.label ?? part.kind} #${i + 1}`
+        out.set(partPtr, {
+          pointer: partPtr,
+          label: [...labelPrefix, field.label, partLabel].join(" / "),
+          field,
+          domId: pointerToDomId(partPtr),
+        })
+        if (pk) {
+          collectFieldTargets(
+            pk.fields,
+            part.value,
+            `${partPtr}/value`,
+            [...labelPrefix, field.label, partLabel],
+            out,
+          )
+        }
+      }
+    } else if (field.kind === "rich_text") {
+      collectRichTextTargets(field, fieldVal, ptr, fullLabel, out)
+    } else if (field.kind === "entry_ref" && Array.isArray(fieldVal)) {
+      for (let i = 0; i < fieldVal.length; i++) {
+        const itemPtr = `${ptr}/${i}`
+        out.set(itemPtr, {
+          pointer: itemPtr,
+          label: `${fullLabel} / Item #${i + 1}`,
+          field,
+          domId: pointerToDomId(itemPtr),
+        })
+      }
     }
   }
 }
 
-export function buildFieldTargetIndex(schema: PermittedSchema): Map<string, ResolvedFieldTarget> {
+export function buildFieldTargetIndex(
+  schema: PermittedSchema,
+  draftValues?: Record<string, unknown>,
+): Map<string, ResolvedFieldTarget> {
   const index = new Map<string, ResolvedFieldTarget>()
   index.set("/title", { pointer: "/title", label: "Entry title", domId: pointerToDomId("/title") })
   index.set("/slug", { pointer: "/slug", label: "Slug", domId: pointerToDomId("/slug") })
   index.set("/type_key", { pointer: "/type_key", label: "Content type", domId: pointerToDomId("/type_key") })
-  collectFieldTargets(schema.fields, "/content", [], index)
+  collectFieldTargets(schema.fields, draftValues, "/content", [], index)
   return index
 }
 
@@ -598,8 +789,44 @@ export function humanizeValidationMessage(code: string, field?: PermittedField, 
       return "Add more items to satisfy the minimum count."
     case "too_many_items":
       return "Remove items to stay within the maximum count."
+    case "part_kind_too_few":
+      return "Add more parts of the required kind to meet the minimum count."
+    case "part_kind_too_many":
+      return "Remove extra parts of this kind to stay within the maximum count."
+    case "unknown_part_kind":
+      return "This part kind is not allowed in this composition."
+    case "invalid_part_id":
+      return "Part ID must contain only ASCII letters, digits, hyphens, or underscores."
+    case "duplicate_part_id":
+      return "Duplicate part ID detected within this revision."
+    case "max_depth_exceeded":
+      return "Nesting depth exceeds the maximum allowed limit."
+    case "max_parts_exceeded":
+      return "Total parts across this revision exceed the maximum allowed limit."
+    case "invalid_href":
+      return "Enter a valid external http:// or https:// URL."
+    case "empty_link_children":
+      return "Links must contain non-empty link text."
+    case "feature_disabled":
+      return "This rich text feature is disabled by the field schema."
+    case "raw_markup_not_allowed":
+      return "Raw HTML markup nodes are not allowed in structured rich text."
+    case "max_chars_exceeded":
+      return "Text exceeds the maximum character limit for this rich text field."
+    case "nested_link":
+      return "Links cannot be nested inside another link."
+    case "invalid_child_type":
+      return "Invalid rich text block or inline structure."
+    case "unknown_node_type":
+      return "Unrecognized rich text node type."
+    case "unsupported_version":
+      return "Unsupported rich text document version."
+    case "unsorted_marks":
+    case "duplicate_mark":
+    case "unknown_mark":
+      return "Invalid text formatting marks."
     case "invalid_entry_ref":
-      return "Referenced entry is unavailable or invalid."
+      return "Referenced entry is unavailable or not accessible."
     case "disallowed_target_type":
       return "Referenced entry type is not allowed for this field."
     case "non_reusable_target":

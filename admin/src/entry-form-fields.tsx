@@ -1,4 +1,7 @@
 import { Lock, PackageCheck } from "lucide-react"
+import type { PathSegment } from "./composer-state"
+import { CompositionFieldEditor, useComposerContext } from "./composition-editor"
+import { EntryRefFieldEditor } from "./entry-ref-picker"
 import {
   describeFieldConstraints,
   getEnumConstraints,
@@ -8,9 +11,11 @@ import {
   getValueAtKeys,
   isSupportedFieldKind,
   joinPointer,
+  joinRawIntegerKey,
   pointerToDomId,
   type DraftContentState,
 } from "./form-state"
+import { RichTextFieldEditor } from "./rich-text-editor"
 import type { PermittedField } from "./schemas-api"
 
 export interface FieldErrorMap {
@@ -23,13 +28,16 @@ interface SchemaFieldsRendererProps {
   errors: FieldErrorMap
   formDisabled: boolean
   basePath?: string
-  keyPath?: string[]
+  keyPath?: PathSegment[]
+  rawIntegerBase?: string
+  depth?: number
   onChangeValue: (
-    keyPath: string[],
+    keyPath: PathSegment[],
     pointer: string,
     update: { present: true, value: unknown } | { present: false },
+    options?: { structural?: boolean },
   ) => void
-  onChangeInteger: (keyPath: string[], pointer: string, raw: string) => void
+  onChangeInteger: (keyPath: PathSegment[], pointer: string, rawKey: string, raw: string) => void
 }
 
 function formatPreservedJson(value: unknown): string {
@@ -52,13 +60,18 @@ export function SchemaFieldsRenderer({
   formDisabled,
   basePath = "/content",
   keyPath = [],
+  rawIntegerBase = "/content",
+  depth = 0,
   onChangeValue,
   onChangeInteger,
 }: SchemaFieldsRendererProps) {
+  const composer = useComposerContext()
+
   return <>
     {fields.map(field => {
       const pointer = joinPointer(basePath, field.key)
-      const childKeys = [...keyPath, field.key]
+      const childKeys: PathSegment[] = [...keyPath, field.key]
+      const rawKey = joinRawIntegerKey(rawIntegerBase, field.key)
       const domId = pointerToDomId(pointer)
       const helpId = field.help ? `${domId}--help` : null
       const constraintText = describeFieldConstraints(field)
@@ -99,6 +112,8 @@ export function SchemaFieldsRenderer({
                 formDisabled={readOnly}
                 basePath={pointer}
                 keyPath={childKeys}
+                rawIntegerBase={rawKey}
+                depth={depth + 1}
                 onChangeValue={onChangeValue}
                 onChangeInteger={onChangeInteger}
               />
@@ -107,7 +122,58 @@ export function SchemaFieldsRenderer({
         </fieldset>
       }
 
-      // Unsupported or future field kinds (composition, rich_text, entry_ref, unknown kinds)
+      // Visual Composition composer
+      if (field.kind === "composition") {
+        return <CompositionFieldEditor
+          key={pointer}
+          field={field}
+          pointer={pointer}
+          keyPath={childKeys}
+          depth={depth}
+          value={value}
+          readOnly={readOnly}
+          errors={errors}
+          onChangeValue={onChangeValue}
+          onChangeInteger={onChangeInteger}
+        />
+      }
+
+      // Structured JSON Rich Text editor
+      if (field.kind === "rich_text") {
+        return <RichTextFieldEditor
+          key={pointer}
+          field={field}
+          pointer={pointer}
+          present={present}
+          value={value}
+          readOnly={readOnly}
+          errors={errors}
+          entries={composer.entries}
+          entryCache={composer.entryCache}
+          reusableTypeKeys={composer.reusableTypeKeys}
+          onChange={(update, structural) =>
+            onChangeValue(childKeys, pointer, update, { structural })}
+        />
+      }
+
+      // Space-scoped Entry reference picker (single and bounded list)
+      if (field.kind === "entry_ref") {
+        return <EntryRefFieldEditor
+          key={pointer}
+          field={field}
+          pointer={pointer}
+          present={present}
+          value={value}
+          readOnly={readOnly}
+          errors={errors}
+          entries={composer.entries}
+          entryCache={composer.entryCache}
+          reusableTypeKeys={composer.reusableTypeKeys}
+          onChange={update => onChangeValue(childKeys, pointer, update, { structural: true })}
+        />
+      }
+
+      // Unsupported or future field kinds (unknown kinds)
       if (!isSupportedFieldKind(field.kind)) {
         return <div
           key={pointer}
@@ -215,7 +281,7 @@ export function SchemaFieldsRenderer({
               <button
                 type="button"
                 className="form-inline-action"
-                onClick={() => onChangeValue(childKeys, pointer, { present: false })}
+                onClick={() => onChangeValue(childKeys, pointer, { present: false }, { structural: true })}
               >
                 Unset
               </button>
@@ -228,8 +294,8 @@ export function SchemaFieldsRenderer({
       // Integer field
       if (field.kind === "integer") {
         const c = getIntegerConstraints(field)
-        const rawVal = Object.prototype.hasOwnProperty.call(draft.rawIntegers, pointer)
-          ? draft.rawIntegers[pointer]!
+        const rawVal = Object.prototype.hasOwnProperty.call(draft.rawIntegers, rawKey)
+          ? draft.rawIntegers[rawKey]!
           : (typeof value === "number" || typeof value === "string" ? String(value) : "")
 
         return <div
@@ -256,7 +322,7 @@ export function SchemaFieldsRenderer({
             aria-required={field.required ? "true" : undefined}
             aria-invalid={errorMessage ? "true" : undefined}
             aria-describedby={describedBy}
-            onChange={e => onChangeInteger(childKeys, pointer, e.target.value)}
+            onChange={e => onChangeInteger(childKeys, pointer, rawKey, e.target.value)}
           />
           {constraintText && <p id={constraintId!} className="form-field-constraints">{constraintText}</p>}
           {errorMessage && <p id={errorId!} className="form-field-error" role="alert">{errorMessage}</p>}
@@ -281,7 +347,7 @@ export function SchemaFieldsRenderer({
                   aria-required="true"
                   aria-invalid={errorMessage ? "true" : undefined}
                   aria-describedby={describedBy}
-                  onChange={e => onChangeValue(childKeys, pointer, { present: true, value: e.target.checked })}
+                  onChange={e => onChangeValue(childKeys, pointer, { present: true, value: e.target.checked }, { structural: true })}
                 />
                 <span>{field.label}</span>
               </label>
@@ -317,9 +383,9 @@ export function SchemaFieldsRenderer({
             aria-describedby={describedBy}
             onChange={e => {
               const v = e.target.value
-              if (v === "true") onChangeValue(childKeys, pointer, { present: true, value: true })
-              else if (v === "false") onChangeValue(childKeys, pointer, { present: true, value: false })
-              else onChangeValue(childKeys, pointer, { present: false })
+              if (v === "true") onChangeValue(childKeys, pointer, { present: true, value: true }, { structural: true })
+              else if (v === "false") onChangeValue(childKeys, pointer, { present: true, value: false }, { structural: true })
+              else onChangeValue(childKeys, pointer, { present: false }, { structural: true })
             }}
           >
             <option value="">Not set</option>
@@ -358,8 +424,8 @@ export function SchemaFieldsRenderer({
           aria-describedby={describedBy}
           onChange={e => {
             const v = e.target.value
-            if (v === "") onChangeValue(childKeys, pointer, { present: false })
-            else onChangeValue(childKeys, pointer, { present: true, value: v })
+            if (v === "") onChangeValue(childKeys, pointer, { present: false }, { structural: true })
+            else onChangeValue(childKeys, pointer, { present: true, value: v }, { structural: true })
           }}
         >
           {showBlankOption && (

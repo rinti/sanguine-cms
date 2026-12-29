@@ -37,7 +37,8 @@
   border: 1px solid var(--border);
   border-radius: 999px;
   padding: .14rem .6rem;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .form-dirty-badge {

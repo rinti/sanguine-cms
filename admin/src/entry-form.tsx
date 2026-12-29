@@ -9,12 +9,20 @@ import {
   LoaderCircle,
   Lock,
   Plus,
+  Redo2,
   RefreshCw,
   Save,
   ShieldAlert,
+  Undo2,
 } from "lucide-react"
 import type { Identity } from "./api"
 import { Heading } from "./components"
+import {
+  findPartIdsAlongPointer,
+  type FocusTarget,
+  type PathSegment,
+} from "./composer-state"
+import { ComposerProvider } from "./composition-editor"
 import {
   EntriesError,
   entryDisplayTitle,
@@ -22,6 +30,7 @@ import {
   suggestSlug,
   type EntriesClient,
   type EntryDetail,
+  type EntrySummary,
 } from "./entries-api"
 import { SchemaFieldsRenderer, type FieldErrorMap } from "./entry-form-fields"
 import {
@@ -53,6 +62,10 @@ import {
   type SchemasClient,
 } from "./schemas-api"
 import "./entry-form.css"
+import "./composer.css"
+
+const MAX_UNDO_HISTORY = 100
+const COALESCE_WINDOW_MS = 900
 
 interface SummaryErrorItem {
   pointer: string
@@ -69,6 +82,78 @@ interface ConflictState {
   copied: boolean
   showCopyPanel: boolean
   resolving: boolean
+}
+
+interface EditableDocState {
+  title: string
+  slug: string
+  draft: DraftContentState
+}
+
+interface UndoEntry {
+  before: EditableDocState
+  after: EditableDocState
+  focusOnUndo: FocusTarget | null
+  focusOnRedo: FocusTarget | null
+  coalesceKey?: string
+  timestamp: number
+}
+
+interface HistoryState {
+  past: UndoEntry[]
+  future: UndoEntry[]
+}
+
+function cloneDocState(doc: EditableDocState): EditableDocState {
+  return {
+    title: doc.title,
+    slug: doc.slug,
+    draft: {
+      values: deepCloneJson(doc.draft.values),
+      rawIntegers: { ...doc.draft.rawIntegers },
+    },
+  }
+}
+
+function applyFocusTarget(target: FocusTarget) {
+  if (target.kind === "part") {
+    const partEl = document.querySelector<HTMLElement>(
+      `[data-composer-part][data-part-id="${CSS.escape(target.partId)}"]`,
+    )
+    if (!partEl) return
+    const tryControl = (ctrl: string): boolean => {
+      const btn = partEl.querySelector<HTMLElement>(`[data-part-control="${ctrl}"]`)
+      if (btn && !(btn as HTMLButtonElement).disabled) {
+        btn.focus()
+        return true
+      }
+      return false
+    }
+    if (target.control && tryControl(target.control)) return
+    if (target.control === "move-up" && tryControl("move-down")) return
+    if (target.control === "move-down" && tryControl("move-up")) return
+    if (tryControl("header")) return
+    partEl.focus()
+    return
+  }
+
+  if (target.kind === "container-add") {
+    const addBtn = document.querySelector<HTMLElement>(
+      `[data-composer-add="${CSS.escape(target.containerPointer)}"]`,
+    )
+    if (addBtn && !(addBtn as HTMLButtonElement).disabled) {
+      addBtn.focus()
+      return
+    }
+    const containerEl = document.getElementById(pointerToDomId(target.containerPointer))
+    containerEl?.focus()
+    return
+  }
+
+  const el = document.getElementById(target.domId)
+  if (el && !(el as HTMLInputElement).disabled) {
+    el.focus()
+  }
 }
 
 function mergeServerReadOnlyFields(
@@ -168,6 +253,7 @@ export function EntryFormPage({
 
   // Create mode state
   const [availableSchemas, setAvailableSchemas] = useState<PermittedSchema[]>([])
+  const [reusableTypeKeys, setReusableTypeKeys] = useState<ReadonlySet<string>>(new Set())
   const [parentDetail, setParentDetail] = useState<EntryDetail | null>(null)
   const [resolvedParentId, setResolvedParentId] = useState<string | null>(null)
   const [selectedTypeKey, setSelectedTypeKey] = useState<string>("")
@@ -179,9 +265,18 @@ export function EntryFormPage({
   const [activeSchema, setActiveSchema] = useState<PermittedSchema | null>(null)
   const [caps, setCaps] = useState<Powers | null>(null)
 
-  const [title, setTitle] = useState("")
-  const [slug, setSlug] = useState("")
-  const [draft, setDraft] = useState<DraftContentState>({ values: {}, rawIntegers: {} })
+  const [doc, setDoc] = useState<EditableDocState>({
+    title: "",
+    slug: "",
+    draft: { values: {}, rawIntegers: {} },
+  })
+  const docRef = useRef(doc)
+  docRef.current = doc
+
+  const [history, setHistory] = useState<HistoryState>({ past: [], future: [] })
+  const [collapsedParts, setCollapsedParts] = useState<ReadonlySet<string>>(new Set())
+  const [focusRequest, setFocusRequest] = useState<{ target: FocusTarget, seq: number } | null>(null)
+
   const [baseline, setBaseline] = useState<FormSnapshot | null>(null)
 
   const [submitting, setSubmitting] = useState(false)
@@ -194,10 +289,124 @@ export function EntryFormPage({
 
   const errorSummaryRef = useRef<HTMLDivElement>(null)
   const conflictRef = useRef<HTMLDivElement>(null)
+  const entryCacheRef = useRef<Map<string, EntrySummary | null>>(new Map())
+
+  const { title, slug, draft } = doc
+
+  // Clear Space-scoped entry summary cache whenever the session/space changes.
+  useEffect(() => {
+    entryCacheRef.current.clear()
+  }, [user.space_id, entries])
 
   useEffect(() => {
     if (flashNotice) setNotice(flashNotice)
   }, [flashNotice])
+
+  // Apply queued focus restoration after React renders the updated DOM.
+  useEffect(() => {
+    if (!focusRequest) return
+    const frame = requestAnimationFrame(() => {
+      applyFocusTarget(focusRequest.target)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [focusRequest])
+
+  const scheduleFocus = useCallback((target: FocusTarget | null) => {
+    if (!target) return
+    setFocusRequest(prev => ({ target, seq: (prev?.seq ?? 0) + 1 }))
+  }, [])
+
+  const resetHistory = useCallback(() => {
+    setHistory({ past: [], future: [] })
+  }, [])
+
+  const commitDocChange = useCallback((
+    nextDoc: EditableDocState,
+    options: {
+      structural: boolean
+      coalesceKey?: string
+      focusAfter?: FocusTarget | null
+      focusOnUndo?: FocusTarget | null
+    },
+  ) => {
+    const before = cloneDocState(docRef.current)
+    const after = cloneDocState(nextDoc)
+    const now = Date.now()
+
+    setDoc(after)
+    setHistory(prev => {
+      const nextPast = [...prev.past]
+      const top = nextPast[nextPast.length - 1]
+      if (
+        !options.structural &&
+        options.coalesceKey &&
+        top &&
+        top.coalesceKey === options.coalesceKey &&
+        now - top.timestamp <= COALESCE_WINDOW_MS
+      ) {
+        nextPast[nextPast.length - 1] = {
+          ...top,
+          after,
+          timestamp: now,
+        }
+      } else {
+        nextPast.push({
+          before,
+          after,
+          focusOnUndo: options.focusOnUndo ?? null,
+          focusOnRedo: options.focusAfter ?? null,
+          coalesceKey: options.structural ? undefined : options.coalesceKey,
+          timestamp: now,
+        })
+        if (nextPast.length > MAX_UNDO_HISTORY) {
+          nextPast.shift()
+        }
+      }
+      return { past: nextPast, future: [] }
+    })
+
+    if (options.focusAfter) {
+      scheduleFocus(options.focusAfter)
+    }
+  }, [scheduleFocus])
+
+  const handleUndo = useCallback(() => {
+    setHistory(prev => {
+      if (prev.past.length === 0) return prev
+      const nextPast = prev.past.slice(0, -1)
+      const record = prev.past[prev.past.length - 1]!
+      const restored = cloneDocState(record.before)
+      setDoc(restored)
+      scheduleFocus(record.focusOnUndo)
+      return {
+        past: nextPast,
+        future: [record, ...prev.future].slice(0, MAX_UNDO_HISTORY),
+      }
+    })
+  }, [scheduleFocus])
+
+  const handleRedo = useCallback(() => {
+    setHistory(prev => {
+      if (prev.future.length === 0) return prev
+      const [record, ...restFuture] = prev.future
+      const restored = cloneDocState(record!.after)
+      setDoc(restored)
+      scheduleFocus(record!.focusOnRedo)
+      return {
+        past: [...prev.past, record!].slice(-MAX_UNDO_HISTORY),
+        future: restFuture,
+      }
+    })
+  }, [scheduleFocus])
+
+  const handleToggleCollapse = useCallback((partId: string) => {
+    setCollapsedParts(prev => {
+      const next = new Set(prev)
+      if (next.has(partId)) next.delete(partId)
+      else next.add(partId)
+      return next
+    })
+  }, [])
 
   // Load initial data for Create or Edit mode.
   useEffect(() => {
@@ -209,6 +418,8 @@ export function EntryFormPage({
     setSummaryErrors([])
     setPermissionErrorOnSubmit(false)
     setConflict(null)
+    setCollapsedParts(new Set())
+    resetHistory()
 
     async function loadCreate() {
       const [schemaList, parentInfo] = await Promise.all([
@@ -218,6 +429,8 @@ export function EntryFormPage({
           : entries.listChildren({ limit: 1, offset: 0 }, controller.signal).then(page => ({ rootId: page.parent_id })),
       ])
       if (controller.signal.aborted) return
+
+      setReusableTypeKeys(new Set(schemaList.schemas.filter(s => s.reusable).map(s => s.type_key)))
 
       let targetParentId: string | null = null
       let targetParentDetail: EntryDetail | null = null
@@ -262,11 +475,9 @@ export function EntryFormPage({
       const initialDraft = buildInitialDraftForCreate(chosen)
       setSelectedTypeKey(chosen.type_key)
       setActiveSchema(chosen)
-      setTitle("")
-      setSlug("")
       setSlugTouched(false)
       setContentTitleTouched(false)
-      setDraft(initialDraft)
+      setDoc({ title: "", slug: "", draft: initialDraft })
       setBaseline(buildComparableSnapshot(chosen, "", "", initialDraft))
       setLoading(false)
     }
@@ -281,23 +492,26 @@ export function EntryFormPage({
       const detail = await entries.getEntry(routeEntryId, controller.signal)
       if (controller.signal.aborted) return
 
-      const [schemaDetail, entryCaps] = await Promise.all([
+      const [schemaDetail, schemaList, entryCaps] = await Promise.all([
         schemas.getSchema(
           detail.type_key,
           { version: detail.schema_version, entry_id: detail.id },
           controller.signal,
         ),
+        schemas.listSchemas({}, controller.signal).catch(() => ({ policy_version: 0, schemas: [] })),
         policy.capabilities({ kind: "entry", id: detail.id }, user.principal_id, controller.signal),
       ])
       if (controller.signal.aborted) return
+
+      const reusable = new Set(schemaList.schemas.filter(s => s.reusable).map(s => s.type_key))
+      if (schemaDetail.reusable) reusable.add(schemaDetail.type_key)
+      setReusableTypeKeys(reusable)
 
       const initialDraft = buildInitialDraftFromEntry(schemaDetail, detail.content)
       setEntryDetail(detail)
       setActiveSchema(schemaDetail)
       setCaps(entryCaps)
-      setTitle(detail.title)
-      setSlug(detail.slug)
-      setDraft(initialDraft)
+      setDoc({ title: detail.title, slug: detail.slug, draft: initialDraft })
       setBaseline(buildComparableSnapshot(schemaDetail, detail.title, detail.slug, initialDraft))
       setLoading(false)
     }
@@ -314,7 +528,7 @@ export function EntryFormPage({
     })
 
     return () => controller.abort()
-  }, [mode, routeEntryId, parentParam, entries, schemas, policy, user.space_id, user.principal_id, reloadTick])
+  }, [mode, routeEntryId, parentParam, entries, schemas, policy, user.space_id, user.principal_id, reloadTick, resetHistory])
 
   const isRootEntry = mode === "edit" && entryDetail !== null && entryDetail.parent_id === null
   const isArchived = mode === "edit" && entryDetail !== null && entryDetail.archived_at !== null
@@ -335,8 +549,8 @@ export function EntryFormPage({
   isDirtyRef.current = isDirty
 
   const fieldIndex = useMemo(
-    () => (activeSchema ? buildFieldTargetIndex(activeSchema) : new Map()),
-    [activeSchema],
+    () => (activeSchema ? buildFieldTargetIndex(activeSchema, draft.values) : new Map()),
+    [activeSchema, draft.values],
   )
 
   const unknownKeys = useMemo(
@@ -365,10 +579,16 @@ export function EntryFormPage({
 
   const clearPointerError = useCallback((pointer: string) => {
     setFieldErrors(prev => {
-      if (!Object.prototype.hasOwnProperty.call(prev, pointer)) return prev
-      const next = { ...prev }
-      delete next[pointer]
-      return next
+      let changed = false
+      const next: FieldErrorMap = {}
+      for (const [k, v] of Object.entries(prev)) {
+        if (k === pointer || k.startsWith(`${pointer}/`)) {
+          changed = true
+          continue
+        }
+        next[k] = v
+      }
+      return changed ? next : prev
     })
   }, [])
 
@@ -380,6 +600,8 @@ export function EntryFormPage({
     setFieldErrors({})
     setSummaryErrors([])
     setNotice("")
+    setCollapsedParts(new Set())
+    resetHistory()
 
     const nextDraft = buildInitialDraftForCreate(nextSchema)
     const hasEditableTitleField = nextSchema.fields.some(f => f.key === "title" && f.kind === "text" && f.editable)
@@ -387,74 +609,155 @@ export function EntryFormPage({
       nextDraft.values = updateValueAtKeys(nextDraft.values, ["title"], { present: true, value: title })
     }
     setContentTitleTouched(false)
-    setDraft(nextDraft)
+    setDoc({ title, slug, draft: nextDraft })
     setBaseline(buildComparableSnapshot(nextSchema, "", "", buildInitialDraftForCreate(nextSchema)))
   }
 
   function handleEntryTitleChange(nextTitle: string) {
-    setTitle(nextTitle)
+    const cur = docRef.current
+    let nextSlug = cur.slug
+    let nextValues = cur.draft.values
+
     clearPointerError("/title")
     if (mode === "create") {
       if (!slugTouched) {
-        setSlug(suggestSlug(nextTitle))
+        nextSlug = suggestSlug(nextTitle)
         clearPointerError("/slug")
       }
       const titleField = activeSchema?.fields.find(f => f.key === "title" && f.kind === "text" && f.editable)
       if (titleField && !contentTitleTouched) {
-        setDraft(prev => ({
-          ...prev,
-          values: nextTitle === "" && !titleField.required
-            ? updateValueAtKeys(prev.values, ["title"], { present: false })
-            : updateValueAtKeys(prev.values, ["title"], { present: true, value: nextTitle }),
-        }))
+        nextValues = nextTitle === "" && !titleField.required
+          ? updateValueAtKeys(nextValues, ["title"], { present: false })
+          : updateValueAtKeys(nextValues, ["title"], { present: true, value: nextTitle })
         clearPointerError("/content/title")
       }
     }
+
+    const domId = pointerToDomId("/title")
+    commitDocChange(
+      {
+        title: nextTitle,
+        slug: nextSlug,
+        draft: { ...cur.draft, values: nextValues },
+      },
+      {
+        structural: false,
+        coalesceKey: "/title",
+        focusOnUndo: { kind: "dom-id", domId },
+      },
+    )
   }
 
   function handleSlugChange(nextSlug: string) {
-    setSlug(nextSlug)
     if (mode === "create") setSlugTouched(true)
     clearPointerError("/slug")
+    const cur = docRef.current
+    const domId = pointerToDomId("/slug")
+    commitDocChange(
+      { ...cur, slug: nextSlug },
+      {
+        structural: false,
+        coalesceKey: "/slug",
+        focusOnUndo: { kind: "dom-id", domId },
+      },
+    )
   }
 
   const handleFieldValueChange = useCallback((
-    keyPath: string[],
+    keyPath: PathSegment[],
     pointer: string,
     update: { present: true, value: unknown } | { present: false },
+    options?: { structural?: boolean },
   ) => {
     if (mode === "create" && pointer === "/content/title") {
       setContentTitleTouched(true)
     }
-    setDraft(prev => ({
-      ...prev,
-      values: updateValueAtKeys(prev.values, keyPath, update),
-    }))
+    const cur = docRef.current
+    const nextValues = updateValueAtKeys(cur.draft.values, keyPath, update)
+    const domId = pointerToDomId(pointer)
+    const structural = options?.structural === true
+    commitDocChange(
+      { ...cur, draft: { ...cur.draft, values: nextValues } },
+      {
+        structural,
+        coalesceKey: structural ? undefined : pointer,
+        focusOnUndo: { kind: "dom-id", domId },
+        focusAfter: structural ? undefined : null,
+      },
+    )
     clearPointerError(pointer)
-  }, [mode, clearPointerError])
+  }, [mode, commitDocChange, clearPointerError])
 
-  const handleIntegerChange = useCallback((keyPath: string[], pointer: string, raw: string) => {
-    setDraft(prev => {
-      const nextRaw = { ...prev.rawIntegers, [pointer]: raw }
-      const trimmed = raw.trim()
-      const nextValues = trimmed === ""
-        ? updateValueAtKeys(prev.values, keyPath, { present: false })
-        : updateValueAtKeys(prev.values, keyPath, { present: true, value: trimmed })
-      return { values: nextValues, rawIntegers: nextRaw }
+  const handleIntegerChange = useCallback((
+    keyPath: PathSegment[],
+    pointer: string,
+    rawKey: string,
+    raw: string,
+  ) => {
+    const cur = docRef.current
+    const nextRaw = { ...cur.draft.rawIntegers, [rawKey]: raw }
+    const trimmed = raw.trim()
+    const nextValues = trimmed === ""
+      ? updateValueAtKeys(cur.draft.values, keyPath, { present: false })
+      : updateValueAtKeys(cur.draft.values, keyPath, { present: true, value: trimmed })
+    const domId = pointerToDomId(pointer)
+    commitDocChange(
+      { ...cur, draft: { values: nextValues, rawIntegers: nextRaw } },
+      {
+        structural: false,
+        coalesceKey: rawKey,
+        focusOnUndo: { kind: "dom-id", domId },
+      },
+    )
+    clearPointerError(pointer)
+  }, [commitDocChange, clearPointerError])
+
+  const handleStructuralValuesChange = useCallback((
+    nextValues: Record<string, unknown>,
+    focusAfter: FocusTarget,
+    focusOnUndo: FocusTarget,
+    clearErrorPrefix?: string,
+  ) => {
+    const cur = docRef.current
+    commitDocChange(
+      { ...cur, draft: { ...cur.draft, values: nextValues } },
+      {
+        structural: true,
+        focusAfter,
+        focusOnUndo,
+      },
+    )
+    if (clearErrorPrefix) clearPointerError(clearErrorPrefix)
+  }, [commitDocChange, clearPointerError])
+
+  function expandPartsForPointer(pointer: string) {
+    if (!activeSchema || !pointer) return
+    const ancestorIds = findPartIdsAlongPointer(activeSchema.fields, docRef.current.draft.values, pointer)
+    if (ancestorIds.length === 0) return
+    setCollapsedParts(prev => {
+      let changed = false
+      const next = new Set(prev)
+      for (const id of ancestorIds) {
+        if (next.delete(id)) changed = true
+      }
+      return changed ? next : prev
     })
-    clearPointerError(pointer)
-  }, [clearPointerError])
+  }
 
-  function focusFieldByDomId(domId: string | null) {
+  function focusFieldByDomId(domId: string | null, pointer?: string) {
+    if (pointer) expandPartsForPointer(pointer)
     if (!domId) return
-    const el = document.getElementById(domId)
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" })
-      el.focus()
-    }
+    requestAnimationFrame(() => {
+      const el = document.getElementById(domId)
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" })
+        el.focus()
+      }
+    })
   }
 
   function mapServerError(err: EntriesError) {
+    if (err.path) expandPartsForPointer(err.path)
     const target = matchPointerTarget(fieldIndex, err.path, err.code)
     const inlineMessage = humanizeValidationMessage(err.code, target?.field, err.message)
 
@@ -529,9 +832,7 @@ export function EntryFormPage({
 
         const refreshedDraft = buildInitialDraftFromEntry(activeSchema, saved.content)
         setEntryDetail(saved)
-        setTitle(saved.title)
-        setSlug(saved.slug)
-        setDraft(refreshedDraft)
+        setDoc({ title: saved.title, slug: saved.slug, draft: refreshedDraft })
         setBaseline(buildComparableSnapshot(activeSchema, saved.title, saved.slug, refreshedDraft))
         setNotice(`Draft saved (version ${saved.version}).`)
         setSubmitting(false)
@@ -590,10 +891,9 @@ export function EntryFormPage({
       setEntryDetail(latest)
       setActiveSchema(latestSchema)
       setCaps(latestCaps)
-      setTitle(latest.title)
-      setSlug(latest.slug)
-      setDraft(freshDraft)
+      setDoc({ title: latest.title, slug: latest.slug, draft: freshDraft })
       setBaseline(buildComparableSnapshot(latestSchema, latest.title, latest.slug, freshDraft))
+      resetHistory()
       setConflict(null)
       setFieldErrors({})
       setSummaryErrors([])
@@ -630,7 +930,7 @@ export function EntryFormPage({
       setEntryDetail(latest)
       setActiveSchema(latestSchema)
       setCaps(latestCaps)
-      setDraft(prev => ({ ...prev, values: mergedValues }))
+      setDoc(prev => ({ ...prev, draft: { ...prev.draft, values: mergedValues } }))
       setBaseline(buildComparableSnapshot(latestSchema, latest.title, latest.slug, latestServerDraft))
       setConflict(null)
       setFieldErrors({})
@@ -668,6 +968,27 @@ export function EntryFormPage({
     setReloadTick(t => t + 1)
   }
 
+  function handleFormKeyDown(e: React.KeyboardEvent) {
+    if (!canEditForm || submitting) return
+    const key = e.key.toLowerCase()
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "z") {
+      if (e.shiftKey) {
+        if (history.future.length > 0) {
+          e.preventDefault()
+          handleRedo()
+        }
+      } else if (history.past.length > 0) {
+        e.preventDefault()
+        handleUndo()
+      }
+    } else if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && key === "y") {
+      if (history.future.length > 0) {
+        e.preventDefault()
+        handleRedo()
+      }
+    }
+  }
+
   const backToExplorerPath = mode === "create"
     ? (parentDetail ? `/entries/${encodeURIComponent(parentDetail.id)}` : "/entries")
     : (entryDetail && entryDetail.parent_id !== null ? `/entries/${encodeURIComponent(entryDetail.id)}` : "/entries")
@@ -690,7 +1011,7 @@ export function EntryFormPage({
   const slugDomId = pointerToDomId("/slug")
   const typeDomId = pointerToDomId("/type_key")
 
-  return <div className="entry-form-page">
+  return <div className="entry-form-page" onKeyDown={handleFormKeyDown}>
     <div className="entry-form-top-row">
       <div className="entry-form-title-block">
         <Heading>{pageHeading}</Heading>
@@ -719,6 +1040,28 @@ export function EntryFormPage({
       </div>
 
       <div className="entry-form-top-actions">
+        {!loading && !loadError && canEditForm && (
+          <div className="entry-form-history-bar" role="group" aria-label="Edit history">
+            <button
+              type="button"
+              className="entry-form-history-btn"
+              disabled={history.past.length === 0 || submitting}
+              title="Undo (Ctrl+Z / Cmd+Z)"
+              onClick={handleUndo}
+            >
+              <Undo2 aria-hidden="true" /> Undo
+            </button>
+            <button
+              type="button"
+              className="entry-form-history-btn"
+              disabled={history.future.length === 0 || submitting}
+              title="Redo (Ctrl+Shift+Z / Cmd+Shift+Z)"
+              onClick={handleRedo}
+            >
+              <Redo2 aria-hidden="true" /> Redo
+            </button>
+          </div>
+        )}
         <Link to={backToExplorerPath} className="entries-secondary-btn entry-form-back-link">
           <ArrowLeft /> Back to Content
         </Link>
@@ -877,7 +1220,7 @@ export function EntryFormPage({
                     <button
                       type="button"
                       className="error-summary-link"
-                      onClick={() => focusFieldByDomId(item.domId)}
+                      onClick={() => focusFieldByDomId(item.domId, item.pointer)}
                     >
                       <strong>{item.label}:</strong> {item.message}
                     </button>
@@ -1011,14 +1354,25 @@ export function EntryFormPage({
             </div>
 
             <div className="entry-form-fields">
-              <SchemaFieldsRenderer
-                fields={activeSchema.fields}
+              <ComposerProvider
+                rootFields={activeSchema.fields}
                 draft={draft}
-                errors={fieldErrors}
-                formDisabled={!canEditForm || submitting}
-                onChangeValue={handleFieldValueChange}
-                onChangeInteger={handleIntegerChange}
-              />
+                entries={entries}
+                entryCache={entryCacheRef.current}
+                reusableTypeKeys={reusableTypeKeys}
+                collapsedParts={collapsedParts}
+                onToggleCollapse={handleToggleCollapse}
+                onStructuralValuesChange={handleStructuralValuesChange}
+              >
+                <SchemaFieldsRenderer
+                  fields={activeSchema.fields}
+                  draft={draft}
+                  errors={fieldErrors}
+                  formDisabled={!canEditForm || submitting}
+                  onChangeValue={handleFieldValueChange}
+                  onChangeInteger={handleIntegerChange}
+                />
+              </ComposerProvider>
             </div>
 
             {unknownKeys.length > 0 && (

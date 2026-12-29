@@ -182,15 +182,100 @@ Form permissions, value fidelity and round-trip preservation follow these rules:
   `True`; integers preserve `0` distinctly from unset; optional text fields
   preserve explicit empty strings (`""`) loaded from the server with an explicit
   **Unset** control and never emit `null`.
-- **Unsupported and future field kinds**: Complex or future field kinds not yet
-  edited in this form (`composition`, `rich_text`, `entry_ref`, or unrecognized
-  schema kinds and extra properties) display a text-safe read-only JSON preview
+- **Unsupported and future field kinds**: Unrecognized future schema field
+  kinds and unknown extra properties display a text-safe read-only JSON preview
   with a **Preserved on save** badge and round-trip unmodified without stripping
-  or coercing values.
+  or coercing values. `composition`, `rich_text` and `entry_ref` fields open
+  directly in the visual composer, structured rich-text editor and Entry
+  reference picker described below.
 - **Session teardown**: Signing out, switching Spaces, revoking the credential
   or letting the session expire immediately clears the schema ETag cache, drops
   in-memory draft state and scrubs `/admin/entries/new?parent=...` and
   `/admin/entries/:id/edit` back to `/admin/entries`.
+
+## Arrange nested content in the visual composer
+
+Inside `/admin/entries/new` and `/admin/entries/:id/edit`, `composition`,
+`rich_text` and `entry_ref` fields render interactive editors wired to
+`/v1/manage/schemas`, `/v1/manage/entries` and
+`PUT /v1/manage/entries/{id}/draft`.
+
+### Visual Composition composer
+
+Every `composition` field renders an ordered sequence of typed Parts:
+
+- **Typed Part picker and bounds**: Only Part kinds allowed by the schema appear
+  in the inline picker (both at the bottom **Add part** bar and via **Insert
+  part before** on any existing Part). Total (`min_items`, `max_items`) and
+  per-kind (`min_count`, `max_count`) bounds display live counters and warnings,
+  disabling additions and duplicates whenever a total, per-kind, nesting-depth
+  (`MAX_NESTING_DEPTH = 8`) or total-revision-Parts (`500`) limit is reached.
+- **Nested groups and lists**: Group and homogeneous-list Parts (such as
+  **Two Columns** `left`/`right`, **Section** `items`, **Gallery** `photos`, or
+  **Reference Group** `items`) render recursive nested Composition editors up to
+  the schema depth limit. Paired two-column groups display side by side on wide
+  desktops and stack cleanly on narrow viewports (including 360px phones).
+- **Part actions and ID lifecycle**:
+  - **Insert before** (`+`) inserts any allowed Part kind at the exact index
+    with a fresh revision-unique Part ID (`[A-Za-z0-9_-]{1,64}`).
+  - **Collapse / Expand** toggles the Part body (`aria-expanded`) and shows a
+    compact text-safe summary when collapsed. Collapsed Parts containing a
+    server validation error auto-expand on submit so the inline JSON Pointer
+    error is immediately visible and focusable.
+  - **Pointer drag-and-drop reorder**: Drag any Part's grip handle to reorder
+    within a container or drop into a compatible nested container while
+    preserving exact existing Part IDs. Press `Escape` to cancel an active drag.
+  - **Keyboard reorder**: Use **Move up**, **Move down**, and **Move into
+    group** (which lists only non-cyclic compatible destination containers with
+    available capacity and depth) to reorganize Parts while preserving every
+    existing Part ID.
+  - **Duplicate**: Deep-copies the Part and its entire nested subtree right
+    after the original, generating distinct fresh Part IDs at every nested level.
+  - **Delete**: Removes the Part and its nested subtree, moving keyboard focus
+    cleanly to the nearest surviving sibling or the container's add control.
+
+### Structured rich-text editor
+
+Every `rich_text` field edits the versioned v1 JSON document (`{ version: 1,
+blocks: [...] }`) directly without emitting or storing HTML strings:
+
+- **Schema feature flags**: Block buttons (`paragraph`, `heading` H1–H6,
+  `bullet_list`, `ordered_list` with nested lists up to `max_depth`), inline
+  mark toggles (**Bold** `strong`, **Italic** `emphasis`), **External link**
+  (`http://`/`https://` `href` validation), and **Entry link** (`entry_link`
+  calling the Space-scoped Entry picker filtered by `allowed_types`) render only
+  when enabled in the field's schema constraints.
+- **Character limit and text-safe preview**: A live Unicode scalar character
+  counter tracks `max_chars`. The live structured preview renders exclusively
+  through React text nodes—literal `<script>` or `<img onerror=alert(1)>` text
+  stays plain text with zero HTML parsing or script execution.
+
+### Space-scoped Entry reference picker
+
+Single (`multiple: false`) and bounded-list (`multiple: true`) `entry_ref`
+fields, reusable-Entry Parts (`reusable_ref`), and `rich_text` `entry_link`
+nodes open a Space-scoped picker backed by `GET /v1/manage/entries`:
+
+- Lists only authorized, non-archived Entries inside the active Space, filtered
+  by the field's `allowed_types` and `reusable_only` constraints, with live
+  search by title, slug, type key or Entry ID.
+- Stores only the target Entry ID (`target_id` / string / string array), never
+  copied content or cross-Space references.
+
+### Undo, redo and keyboard shortcuts
+
+The draft form maintains an in-editor Undo/Redo stack covering both structural
+changes (insert, move, duplicate, delete, list/block edits, reference picks) and
+value edits, restoring keyboard focus cleanly after insert, move, duplicate,
+delete, undo and redo.
+
+| Shortcut | Scope | Action |
+| --- | --- | --- |
+| `Ctrl+Z` / `Cmd+Z` | Draft form | Undo last structural or value change and restore focus |
+| `Ctrl+Shift+Z` / `Cmd+Shift+Z` / `Ctrl+Y` | Draft form | Redo undone change and restore focus |
+| `Alt+ArrowUp` | Focused Part header | Move Part up within its Composition (preserves Part ID) |
+| `Alt+ArrowDown` | Focused Part header | Move Part down within its Composition (preserves Part ID) |
+| `Escape` | Active drag or Entry picker | Cancel drag reorder or close picker and restore focus |
 
 ## Browse and upload media
 
@@ -324,8 +409,18 @@ round-trips, inline RFC 6901 JSON Pointer validation errors (`aria-invalid`,
 `aria-describedby` and top error summary), read-only/hidden field enforcement
 and mid-flight `403 field_forbidden` recovery, in-app and `beforeunload`
 unsaved-change guards, `409` stale-version conflicts preserving user input
-(keep/reload/copy), unsupported and unknown field preservation (`composition`,
-`rich_text`, future field kinds), sibling reorder, permitted vs prohibited
+(keep/reload/copy), unknown and future field kind preservation, visual
+Composition authoring (inline typed Part picker with total and per-kind min/max
+limits, `MAX_NESTING_DEPTH = 8` depth limits, nested two-column groups and
+homogeneous lists, insert at index, collapse/expand, pointer drag-and-drop and
+keyboard reorder including Move into group preserving Part IDs, duplicate
+generating distinct fresh nested IDs, delete, in-editor undo/redo and focus
+restoration), structured JSON `rich_text` editing (schema feature flags,
+headings/lists/marks/external links/internal `entry_link`, literal
+`<img onerror=alert(1)>` XSS safety, and nested Part RFC 6901 validation
+auto-expanding collapsed Parts), Space-scoped `entry_ref` and reusable-Entry
+pickers filtered by allowed types with cross-Space isolation, sibling reorder,
+permitted vs prohibited
 moves, stale-version conflicts retaining selection, archive confirmation, reload
 persistence, complete state wipe on Space switch and session expiry, delegation,
 stale writes, revocation, the last administrator, pagination, recovery after a
