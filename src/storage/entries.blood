@@ -36,17 +36,17 @@ pub fn root(mut db: sanguine.storage.Connection, space_id: str) -> Key
 pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT parent_id, position, slug, locale, type_key, version, draft_id, published_id, published_path, archived_at, restricted
+        SELECT parent_id, position, slug, title, locale, type_key, version, draft_id, published_id, published_path, archived_at, restricted
         FROM entries WHERE space_id = ? AND id = ?
         """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
     if rows.is_empty() { fail .Missing }
     let row = rows[0]
     Entry {
         key: key.clone(), parent_id: optional(row[0])?, position: integer(row[1])?,
-        slug: text(row[2])?, locale: text(row[3])?, type_key: text(row[4])?,
-        version: integer(row[5])?, draft_id: text(row[6])?,
-        published_id: optional(row[7])?, published_path: optional(row[8])?,
-        archived_at: opt_integer(row[9])?, restricted: integer(row[10])? != 0,
+        slug: text(row[2])?, title: text(row[3])?, locale: text(row[4])?, type_key: text(row[5])?,
+        version: integer(row[6])?, draft_id: text(row[7])?,
+        published_id: optional(row[8])?, published_path: optional(row[9])?,
+        archived_at: opt_integer(row[10])?, restricted: integer(row[11])? != 0,
     }
 }
 
@@ -54,7 +54,7 @@ pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
 pub fn revision(mut db: sanguine.storage.Connection, key: Key, id: str) -> Revision
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT type_key, slug, author_id, created_ms, schema_version, content
+        SELECT type_key, slug, title, author_id, created_ms, schema_version, content
         FROM revisions WHERE space_id = ? AND entry_id = ? AND id = ?
         """, [.Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone())])?
     if rows.is_empty() { fail .Missing }
@@ -62,8 +62,8 @@ pub fn revision(mut db: sanguine.storage.Connection, key: Key, id: str) -> Revis
     Revision {
         key: key.clone(), id: id.clone(), type_key: text(row[0])?,
         snapshot: Draft {
-            slug: text(row[1])?, author_id: text(row[2])?, created_ms: integer(row[3])?,
-            schema_version: integer(row[4])?, content: text(row[5])?,
+            slug: text(row[1])?, title: text(row[2])?, author_id: text(row[3])?, created_ms: integer(row[4])?,
+            schema_version: integer(row[5])?, content: text(row[6])?,
         },
     }
 }
@@ -103,11 +103,11 @@ priv fn insert_entry(mut db: sanguine.storage.Connection, key: Key, parent: Opti
     let id = new_id(mut db)?
     let parent_id: sanguine.storage.Value = match parent { .Some(p) => .Text(p.clone()), .None => .Null }
     let _ = db.execute("""
-        INSERT INTO entries (space_id, id, parent_id, position, slug, locale, type_key, version, draft_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+        INSERT INTO entries (space_id, id, parent_id, position, slug, title, locale, type_key, version, draft_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         """, [
         .Text(key.space_id.clone()), .Text(key.id.clone()), parent_id, .Integer(pos),
-        .Text(draft.slug.clone()), .Text(locale.clone()), .Text(type_key.clone()), .Text(id.clone()),
+        .Text(draft.slug.clone()), .Text(draft.title.clone()), .Text(locale.clone()), .Text(type_key.clone()), .Text(id.clone()),
     ]) catch {
         sanguine.storage.Error.Constraint => fail slug_failure(mut db, key, parent, locale, draft.slug)?,
         _ => ?,
@@ -119,11 +119,11 @@ priv fn insert_entry(mut db: sanguine.storage.Connection, key: Key, parent: Opti
 priv fn append_revision(mut db: sanguine.storage.Connection, key: Key, id: str, type_key: str, draft: Draft)
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
     let _ = db.execute("""
-        INSERT INTO revisions (space_id, entry_id, id, type_key, slug, author_id, created_ms, schema_version, content)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO revisions (space_id, entry_id, id, type_key, slug, title, author_id, created_ms, schema_version, content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, [
         .Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone()), .Text(type_key.clone()),
-        .Text(draft.slug.clone()), .Text(draft.author_id.clone()), .Integer(draft.created_ms),
+        .Text(draft.slug.clone()), .Text(draft.title.clone()), .Text(draft.author_id.clone()), .Integer(draft.created_ms),
         .Integer(draft.schema_version), .Text(draft.content.clone()),
     ])?
 }
@@ -174,13 +174,13 @@ priv fn mark_archived(mut db: sanguine.storage.Connection, entry: Entry, archive
     if changed != 1 { fail .Conflict }
 }
 
-priv fn advance_draft(mut db: sanguine.storage.Connection, entry: Entry, id: str, slug: str)
+priv fn advance_draft(mut db: sanguine.storage.Connection, entry: Entry, id: str, slug: str, title: str)
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let changed = db.execute("""
-        UPDATE entries SET slug = ?, draft_id = ?, version = version + 1
+        UPDATE entries SET slug = ?, title = ?, draft_id = ?, version = version + 1
         WHERE space_id = ? AND id = ? AND version = ?
         """, [
-        .Text(slug.clone()), .Text(id.clone()), .Text(entry.key.space_id.clone()),
+        .Text(slug.clone()), .Text(title.clone()), .Text(id.clone()), .Text(entry.key.space_id.clone()),
         .Text(entry.key.id.clone()), .Integer(entry.version),
     ]) catch {
         sanguine.storage.Error.Constraint => fail slug_failure(mut db, entry.key, entry.parent_id, entry.locale, slug)?,

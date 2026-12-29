@@ -112,6 +112,12 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_download_asset_content` | `downloadAssetContent` | `GET /v1/manage/assets/{id}/content` | `true` | `false` | `true` | Download authorized raw asset bytes (returned as base64 with `content_type` and `content_disposition`). |
 | `sanguine_list_asset_variants` | `listAssetVariants` | `GET /v1/manage/assets/{id}/variants` | `true` | `false` | `true` | List bounded image transform presets, resolved dimensions, cache status, and variant URLs for an authorized image asset. |
 | `sanguine_get_asset_variant` | `getAssetVariant` | `GET /v1/manage/assets/{id}/variants/{preset}` | `true` | `false` | `true` | Generate on demand or fetch a cached metadata-stripped derivative image variant (`thumb`, `card`, `hero`) as base64. |
+| `sanguine_list_entries` | `listEntries` | `GET /v1/manage/entries` | `true` | `false` | `true` | List authorized child Entries of a parent Entry or the Space root, filtered by `view_draft` before pagination. |
+| `sanguine_create_entry` | `createEntry` | `POST /v1/manage/entries` | `false` | `false` | `false` | Create a typed child Entry with `parent_id`, `type_key`, `slug`, `title`, initial `content`, and optional `position`, `schema_version`, and `locale`. |
+| `sanguine_get_entry` | `getEntry` | `GET /v1/manage/entries/{id}` | `true` | `false` | `true` | Read Entry metadata, authorized breadcrumbs, revision pointers, and current draft payload. |
+| `sanguine_save_entry_draft` | `saveEntryDraft` | `PUT /v1/manage/entries/{id}/draft` | `false` | `false` | `false` | Append a schema-validated immutable draft revision guarded by `expected_version` without altering published pointers. |
+| `sanguine_move_entry` | `moveEntry` | `POST /v1/manage/entries/{id}/move` | `false` | `false` | `false` | Move or reorder an Entry under `destination_parent_id` at `position` guarded by `expected_version`. |
+| `sanguine_archive_entry` | `archiveEntry` | `POST /v1/manage/entries/{id}/archive` | `false` | `true` | `false` | Archive an empty, unpublished, unreferenced Entry guarded by `expected_version`. |
 
 ### Tool errors
 
@@ -138,6 +144,7 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://me` | `GET /v1/manage/me` | `SANGUINE_API_TOKEN` | Authenticated principal and Space metadata. |
 | `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
+| `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root child Entries in the authenticated Space. |
 
 Unknown resource URIs return JSON-RPC error `-32002`.
 

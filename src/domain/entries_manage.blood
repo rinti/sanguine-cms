@@ -1,0 +1,650 @@
+namespace sanguine.entries
+
+/// Authorized ancestor breadcrumb returned on Entry detail responses.
+@derive(Eq, Show, std.Json)
+pub struct Breadcrumb {
+    pub id: str,
+    pub slug: str,
+    pub title: str,
+    pub type_key: str,
+}
+
+/// Entry metadata item returned by paginated child listings.
+@derive(Eq, Show, std.Json)
+pub struct EntrySummary {
+    pub id: str,
+    pub space_id: str,
+    pub parent_id: Option<str>,
+    pub position: i64,
+    pub slug: str,
+    pub title: str,
+    pub locale: str,
+    pub type_key: str,
+    pub schema_version: i64,
+    pub version: i64,
+    pub draft_revision_id: str,
+    pub published_revision_id: Option<str>,
+    pub published_path: Option<str>,
+    pub archived_at: Option<i64>,
+    pub restricted: bool,
+}
+
+/// Paginated child listing response. Omits total counts so callers never learn hidden Entry counts.
+@derive(Eq, Show, std.Json)
+pub struct EntryPage {
+    pub parent_id: Option<str>,
+    pub items: Vec<EntrySummary>,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+/// Full Entry metadata, authorized breadcrumbs, and current draft revision payload.
+@derive(Eq, Show)
+pub struct EntryDetail {
+    pub id: str,
+    pub space_id: str,
+    pub parent_id: Option<str>,
+    pub position: i64,
+    pub slug: str,
+    pub title: str,
+    pub locale: str,
+    pub type_key: str,
+    pub schema_version: i64,
+    pub version: i64,
+    pub draft_revision_id: str,
+    pub published_revision_id: Option<str>,
+    pub published_path: Option<str>,
+    pub archived_at: Option<i64>,
+    pub restricted: bool,
+    pub author_id: str,
+    pub created_ms: i64,
+    pub breadcrumbs: Vec<Breadcrumb>,
+    pub content: str,
+}
+
+/// Serialize `EntryDetail` to JSON with `content` embedded as a raw JSON object (never double-encoded).
+pub fn EntryDetail.to_json(detail: EntryDetail) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", detail.id)
+    w.field_str("space_id", detail.space_id)
+    match detail.parent_id {
+        .Some(v) => w.field_str("parent_id", v),
+        .None => w.field_null("parent_id"),
+    }
+    w.field_i64("position", detail.position)
+    w.field_str("slug", detail.slug)
+    w.field_str("title", detail.title)
+    w.field_str("locale", detail.locale)
+    w.field_str("type_key", detail.type_key)
+    w.field_i64("schema_version", detail.schema_version)
+    w.field_i64("version", detail.version)
+    w.field_str("draft_revision_id", detail.draft_revision_id)
+    match detail.published_revision_id {
+        .Some(v) => w.field_str("published_revision_id", v),
+        .None => w.field_null("published_revision_id"),
+    }
+    match detail.published_path {
+        .Some(v) => w.field_str("published_path", v),
+        .None => w.field_null("published_path"),
+    }
+    match detail.archived_at {
+        .Some(v) => w.field_i64("archived_at", v),
+        .None => w.field_null("archived_at"),
+    }
+    w.field_bool("restricted", detail.restricted)
+    w.field_str("author_id", detail.author_id)
+    w.field_i64("created_ms", detail.created_ms)
+    w.field("breadcrumbs", detail.breadcrumbs)
+    w.field_raw("content", detail.content)?
+    w.end_object()
+    w.finish()
+}
+
+/// Parameters for creating a new child Entry via the authenticated management API.
+@derive(Eq, Show)
+pub struct CreateEntryInput {
+    pub parent_id: Option<str> = .None,
+    pub type_key: str,
+    pub slug: str,
+    pub title: str,
+    pub content: str,
+    pub position: Option<i64> = .None,
+    pub schema_version: Option<i64> = .None,
+    pub locale: Option<str> = .None,
+}
+
+/// Query parameters for listing authorized children of a parent Entry or Space root.
+@derive(Eq, Show)
+pub struct ListEntriesQuery {
+    pub parent_id: Option<str> = .None,
+    pub include_archived: bool = false,
+    pub limit: i64 = 50,
+    pub offset: i64 = 0,
+}
+
+/// Parameters for saving a new immutable draft revision on an existing Entry.
+@derive(Eq, Show)
+pub struct SaveDraftInput {
+    pub expected_version: i64,
+    pub content: str,
+    pub title: Option<str> = .None,
+    pub slug: Option<str> = .None,
+    pub schema_version: Option<i64> = .None,
+}
+
+/// Parameters for moving or reordering an Entry under a destination parent.
+@derive(Eq, Show)
+pub struct MoveEntryInput {
+    pub expected_version: i64,
+    pub destination_parent_id: str,
+    pub position: i64,
+}
+
+priv fn valid_entry_title(title: str) -> bool {
+    valid_label(title) && title.len() <= 256
+}
+
+priv fn valid_entry_locale(locale: str) -> bool {
+    valid_label(locale) && locale.len() <= 64
+}
+
+priv fn unknown_schema_error() -> sanguine.schema.ValidationError {
+    let issue = sanguine.schema.ValidationIssue {
+        code: "unknown_schema",
+        path: "",
+        message: "content type or schema version is not registered",
+    }
+    sanguine.schema.ValidationError {
+        code: issue.code.clone(),
+        path: issue.path.clone(),
+        message: issue.message.clone(),
+        issues: [issue],
+    }
+}
+
+/// Enforce an action on a specific Entry ID in `actor.space_id`.
+/// Returns identical `Error.Missing` for nonexistent, cross-Space, and non-visible unauthorized IDs.
+/// Returns `Error.Forbidden` when the caller holds `view_draft` on the Entry but lacks the write action.
+priv fn require_entry_permission(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    action: str,
+) -> Entry needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if !sanguine.schema.valid_entry_id(entry_id) { fail .Missing }
+    let key = Key { space_id: actor.space_id.clone(), id: entry_id.clone() }
+    let entry = read(mut db, key)?
+    let caps = sanguine.policy.effective(
+        mut db,
+        actor.space_id,
+        actor.principal_id,
+        sanguine.policy.Scope { kind: "entry", id: entry_id.clone() },
+    )?
+    let allowed = match action {
+        "edit" => caps.can_edit,
+        _ => caps.actions.contains(action),
+    }
+    if !allowed {
+        if action != "view_draft" && caps.actions.contains("view_draft") {
+            fail .Forbidden
+        }
+        fail .Missing
+    }
+    entry
+}
+
+/// Verify the caller holds `move` on every descendant in `source_key`'s subtree.
+priv fn require_descendant_move(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    source_key: Key,
+) needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("""
+        WITH RECURSIVE descendants(id) AS (
+            SELECT id FROM entries WHERE space_id = ?1 AND parent_id = ?2
+            UNION ALL
+            SELECT e.id FROM entries e JOIN descendants d ON e.parent_id = d.id
+            WHERE e.space_id = ?1
+        )
+        SELECT id FROM descendants
+        """, [.Text(source_key.space_id.clone()), .Text(source_key.id.clone())])?
+    for row in rows {
+        let desc_id = text(row[0])?
+        let caps = sanguine.policy.effective(
+            mut db,
+            actor.space_id,
+            actor.principal_id,
+            sanguine.policy.Scope { kind: "entry", id: desc_id },
+        )?
+        if !caps.actions.contains("move") {
+            if caps.actions.contains("view_draft") { fail .Forbidden }
+            fail .Missing
+        }
+    }
+}
+
+/// True if `key` itself or any descendant in its subtree has a published revision.
+priv fn branch_has_published(mut db: sanguine.storage.Connection, key: Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        WITH RECURSIVE branch(id, published_id) AS (
+            SELECT id, published_id FROM entries WHERE space_id = ?1 AND id = ?2
+            UNION ALL
+            SELECT e.id, e.published_id FROM entries e JOIN branch b ON e.parent_id = b.id
+            WHERE e.space_id = ?1
+        )
+        SELECT count(published_id) FROM branch
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    integer(rows[0][0])? != 0
+}
+
+/// Load ordered ancestor breadcrumbs (root-most first, down to direct parent), keeping only
+/// ancestors on which `actor` holds live `view_draft` permission.
+priv fn authorized_breadcrumbs(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry: Entry,
+) -> Vec<Breadcrumb> needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let .Some(pid) = entry.parent_id else { return [] }
+    let rows = db.query("""
+        WITH RECURSIVE chain(id, parent_id, slug, title, type_key, depth) AS (
+            SELECT id, parent_id, slug, title, type_key, 1
+            FROM entries WHERE space_id = ?1 AND id = ?2
+            UNION ALL
+            SELECT e.id, e.parent_id, e.slug, e.title, e.type_key, c.depth + 1
+            FROM entries e JOIN chain c ON e.space_id = ?1 AND e.id = c.parent_id
+            WHERE c.depth < 128
+        )
+        SELECT id, slug, title, type_key FROM chain ORDER BY depth DESC
+        """, [.Text(actor.space_id.clone()), .Text(pid.clone())])?
+    let out: Vec<Breadcrumb> = []
+    for row in rows {
+        let aid = text(row[0])?
+        let caps = sanguine.policy.effective(
+            mut db,
+            actor.space_id,
+            actor.principal_id,
+            sanguine.policy.Scope { kind: "entry", id: aid.clone() },
+        )?
+        if !caps.actions.contains("view_draft") { continue }
+        out.push(Breadcrumb {
+            id: aid,
+            slug: text(row[1])?,
+            title: text(row[2])?,
+            type_key: text(row[3])?,
+        })
+    }
+    out
+}
+
+priv fn build_entry_detail(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry: Entry,
+) -> EntryDetail needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rev = revision(mut db, entry.key, entry.draft_id)?
+    let crumbs = authorized_breadcrumbs(mut db, actor, entry)?
+    EntryDetail {
+        id: entry.key.id.clone(),
+        space_id: entry.key.space_id.clone(),
+        parent_id: entry.parent_id.clone(),
+        position: entry.position,
+        slug: entry.slug.clone(),
+        title: entry.title.clone(),
+        locale: entry.locale.clone(),
+        type_key: entry.type_key.clone(),
+        schema_version: rev.snapshot.schema_version,
+        version: entry.version,
+        draft_revision_id: entry.draft_id.clone(),
+        published_revision_id: entry.published_id.clone(),
+        published_path: entry.published_path.clone(),
+        archived_at: entry.archived_at,
+        restricted: entry.restricted,
+        author_id: rev.snapshot.author_id.clone(),
+        created_ms: rev.snapshot.created_ms,
+        breadcrumbs: crumbs,
+        content: rev.snapshot.content.clone(),
+    }
+}
+
+/// Authenticated child Entry creation executed inside one SQLite write transaction.
+/// Enforces `create` on destination parent, validates typed content (including nested
+/// Compositions, rich text, and Entry references with live `view_draft`), shifts siblings
+/// when an explicit `position` is given, indexes reverse usage, and records audit/outbox rows.
+pub fn create_entry_managed(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    input: CreateEntryInput,
+    request_id: str = "",
+) -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    db.transaction { mut tx =>
+        let parent_entry = match input.parent_id {
+            .Some(pid) => require_entry_permission(mut tx, actor, pid, "create")?,
+            .None => {
+                let root_key = root(mut tx, actor.space_id)?
+                let caps = sanguine.policy.effective(
+                    mut tx,
+                    actor.space_id,
+                    actor.principal_id,
+                    sanguine.policy.Scope { kind: "entry", id: root_key.id.clone() },
+                )?
+                if !caps.actions.contains("create") { fail Error.Forbidden }
+                read(mut tx, root_key)?
+            },
+        }
+        if parent_entry.archived_at.is_some() { fail Error.Archived }
+        if !valid_entry_title(input.title) { fail Error.InvalidDraft }
+        if input.slug.len() > 128 { fail Error.InvalidDraft }
+        let locale = match input.locale {
+            .Some(loc) => {
+                if !valid_entry_locale(loc) { fail Error.InvalidDraft }
+                loc.clone()
+            },
+            .None => parent_entry.locale.clone(),
+        }
+        if !valid_label(input.type_key) { fail Error.InvalidDraft }
+
+        let target_schema_version = match input.schema_version {
+            .Some(v) => {
+                if v < 1 { fail unknown_schema_error() }
+                if registry.get(input.type_key, v).is_none() { fail unknown_schema_error() }
+                v
+            },
+            .None => {
+                let .Some(latest) = registry.latest(input.type_key) else { fail unknown_schema_error() }
+                latest.version
+            },
+        }
+
+        let normalized_content = registry.normalize_json(input.type_key, target_schema_version, input.content)?
+        let draft = Draft {
+            slug: input.slug.clone(),
+            title: input.title.clone(),
+            author_id: actor.principal_id.clone(),
+            created_ms: sanguine.storage.now_ms(),
+            schema_version: target_schema_version,
+            content: normalized_content,
+        }
+        validate(draft, false)?
+
+        let refs = registry.extract_references(input.type_key, target_schema_version, draft.content)?
+        validate_extracted_references(mut tx, registry, actor.space_id, refs, .Some(actor.clone()))?
+
+        let parent_key = parent_entry.key.clone()
+        let count = child_count(mut tx, parent_key)?
+        let pos = match input.position {
+            .Some(p) => {
+                if p < 0 || p > count { fail Error.InvalidPosition }
+                p
+            },
+            .None => count,
+        }
+        if pos < count {
+            shift(mut tx, parent_key, count, pos, count, 1)?
+        }
+
+        let key = Key { space_id: actor.space_id.clone(), id: new_id(mut tx)? }
+        let created = insert_entry(mut tx, key, .Some(parent_key.id.clone()), pos, locale, input.type_key, draft)?
+        insert_entry_references(mut tx, key, created.draft_id, refs)?
+        record(mut tx, created, "entry.create", actor.principal_id, request_id, .None)?
+        build_entry_detail(mut tx, actor, created)?
+    }?
+}
+
+/// List direct children of `query.parent_id` (or Space root when omitted), filtered by live
+/// `view_draft` permission and archive visibility before applying `ORDER BY`, `LIMIT`, and `OFFSET`.
+pub fn list_entries_managed(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    query: ListEntriesQuery,
+) -> EntryPage needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if query.limit < 1 || query.limit > 100 || query.offset < 0 { fail .InvalidQuery }
+
+    let (target_parent_id, response_parent_id): (str, Option<str>) = match query.parent_id {
+        .Some(pid) => {
+            let _ = require_entry_permission(mut db, actor, pid, "view_draft")?
+            (pid.clone(), .Some(pid.clone()))
+        },
+        .None => {
+            let root_key = root(mut db, actor.space_id)?
+            let root_caps = sanguine.policy.effective(
+                mut db,
+                actor.space_id,
+                actor.principal_id,
+                sanguine.policy.Scope { kind: "entry", id: root_key.id.clone() },
+            )?
+            let shown_parent: Option<str> = if root_caps.actions.contains("view_draft") {
+                .Some(root_key.id.clone())
+            } else {
+                .None
+            }
+            (root_key.id, shown_parent)
+        },
+    }
+
+    let inc_flag: i64 = if query.include_archived { 1 } else { 0 }
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id = g.space_id AND p.id = g.principal_id AND p.disabled = 0
+            JOIN policy_nodes n ON n.space_id = g.space_id AND n.kind = 'entry'
+            WHERE g.space_id = ?1 AND g.principal_id = ?2 AND (
+                (g.kind = 'space' AND g.target = ?1 AND g.action IN ('admin', 'view_draft')) OR
+                (g.kind = 'entry' AND g.target = n.id AND g.action = 'view_draft'))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id = ?1 AND n.kind = 'entry' AND n.parent_id = a.id
+        )
+        SELECT
+            e.id, e.space_id, e.parent_id, e.position, e.slug, e.title, e.locale,
+            e.type_key, r.schema_version, e.version, e.draft_id, e.published_id,
+            e.published_path, e.archived_at, e.restricted
+        FROM entries e
+        JOIN allowed a ON a.id = e.id
+        JOIN revisions r ON r.space_id = e.space_id AND r.entry_id = e.id AND r.id = e.draft_id
+        WHERE e.space_id = ?1
+          AND e.parent_id = ?3
+          AND (?4 = 1 OR e.archived_at IS NULL)
+        ORDER BY e.position ASC, e.id ASC
+        LIMIT ?5 OFFSET ?6
+        """, [
+        .Text(actor.space_id.clone()),
+        .Text(actor.principal_id.clone()),
+        .Text(target_parent_id),
+        .Integer(inc_flag),
+        .Integer(query.limit + 1),
+        .Integer(query.offset),
+    ])?
+
+    let has_more = rows.len() > query.limit.to_u64()
+    let count = if has_more { query.limit.to_u64() } else { rows.len() }
+    let items: Vec<EntrySummary> = []
+    for i in 0..count {
+        let row = rows[i]
+        items.push(EntrySummary {
+            id: text(row[0])?,
+            space_id: text(row[1])?,
+            parent_id: optional(row[2])?,
+            position: integer(row[3])?,
+            slug: text(row[4])?,
+            title: text(row[5])?,
+            locale: text(row[6])?,
+            type_key: text(row[7])?,
+            schema_version: integer(row[8])?,
+            version: integer(row[9])?,
+            draft_revision_id: text(row[10])?,
+            published_revision_id: optional(row[11])?,
+            published_path: optional(row[12])?,
+            archived_at: opt_integer(row[13])?,
+            restricted: integer(row[14])? != 0,
+        })
+    }
+    EntryPage {
+        parent_id: response_parent_id,
+        items,
+        limit: query.limit,
+        offset: query.offset,
+        has_more,
+    }
+}
+
+/// Fetch one Entry's metadata, authorized breadcrumbs, and current draft revision payload.
+/// Returns identical `Error.Missing` for missing, cross-Space, and unauthorized Entry IDs.
+pub fn get_entry_managed(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+) -> EntryDetail needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let entry = require_entry_permission(mut db, actor, entry_id, "view_draft")?
+    build_entry_detail(mut db, actor, entry)?
+}
+
+/// Save a new immutable draft revision in one SQLite write transaction guarded by `expected_version`.
+/// Enforces `edit_own`/`edit_any`, validates typed content (including nested Compositions, rich text,
+/// and Entry references with live `view_draft`), updates reverse usage, preserves `published_id` and
+/// `published_path`, and writes an audit/outbox event.
+pub fn save_draft_managed(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    input: SaveDraftInput,
+    request_id: str = "",
+) -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    db.transaction { mut tx =>
+        let current = require_entry_permission(mut tx, actor, entry_id, "edit")?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != input.expected_version { fail Error.Conflict }
+
+        let current_rev = revision(mut tx, current.key, current.draft_id)?
+        let next_slug = match input.slug {
+            .Some(s) => {
+                if s.len() > 128 { fail Error.InvalidDraft }
+                s.clone()
+            },
+            .None => current.slug.clone(),
+        }
+        let next_title = match input.title {
+            .Some(t) => {
+                if !valid_entry_title(t) { fail Error.InvalidDraft }
+                t.clone()
+            },
+            .None => current.title.clone(),
+        }
+        let next_schema_version = match input.schema_version {
+            .Some(v) => {
+                if v < 1 { fail unknown_schema_error() }
+                if registry.get(current.type_key, v).is_none() { fail unknown_schema_error() }
+                v
+            },
+            .None => current_rev.snapshot.schema_version,
+        }
+
+        let normalized_content = registry.normalize_json(current.type_key, next_schema_version, input.content)?
+        let draft = Draft {
+            slug: next_slug,
+            title: next_title,
+            author_id: actor.principal_id.clone(),
+            created_ms: sanguine.storage.now_ms(),
+            schema_version: next_schema_version,
+            content: normalized_content,
+        }
+        let saved = persist_revision_typed(mut tx, registry, .Some(actor.clone()), current, draft, request_id)?
+        build_entry_detail(mut tx, actor, saved)?
+    }?
+}
+
+/// Move or reorder an Entry under `input.destination_parent_id` at zero-based `input.position`,
+/// guarded by `input.expected_version`, inside one SQLite write transaction.
+/// Enforces `move` on source and every affected descendant, plus `move` (+ `create` when changing
+/// parent) on destination parent; rejects cycles, archived targets, sibling slug collisions, and
+/// moving any branch containing a published Entry.
+pub fn move_entry_managed(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    input: MoveEntryInput,
+    request_id: str = "",
+) -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    db.transaction { mut tx =>
+        let entry = require_entry_permission(mut tx, actor, entry_id, "move")?
+        require_descendant_move(mut tx, actor, entry.key)?
+
+        if !sanguine.schema.valid_entry_id(input.destination_parent_id) { fail Error.Missing }
+        let dest_key = Key { space_id: actor.space_id.clone(), id: input.destination_parent_id.clone() }
+        let dest_entry = read(mut tx, dest_key)?
+        let dest_caps = sanguine.policy.effective(
+            mut tx,
+            actor.space_id,
+            actor.principal_id,
+            sanguine.policy.Scope { kind: "entry", id: dest_key.id.clone() },
+        )?
+        let same_parent = entry.parent_id == .Some(dest_key.id.clone())
+        let dest_allowed = if same_parent {
+            dest_caps.actions.contains("move")
+        } else {
+            dest_caps.actions.contains("move") && dest_caps.actions.contains("create")
+        }
+        if !dest_allowed {
+            if dest_caps.actions.contains("view_draft") { fail Error.Forbidden }
+            fail Error.Missing
+        }
+
+        if entry.archived_at.is_some() || dest_entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != input.expected_version { fail Error.Conflict }
+        if entry.parent_id.is_none() { fail Error.Root }
+
+        let moved = relocate(
+            mut tx,
+            entry.key,
+            input.expected_version,
+            .Some(dest_key),
+            input.position,
+            actor.principal_id,
+            request_id,
+        )?
+        build_entry_detail(mut tx, actor, moved)?
+    }?
+}
+
+/// Archive an empty, unpublished, unreferenced non-root Entry guarded by `expected_version`,
+/// enforcing `delete` permission inside one SQLite write transaction.
+pub fn archive_entry_managed(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    expected_version: i64,
+    request_id: str = "",
+) -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    db.transaction { mut tx =>
+        let current = require_entry_permission(mut tx, actor, entry_id, "delete")?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected_version { fail Error.Conflict }
+        if current.parent_id.is_none() { fail Error.Root }
+        if branch_has_published(mut tx, current.key)? { fail Error.PublishedBranch }
+        if has_active_children(mut tx, current.key)? { fail Error.HasChildren }
+        check_unreferenced(mut tx, current.key)?
+        let now = sanguine.storage.now_ms()
+        mark_archived(mut tx, current, now)?
+        let archived = read(mut tx, current.key)?
+        record(mut tx, archived, "entry.archive", actor.principal_id, request_id, .None)?
+        build_entry_detail(mut tx, actor, archived)?
+    }?
+}

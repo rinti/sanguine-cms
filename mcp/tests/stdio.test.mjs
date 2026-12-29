@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 20);
+  assert.equal(toolsList.result.tools.length, 26);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -295,13 +295,26 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(byName.get("sanguine_download_asset_content").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_list_asset_variants").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_get_asset_variant").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_list_entries").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_create_entry").annotations.readOnlyHint, false);
+  assert.equal(byName.get("sanguine_get_entry").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_save_entry_draft").annotations.readOnlyHint, false);
+  assert.equal(byName.get("sanguine_move_entry").annotations.readOnlyHint, false);
+  assert.equal(byName.get("sanguine_archive_entry").annotations.destructiveHint, true);
 
   // List resources
   const resourcesList = await client.request("resources/list");
   assert.equal(resourcesList.error, undefined);
   assert.deepEqual(
     resourcesList.result.resources.map((r) => r.uri),
-    ["sanguine://openapi", "sanguine://health", "sanguine://me", "sanguine://spaces", "sanguine://folders"],
+    [
+      "sanguine://openapi",
+      "sanguine://health",
+      "sanguine://me",
+      "sanguine://spaces",
+      "sanguine://folders",
+      "sanguine://entries",
+    ],
   );
 
   // Health, identity, spaces tools
@@ -496,6 +509,100 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const resFolders = await client.request("resources/read", { uri: "sanguine://folders" });
   assert.equal(resFolders.error, undefined);
   assert.deepEqual(JSON.parse(resFolders.result.contents[0].text).items, []);
+
+  const resEntries = await client.request("resources/read", { uri: "sanguine://entries" });
+  assert.equal(resEntries.error, undefined);
+  const rootEntries = JSON.parse(resEntries.result.contents[0].text);
+  assert.deepEqual(rootEntries.items, []);
+  assert.equal(typeof rootEntries.parent_id, "string");
+
+  // Entry tree & draft workflow over MCP
+  const sectionEntry = await client.callTool("sanguine_create_entry", {
+    parent_id: rootEntries.parent_id,
+    type_key: "index",
+    slug: "news",
+    title: "News",
+    content: { title: "News" },
+  });
+  assert.equal(sectionEntry.isError, false);
+  assert.equal(sectionEntry.payload.version, 1);
+
+  const articleEntry = await client.callTool("sanguine_create_entry", {
+    parent_id: sectionEntry.payload.id,
+    type_key: "article",
+    slug: "launch",
+    title: "Launch",
+    content: {
+      title: "Launch",
+      reading_minutes: 5,
+      featured: false,
+      category: "news",
+      author: { name: "Owner" },
+    },
+  });
+  assert.equal(articleEntry.isError, false);
+  assert.equal(articleEntry.payload.breadcrumbs.length, 2);
+
+  const listedEntries = await client.callTool("sanguine_list_entries", {
+    parent_id: sectionEntry.payload.id,
+    limit: 20,
+    offset: 0,
+  });
+  assert.equal(listedEntries.isError, false);
+  assert.equal(listedEntries.payload.items.length, 1);
+  assert.equal(listedEntries.payload.items[0].id, articleEntry.payload.id);
+
+  const fetchedEntry = await client.callTool("sanguine_get_entry", { id: articleEntry.payload.id });
+  assert.equal(fetchedEntry.isError, false);
+  assert.equal(fetchedEntry.payload.content.title, "Launch");
+
+  const savedDraft = await client.callTool("sanguine_save_entry_draft", {
+    id: articleEntry.payload.id,
+    expected_version: 1,
+    title: "Launch v2",
+    content: {
+      title: "Launch v2",
+      summary: "Updated summary",
+      reading_minutes: 6,
+      featured: true,
+      category: "release",
+      author: { name: "Owner" },
+    },
+  });
+  assert.equal(savedDraft.isError, false);
+  assert.equal(savedDraft.payload.version, 2);
+  assert.notEqual(savedDraft.payload.draft_revision_id, articleEntry.payload.draft_revision_id);
+
+  const staleDraft = await client.callTool("sanguine_save_entry_draft", {
+    id: articleEntry.payload.id,
+    expected_version: 1,
+    content: {
+      title: "Stale",
+      reading_minutes: 3,
+      featured: false,
+      category: "news",
+      author: { name: "Owner" },
+    },
+  });
+  assert.equal(staleDraft.isError, true);
+  assert.equal(staleDraft.payload.error.status, 409);
+
+  const movedEntry = await client.callTool("sanguine_move_entry", {
+    id: articleEntry.payload.id,
+    expected_version: 2,
+    destination_parent_id: rootEntries.parent_id,
+    position: 0,
+  });
+  assert.equal(movedEntry.isError, false);
+  assert.equal(movedEntry.payload.parent_id, rootEntries.parent_id);
+  assert.equal(movedEntry.payload.position, 0);
+
+  const archivedEntry = await client.callTool("sanguine_archive_entry", {
+    id: articleEntry.payload.id,
+    expected_version: movedEntry.payload.version,
+  });
+  assert.equal(archivedEntry.isError, false);
+  assert.ok(typeof archivedEntry.payload.archived_at === "number");
 
   // Media workflow over MCP: create folders -> upload PNG & PDF -> list -> get -> patch -> stale 409 -> download -> archive
   const rootFolder = await client.callTool("sanguine_create_folder", { name: "Editorial" });

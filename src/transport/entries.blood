@@ -1,0 +1,422 @@
+namespace sanguine.transport
+
+priv const ENTRIES_LIST: u32 = 21
+priv const ENTRIES_CREATE: u32 = 22
+priv const ENTRY_GET: u32 = 23
+priv const ENTRY_SAVE_DRAFT: u32 = 24
+priv const ENTRY_MOVE: u32 = 25
+priv const ENTRY_ARCHIVE: u32 = 26
+
+priv enum EntryHttpError {
+    Fault(Fault, str),
+    Custom { status: u16, code: str, path: str },
+}
+
+priv fn join_content_pointer(path: str) -> str {
+    if path.is_empty() { return "/content" }
+    if path.starts_with("/") { return "/content$path" }
+    "/content/$path"
+}
+
+priv fn raw_json_object(cursor: std.json.Cursor, field_path: str) -> str fails { EntryHttpError } {
+    let kind = cursor.kind() catch { _ => fail .Fault(.BadRequest, field_path.clone()) }
+    if !(kind is .Object) { fail .Fault(.BadRequest, field_path.clone()) }
+    let raw = cursor.raw() catch { _ => fail .Fault(.BadRequest, field_path.clone()) }
+    std.text.from_utf8_slice(raw) catch { _ => fail .Fault(.InvalidUtf8, field_path.clone()) }
+}
+
+priv fn parse_list_entries_query(raw_bytes: [u8]) -> sanguine.entries.ListEntriesQuery fails { EntryHttpError } {
+    let pairs = parse_query_str(raw_bytes) catch { fault => fail .Fault(fault, "") }
+    let parent_id: Option<str> = .None
+    let include_archived = false
+    let limit: i64 = 50
+    let offset: i64 = 0
+    let seen_parent = false
+    let seen_inc = false
+    let seen_limit = false
+    let seen_offset = false
+    for pair in pairs {
+        let (k, v) = pair
+        match k {
+            "parent_id" => {
+                if seen_parent || v.is_empty() { fail .Fault(.BadRequest, "") }
+                seen_parent = true
+                parent_id = .Some(v.clone())
+            },
+            "include_archived" => {
+                if seen_inc { fail .Fault(.BadRequest, "") }
+                seen_inc = true
+                if v == "true" { include_archived = true }
+                else if v == "false" { include_archived = false }
+                else { fail .Fault(.BadRequest, "") }
+            },
+            "limit" => {
+                if seen_limit { fail .Fault(.BadRequest, "") }
+                seen_limit = true
+                limit = parse_i64_strict(v) catch { fault => fail .Fault(fault, "") }
+            },
+            "offset" => {
+                if seen_offset { fail .Fault(.BadRequest, "") }
+                seen_offset = true
+                offset = parse_i64_strict(v) catch { fault => fail .Fault(fault, "") }
+            },
+            _ => fail .Fault(.BadRequest, ""),
+        }
+    }
+    sanguine.entries.ListEntriesQuery { parent_id, include_archived, limit, offset }
+}
+
+priv fn decode_create_entry(body: [u8]) -> sanguine.entries.CreateEntryInput fails { EntryHttpError } {
+    if body.is_empty() { fail .Fault(.BadRequest, "") }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+    let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+    let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+    if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+
+    let parent_id: Option<str> = .None
+    let seen_parent = false
+    let type_key: Option<str> = .None
+    let slug: Option<str> = .None
+    let title: Option<str> = .None
+    let content: Option<str> = .None
+    let position: Option<i64> = .None
+    let seen_position = false
+    let schema_version: Option<i64> = .None
+    let seen_schema_version = false
+    let locale: Option<str> = .None
+    let seen_locale = false
+
+    loop {
+        let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+        match key {
+            "parent_id" => {
+                if seen_parent { fail .Fault(.BadRequest, "/parent_id") }
+                seen_parent = true
+                let vk = field.value.kind() catch { _ => fail .Fault(.BadRequest, "/parent_id") }
+                match vk {
+                    .Null => parent_id = .None,
+                    .Str => {
+                        let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/parent_id") }
+                        if s.is_empty() { fail .Fault(.BadRequest, "/parent_id") }
+                        parent_id = .Some(s)
+                    },
+                    _ => fail .Fault(.BadRequest, "/parent_id"),
+                }
+            },
+            "type_key" => {
+                if type_key.is_some() { fail .Fault(.BadRequest, "/type_key") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/type_key") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/type_key") }
+                type_key = .Some(s)
+            },
+            "slug" => {
+                if slug.is_some() { fail .Fault(.BadRequest, "/slug") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/slug") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/slug") }
+                slug = .Some(s)
+            },
+            "title" => {
+                if title.is_some() { fail .Fault(.BadRequest, "/title") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/title") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/title") }
+                title = .Some(s)
+            },
+            "content" => {
+                if content.is_some() { fail .Fault(.BadRequest, "/content") }
+                content = .Some(raw_json_object(field.value, "/content")?)
+            },
+            "position" => {
+                if seen_position { fail .Fault(.BadRequest, "/position") }
+                seen_position = true
+                let p = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/position") }
+                if p < 0 { fail .Custom { status: 400, code: "invalid_position", path: "/position" } }
+                position = .Some(p)
+            },
+            "schema_version" => {
+                if seen_schema_version { fail .Fault(.BadRequest, "/schema_version") }
+                seen_schema_version = true
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/schema_version") }
+                if v < 1 { fail .Fault(.BadRequest, "/schema_version") }
+                schema_version = .Some(v)
+            },
+            "locale" => {
+                if seen_locale { fail .Fault(.BadRequest, "/locale") }
+                seen_locale = true
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/locale") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/locale") }
+                locale = .Some(s)
+            },
+            _ => fail .Fault(.BadRequest, "/$key"),
+        }
+    }
+
+    let .Some(tk) = type_key else { fail .Fault(.BadRequest, "/type_key") }
+    let .Some(sl) = slug else { fail .Fault(.BadRequest, "/slug") }
+    let .Some(ti) = title else { fail .Fault(.BadRequest, "/title") }
+    let .Some(co) = content else { fail .Fault(.BadRequest, "/content") }
+
+    sanguine.entries.CreateEntryInput {
+        parent_id,
+        type_key: tk,
+        slug: sl,
+        title: ti,
+        content: co,
+        position,
+        schema_version,
+        locale,
+    }
+}
+
+priv fn decode_save_draft(body: [u8]) -> sanguine.entries.SaveDraftInput fails { EntryHttpError } {
+    if body.is_empty() { fail .Fault(.BadRequest, "") }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+    let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+    let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+    if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+
+    let expected_version: Option<i64> = .None
+    let content: Option<str> = .None
+    let title: Option<str> = .None
+    let slug: Option<str> = .None
+    let schema_version: Option<i64> = .None
+
+    loop {
+        let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+        match key {
+            "expected_version" => {
+                if expected_version.is_some() { fail .Fault(.BadRequest, "/expected_version") }
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/expected_version") }
+                if v < 1 { fail .Fault(.BadRequest, "/expected_version") }
+                expected_version = .Some(v)
+            },
+            "content" => {
+                if content.is_some() { fail .Fault(.BadRequest, "/content") }
+                content = .Some(raw_json_object(field.value, "/content")?)
+            },
+            "title" => {
+                if title.is_some() { fail .Fault(.BadRequest, "/title") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/title") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/title") }
+                title = .Some(s)
+            },
+            "slug" => {
+                if slug.is_some() { fail .Fault(.BadRequest, "/slug") }
+                slug = .Some(field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/slug") })
+            },
+            "schema_version" => {
+                if schema_version.is_some() { fail .Fault(.BadRequest, "/schema_version") }
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/schema_version") }
+                if v < 1 { fail .Fault(.BadRequest, "/schema_version") }
+                schema_version = .Some(v)
+            },
+            _ => fail .Fault(.BadRequest, "/$key"),
+        }
+    }
+
+    let .Some(ev) = expected_version else { fail .Fault(.BadRequest, "/expected_version") }
+    let .Some(co) = content else { fail .Fault(.BadRequest, "/content") }
+
+    sanguine.entries.SaveDraftInput {
+        expected_version: ev,
+        content: co,
+        title,
+        slug,
+        schema_version,
+    }
+}
+
+priv fn decode_move_entry(body: [u8]) -> sanguine.entries.MoveEntryInput fails { EntryHttpError } {
+    if body.is_empty() { fail .Fault(.BadRequest, "") }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+    let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+    let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+    if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+
+    let expected_version: Option<i64> = .None
+    let destination_parent_id: Option<str> = .None
+    let position: Option<i64> = .None
+
+    loop {
+        let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+        match key {
+            "expected_version" => {
+                if expected_version.is_some() { fail .Fault(.BadRequest, "/expected_version") }
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/expected_version") }
+                if v < 1 { fail .Fault(.BadRequest, "/expected_version") }
+                expected_version = .Some(v)
+            },
+            "destination_parent_id" => {
+                if destination_parent_id.is_some() { fail .Fault(.BadRequest, "/destination_parent_id") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/destination_parent_id") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/destination_parent_id") }
+                destination_parent_id = .Some(s)
+            },
+            "position" => {
+                if position.is_some() { fail .Fault(.BadRequest, "/position") }
+                let p = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/position") }
+                if p < 0 { fail .Custom { status: 400, code: "invalid_position", path: "/position" } }
+                position = .Some(p)
+            },
+            _ => fail .Fault(.BadRequest, "/$key"),
+        }
+    }
+
+    let .Some(ev) = expected_version else { fail .Fault(.BadRequest, "/expected_version") }
+    let .Some(dst) = destination_parent_id else { fail .Fault(.BadRequest, "/destination_parent_id") }
+    let .Some(pos) = position else { fail .Fault(.BadRequest, "/position") }
+
+    sanguine.entries.MoveEntryInput {
+        expected_version: ev,
+        destination_parent_id: dst,
+        position: pos,
+    }
+}
+
+priv fn decode_archive_entry(body: [u8]) -> i64 fails { EntryHttpError } {
+    if body.is_empty() { fail .Fault(.BadRequest, "") }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+    let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+    let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+    if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+
+    let expected_version: Option<i64> = .None
+    loop {
+        let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+        match key {
+            "expected_version" => {
+                if expected_version.is_some() { fail .Fault(.BadRequest, "/expected_version") }
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/expected_version") }
+                if v < 1 { fail .Fault(.BadRequest, "/expected_version") }
+                expected_version = .Some(v)
+            },
+            _ => fail .Fault(.BadRequest, "/$key"),
+        }
+    }
+
+    let .Some(ev) = expected_version else { fail .Fault(.BadRequest, "/expected_version") }
+    ev
+}
+
+priv fn entry_detail_response(status: u16, detail: sanguine.entries.EntryDetail) -> http.Response
+    fails { EntryHttpError } {
+    let encoded = detail.to_json() catch { _ => fail .Fault(.Internal, "") }
+    http.Response.text(status, move encoded).with_content_type("application/json")
+}
+
+priv fn entries_request(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    req: http.Request,
+    request_id: str,
+) -> http.Response
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    match req.route_id {
+        ENTRIES_LIST => {
+            let q = parse_list_entries_query(req.query())?
+            let page = sanguine.entries.list_entries_managed(mut db, actor, q)?
+            http.Response.json(200, page)
+        },
+        ENTRIES_CREATE => {
+            let input = decode_create_entry(req.body_bytes())?
+            let created = sanguine.entries.create_entry_managed(mut db, registry, actor, input, request_id)?
+            entry_detail_response(201, created)?
+        },
+        ENTRY_GET => {
+            let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            let detail = sanguine.entries.get_entry_managed(mut db, actor, entry_id)?
+            entry_detail_response(200, detail)?
+        },
+        ENTRY_SAVE_DRAFT => {
+            let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            let input = decode_save_draft(req.body_bytes())?
+            let saved = sanguine.entries.save_draft_managed(mut db, registry, actor, entry_id, input, request_id)?
+            entry_detail_response(200, saved)?
+        },
+        ENTRY_MOVE => {
+            let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            let input = decode_move_entry(req.body_bytes())?
+            let moved = sanguine.entries.move_entry_managed(mut db, actor, entry_id, input, request_id)?
+            entry_detail_response(200, moved)?
+        },
+        ENTRY_ARCHIVE => {
+            let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            let expected_version = decode_archive_entry(req.body_bytes())?
+            let archived = sanguine.entries.archive_entry_managed(mut db, actor, entry_id, expected_version, request_id)?
+            entry_detail_response(200, archived)?
+        },
+        _ => problem(.NotFound),
+    }
+}
+
+priv fn entries_problem(err: EntryHttpError) -> http.Response {
+    match err {
+        .Fault(fault, path) => problem(fault, path),
+        .Custom { status, code, path } => problem_detail(status, code, path),
+    }
+}
+
+priv fn entries_api(
+    db_path: str,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    req: http.Request,
+    request_id: str,
+) -> http.Response
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { EntryHttpError } {
+    let readonly = req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET
+    let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
+    let db = sanguine.storage.Connection.open(db_path, access) catch { _ => fail .Fault(.Internal, "") }
+    defer sanguine.storage.Connection.close(move db)
+    let work = try {
+        if readonly {
+            db.snapshot { mut tx =>
+                if !sanguine.identity.active(mut tx, actor)? { fail EntryHttpError.Fault(.Unauthorized, "") }
+                entries_request(mut tx, registry, actor, req, request_id)?
+            }?
+        } else {
+            db.transaction { mut tx =>
+                if !sanguine.identity.active(mut tx, actor)? { fail EntryHttpError.Fault(.Unauthorized, "") }
+                entries_request(mut tx, registry, actor, req, request_id)?
+            }?
+        }
+    } catch {
+        EntryHttpError.Fault(fault, path) => fail .Fault(fault, path),
+        EntryHttpError.Custom { status, code, path } => fail .Custom { status, code, path },
+        sanguine.entries.Error.Missing => fail .Fault(.NotFound, ""),
+        sanguine.entries.Error.Forbidden => fail .Fault(.Forbidden, ""),
+        sanguine.entries.Error.InvalidQuery => fail .Fault(.BadRequest, ""),
+        sanguine.entries.Error.InvalidPosition => fail .Custom { status: 400, code: "invalid_position", path: "/position" },
+        sanguine.entries.Error.InvalidDraft => fail .Custom { status: 422, code: "invalid_draft", path: "" },
+        sanguine.entries.Error.Conflict => fail .Custom { status: 409, code: "version_conflict", path: "" },
+        sanguine.entries.Error.DuplicateSlug => fail .Custom { status: 409, code: "duplicate_slug", path: "" },
+        sanguine.entries.Error.Root => fail .Custom { status: 409, code: "cannot_modify_root", path: "" },
+        sanguine.entries.Error.Cycle => fail .Custom { status: 409, code: "tree_cycle", path: "" },
+        sanguine.entries.Error.PublishedBranch => fail .Custom { status: 409, code: "published_branch", path: "" },
+        sanguine.entries.Error.PathTaken => fail .Custom { status: 409, code: "path_taken", path: "" },
+        sanguine.entries.Error.UnpublishedParent => fail .Custom { status: 409, code: "unpublished_parent", path: "" },
+        sanguine.entries.Error.Archived => fail .Custom { status: 409, code: "entry_archived", path: "" },
+        sanguine.entries.Error.HasChildren => fail .Custom { status: 409, code: "entry_has_children", path: "" },
+        sanguine.entries.Error.Referenced => fail .Custom { status: 409, code: "entry_referenced", path: "" },
+        sanguine.schema.ValidationError { code, path, .. } => {
+            let pointer = if code == "unknown_schema" { "" } else { join_content_pointer(path) }
+            fail .Custom { status: 422, code, path: pointer }
+        },
+        _ => fail .Fault(.Internal, ""),
+    }
+    work
+}

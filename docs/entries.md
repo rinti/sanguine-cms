@@ -5,8 +5,10 @@ from the repository root. Migration 2 adds `spaces`, `entries` and `revisions`,
 migration 8 persists `type_key` on every revision row alongside
 `schema_version`, migration 9 adds `entries.archived_at` plus the
 Space-scoped immutable `entry_references` reverse-usage table and archive guard
-trigger, and migration 10 adds `entries.restricted` for public visibility
-control. Run `./sanguine migrate` on an older store before opening it.
+trigger, migration 10 adds `entries.restricted` for public visibility control,
+and migration 11 adds `entries.title` and `revisions.title` (backfilled from
+existing `$.title` text values). Run `./sanguine migrate` on an older store
+before opening it.
 Try the [Blood example](../src/examples/entries.blood) in a fresh in-memory
 store. It ignores `SANGUINE_DB_PATH`.
 
@@ -78,16 +80,118 @@ cache-invalidation helpers see
 these operations behind permission and visibility checks when adding HTTP
 handlers.
 
-## Verification
+## Management HTTP API (`/v1/manage/entries`)
 
-Run the Entry integration tests from the repository root.
+All Entry management endpoints require a `manage`-scoped bearer credential (see
+[identity](identity.md) and [editorial permissions](policy.md)) and validate
+typed payloads against the built-in schema registry (`index`, `article`, `page`,
+`layout_page`, `rich_article`, `linked_article`, `callout`, and
+`reusable_article`). See [openapi.json](openapi.json) for full request and
+response schemas and [mcp.md](mcp.md) for the matching MCP tools and
+`sanguine://entries` resource.
+
+| Route | Permission | Behavior |
+| --- | --- | --- |
+| `POST /v1/manage/entries` | `create` on `parent_id` (or Space root when omitted) | Creates a child Entry with `type_key`, `slug`, `title`, typed `content`, and optional `position`, `schema_version` (defaults to latest registered version for `type_key`), and `locale` (defaults to parent locale). Normalizes Composition Part IDs, validates rich text and Entry references (enforcing live `view_draft` on every target), inserts reverse-usage rows, and writes an `"entry.create"` audit/outbox event in one SQLite transaction. Returns `201`. |
+| `GET /v1/manage/entries` | `view_draft` on requested `parent_id` and returned children | Lists children of `parent_id` (or the Space root when omitted), ordered by `position ASC, id ASC`. Filters by live `view_draft` permission and `include_archived` (`false` by default) before applying bounded `limit` (`1..100`, default `50`) and `offset` (`>= 0`, default `0`). Returns `parent_id` (null when the caller lacks `view_draft` on Space root), `items`, `limit`, `offset`, and `has_more` without total counts. |
+| `GET /v1/manage/entries/{id}` | `view_draft` on `{id}` | Returns Entry metadata, `parent_id`, `breadcrumbs` (ancestors from root to direct parent filtered by live `view_draft`), `draft_revision_id`, `published_revision_id`, `published_path`, `version`, `type_key`, `schema_version`, `author_id`, `created_ms`, and the current draft revision `content` JSON object. |
+| `PUT /v1/manage/entries/{id}/draft` | `edit_any`, or `edit_own` on Entries owned by the caller | Appends a new immutable draft revision guarded by `expected_version`, validating `content` (and optional `title`, `slug`, `schema_version`), updating `entry_references`, and writing an `"entry.save"` audit/outbox event in one SQLite transaction. Never modifies `published_revision_id` or `published_path`. |
+| `POST /v1/manage/entries/{id}/move` | `move` on source and every affected descendant, plus `move` (and `create` for cross-parent moves) on `destination_parent_id` | Moves or reorders `{id}` to `destination_parent_id` at zero-based `position`, guarded by `expected_version`. Rejects cycles (`tree_cycle`), invalid/archived targets (`entry_archived`), sibling slug collisions (`duplicate_slug`), moving a branch containing any published Entry (`published_branch`), and out-of-range positions (`invalid_position`). Writes `"entry.move"` or `"entry.reorder"` atomically. |
+| `POST /v1/manage/entries/{id}/archive` | `delete` on `{id}` | Soft-archives an empty, unpublished, unreferenced non-root Entry guarded by `expected_version`. Rejects Space root (`cannot_modify_root`), already-archived Entries (`entry_archived`), published Entries or branches (`published_branch`), Entries with active children (`entry_has_children`), and Entries with active reverse usage (`entry_referenced`). Writes `"entry.archive"` atomically. |
+
+### Anti-enumeration and error codes
+
+- Missing Entry IDs, cross-Space Entry IDs, and unauthorized Entry IDs where
+  the caller lacks visibility (`view_draft`) and the required action all return
+  bit-for-bit identical `404` (`{"error":{"code":"not_found","path":""}}`).
+- Callers who hold `view_draft` on an Entry (so existence is already visible to
+  them) but lack a write permission (`create`, `edit_own`/`edit_any`, `move`,
+  `delete`), or who present an `identity`-scoped token, receive `403`
+  (`forbidden`).
+- Validation errors return `422` with the schema or reference error code (such
+  as `unknown_schema`, `required_field`, `invalid_entry_ref`,
+  `disallowed_target_type`, `non_reusable_target`, `invalid_draft`) and an RFC
+  6901 JSON Pointer `path` into the request body (for example
+  `/content/sections/0/value/target`). Failed writes roll back the entire
+  SQLite transaction so `entries`, `revisions`, `entry_references`,
+  `audit_events`, and `outbox` remain unchanged.
+- Optimistic concurrency mismatches and tree/state conflicts return `409`
+  (`version_conflict`, `duplicate_slug`, `tree_cycle`, `published_branch`,
+  `entry_archived`, `entry_has_children`, `entry_referenced`,
+  `cannot_modify_root`).
+
+### Try the HTTP API against a disposable store
+
+Run from the repository root after `blood build -o ./sanguine`:
 
 ```sh
-blood test src/domain/entries_tests.blood
+PYTHONPATH=tests python3 -B - <<'PY'
+import json, os, subprocess
+from local_http import BINARY, local_server
+
+with local_server() as server:
+    def cli(*args):
+        env = dict(os.environ, SANGUINE_DB_PATH=str(server.db))
+        return subprocess.check_output([BINARY, *args], env=env, text=True).strip()
+
+    cli("migrate")
+    space = cli("identity", "create-space", "--locale", "en")
+    owner = cli("identity", "provision", "--space", space, "--kind", "user", "--name", "Owner")
+    cli("identity", "first-admin", "--space", space, "--principal", owner)
+    token = json.loads(cli("identity", "issue", "--space", space, "--principal", owner,
+                           "--scope", "manage", "--ttl", "300"))["token"]
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    root_id = server.request("GET", "/v1/manage/entries", headers={"Authorization": f"Bearer {token}"}).json()["parent_id"]
+    created = server.request("POST", "/v1/manage/entries", json.dumps({
+        "parent_id": root_id,
+        "type_key": "article",
+        "slug": "welcome",
+        "title": "Welcome",
+        "content": {
+            "title": "Welcome",
+            "reading_minutes": 4,
+            "featured": False,
+            "category": "news",
+            "author": {"name": "Owner"},
+        },
+    }).encode(), headers)
+    assert created.status == 201, created.body
+    entry = created.json()
+
+    saved = server.request("PUT", f"/v1/manage/entries/{entry['id']}/draft", json.dumps({
+        "expected_version": entry["version"],
+        "title": "Welcome Updated",
+        "content": {
+            "title": "Welcome Updated",
+            "summary": "First revision",
+            "reading_minutes": 5,
+            "featured": True,
+            "category": "guide",
+            "author": {"name": "Owner"},
+        },
+    }).encode(), headers)
+    assert saved.status == 200, saved.body
+    print(saved.json()["slug"], "v" + str(saved.json()["version"]), saved.json()["title"])
+PY
+```
+
+## Verification
+
+Run the Entry domain tests, live HTTP integration tests, and MCP suite from the
+repository root:
+
+```sh
+blood test src/domain/entries_tests.blood src/storage/migrations_tests.blood
+blood build -o ./sanguine
+python3 -B tests/test_entries_api.py -v
+cd mcp && npm test
 ```
 
 The tests use disposable stores and fixed timestamps. They reopen a file to
-check history, race two writers against the same version and verify that a
-failed event rolls back its mutation. A separate reader checks that a draft
-rename leaves the published path and revision unchanged. For migration
-checks on a fresh database, follow the [local installation guide](local-check.md).
+check history, race concurrent HTTP draft saves against the same version,
+verify anti-enumeration `404` responses, nested Composition + rich-text +
+Entry-reference draft round trips, move/cycle/slug/archive rejections,
+archived visibility filtering, and failed validation rollback across all
+tables. For migration checks on a fresh database, follow the
+[local installation guide](local-check.md).

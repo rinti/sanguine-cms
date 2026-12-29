@@ -19,6 +19,10 @@ priv struct Failure {
     error: Detail,
 }
 
+priv fn problem_detail(status: u16, code: str, path: str = "") -> http.Response {
+    http.Response.json(status, Failure { error: Detail { code: code.clone(), path: path.clone() } })
+}
+
 priv fn problem(fault: Fault, path: str = "") -> http.Response {
     let (status, code): (u16, str) = match fault {
         .BadRequest => (400, "bad_request"),
@@ -120,7 +124,8 @@ priv fn authorize(path: str, req: http.Request, failures: ratelimit.AtomicLimite
 }
 
 priv fn management(req: http.Request, path: str, media_dir: str, max_upload_bytes: u64,
-    failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight, request_id: str) -> http.Response
+    failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight,
+    registry: sanguine.schema.Registry, request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let actor = authorize(path, req, failures) catch {
         fault => return problem(fault),
@@ -137,8 +142,15 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         FOLDERS_LIST | FOLDERS_CREATE | ASSETS_LIST | ASSETS_UPLOAD | ASSET_GET | ASSET_PATCH | ASSET_ARCHIVE | ASSET_CONTENT | ASSET_VARIANTS | ASSET_VARIANT => {
             media_api(path, media_dir, max_upload_bytes, actor, req, variants, request_id) catch { fault => problem(fault) }
         },
+        ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE => {
+            entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
+        },
         _ => problem(.NotFound),
     }
+}
+
+priv fn default_registry() -> sanguine.schema.Registry fails { sanguine.schema.RegisterError } {
+    sanguine.schema.builtin_registry()?
 }
 
 priv fn failure_budget() -> ratelimit.AtomicLimiter {
@@ -148,7 +160,8 @@ priv fn failure_budget() -> ratelimit.AtomicLimiter {
 }
 
 priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str,
-    failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight): http.App
+    failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight,
+    registry: sanguine.schema.Registry): http.App
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
@@ -171,6 +184,12 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Get, "/v1/manage/assets/{id}/content", ASSET_CONTENT)?
         builder.add(.Get, "/v1/manage/assets/{id}/variants", ASSET_VARIANTS)?
         builder.add(.Get, "/v1/manage/assets/{id}/variants/{preset}", ASSET_VARIANT)?
+        builder.add(.Get, "/v1/manage/entries", ENTRIES_LIST)?
+        builder.add(.Post, "/v1/manage/entries", ENTRIES_CREATE)?
+        builder.add(.Get, "/v1/manage/entries/{id}", ENTRY_GET)?
+        builder.add(.Put, "/v1/manage/entries/{id}/draft", ENTRY_SAVE_DRAFT)?
+        builder.add(.Post, "/v1/manage/entries/{id}/move", ENTRY_MOVE)?
+        builder.add(.Post, "/v1/manage/entries/{id}/archive", ENTRY_ARCHIVE)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -188,13 +207,14 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
             if req.route_id == HEALTH || req.route_id == ME || req.route_id == SPACES ||
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
-                req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT {
+                req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
+                req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET {
                 return problem(.UnexpectedBody)
             }
         }
         match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),
-            _ => management(req, path, media_dir, max_upload_bytes, failures, variants, request_id),
+            _ => management(req, path, media_dir, max_upload_bytes, failures, variants, registry, request_id),
         }
     }
 }

@@ -1,0 +1,198 @@
+namespace sanguine.entries
+
+priv fn setup_manage_space(mut db: sanguine.storage.Connection) -> (str, str, sanguine.identity.Identity, sanguine.identity.Identity, sanguine.identity.Identity)
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.identity.Error, sanguine.policy.Error, sanguine.storage.Error } {
+    let root_entry = create_space(mut db, "en", "index", Draft {
+        slug: "", title: "Home", author_id: "local", created_ms: 10, schema_version: 1, content: "{}",
+    })?
+    let space_id = root_entry.key.space_id.clone()
+    let root_id = root_entry.key.id.clone()
+    let admin_id = sanguine.identity.provision(mut db, space_id, "user", "Admin")?
+    let editor_id = sanguine.identity.provision(mut db, space_id, "user", "Editor")?
+    let other_id = sanguine.identity.provision(mut db, space_id, "user", "Other")?
+    sanguine.policy.first_admin(mut db, space_id, admin_id)?
+    let admin = sanguine.identity.Identity {
+        space_id: space_id.clone(), principal_id: admin_id, kind: "user", name: "Admin",
+        credential_id: "c1", scope: "manage", expires_ms: 999999999999,
+    }
+    let editor = sanguine.identity.Identity {
+        space_id: space_id.clone(), principal_id: editor_id, kind: "user", name: "Editor",
+        credential_id: "c2", scope: "manage", expires_ms: 999999999999,
+    }
+    let other = sanguine.identity.Identity {
+        space_id: space_id.clone(), principal_id: other_id, kind: "user", name: "Other",
+        credential_id: "c3", scope: "manage", expires_ms: 999999999999,
+    }
+    (space_id, root_id, admin, editor, other)
+}
+
+priv fn grant_entry(mut db: sanguine.storage.Connection, admin: sanguine.identity.Identity,
+    entry_id: str, principal_id: str, action: str, version: i64) -> i64
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { sanguine.policy.Error, sanguine.storage.Error } {
+    let updated = sanguine.policy.update(
+        mut db,
+        admin,
+        sanguine.policy.Scope { kind: "entry", id: entry_id.clone() },
+        version,
+        .Permission(sanguine.policy.Grant { subject: "principal", id: principal_id.clone(), action: action.clone() }, true),
+    )?
+    updated.version
+}
+
+@derive(Copy, Eq, Show)
+priv struct TableCounts {
+    entries: i64,
+    revisions: i64,
+    refs: i64,
+    audits: i64,
+    outbox: i64,
+}
+
+priv fn table_counts(mut db: sanguine.storage.Connection) -> TableCounts
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let entries = integer(db.query("SELECT count(*) FROM entries", [])?[0][0])?
+    let revisions = integer(db.query("SELECT count(*) FROM revisions", [])?[0][0])?
+    let refs = integer(db.query("SELECT count(*) FROM entry_references", [])?[0][0])?
+    let audits = integer(db.query("SELECT count(*) FROM audit_events", [])?[0][0])?
+    let outbox = integer(db.query("SELECT count(*) FROM outbox", [])?[0][0])?
+    TableCounts { entries, revisions, refs, audits, outbox }
+}
+
+test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move, archive, and rollback" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let registry = sanguine.schema.builtin_registry()?
+        let (space_id, root_id, admin, editor, other) = setup_manage_space(mut db)?
+
+        // Create two sections under root; test explicit position shifting.
+        let sec_b = create_entry_managed(mut db, registry, admin, CreateEntryInput {
+            parent_id: .Some(root_id.clone()),
+            type_key: "index",
+            slug: "guides",
+            title: "Guides",
+            content: r#"{"title":"Guides"}"#,
+        }, "req-1")?
+        assert sec_b.position == 0
+
+        let sec_a = create_entry_managed(mut db, registry, admin, CreateEntryInput {
+            parent_id: .Some(root_id.clone()),
+            type_key: "index",
+            slug: "news",
+            title: "News",
+            content: r#"{"title":"News"}"#,
+            position: .Some(0),
+        }, "req-2")?
+        assert sec_a.position == 0
+        assert get_entry_managed(mut db, admin, sec_b.id)?.position == 1
+
+        // Grant editor view_draft, create, edit_own, move, delete ONLY on sec_a (NOT sec_b or root).
+        let pv: i64 = 1
+        pv = grant_entry(mut db, admin, sec_a.id, editor.principal_id, "view_draft", pv)?
+        pv = grant_entry(mut db, admin, sec_a.id, editor.principal_id, "create", pv)?
+        pv = grant_entry(mut db, admin, sec_a.id, editor.principal_id, "edit_own", pv)?
+        pv = grant_entry(mut db, admin, sec_a.id, editor.principal_id, "move", pv)?
+        pv = grant_entry(mut db, admin, sec_a.id, editor.principal_id, "delete", pv)?
+        // Grant other view_draft + edit_own on sec_a.
+        pv = grant_entry(mut db, admin, sec_a.id, other.principal_id, "view_draft", pv)?
+        let _ = grant_entry(mut db, admin, sec_a.id, other.principal_id, "edit_own", pv)?
+
+        // Space-root list for editor returns ONLY sec_a with parent_id == None (no root ID leak).
+        let ed_root = list_entries_managed(mut db, editor, ListEntriesQuery { limit: 1, offset: 0 })?
+        assert ed_root.parent_id.is_none()
+        assert ed_root.items.len() == 1
+        assert ed_root.items[0].id == sec_a.id
+        assert !ed_root.has_more
+
+        // Editor cannot see sec_b -> Missing (identical to nonexistent ID).
+        assert (try { let _ = get_entry_managed(mut db, editor, sec_b.id)?; false } catch { Error.Missing => true, _ => ? })
+        assert (try { let _ = get_entry_managed(mut db, editor, "nonexistent-id")?; false } catch { Error.Missing => true, _ => ? })
+
+        // Editor creates article under sec_a; breadcrumbs omit unauthorized root!
+        let art = create_entry_managed(mut db, registry, editor, CreateEntryInput {
+            parent_id: .Some(sec_a.id.clone()),
+            type_key: "article",
+            slug: "hello",
+            title: "Hello",
+            content: r#"{"title":"Hello","reading_minutes":4,"featured":false,"category":"news","author":{"name":"Editor"}}"#,
+        }, "req-3")?
+        assert art.breadcrumbs.len() == 1
+        assert art.breadcrumbs[0].id == sec_a.id
+        // Admin sees both root and sec_a in breadcrumbs.
+        let admin_art = get_entry_managed(mut db, admin, art.id)?
+        assert admin_art.breadcrumbs.len() == 2
+        assert admin_art.breadcrumbs[0].id == root_id
+        assert admin_art.breadcrumbs[1].id == sec_a.id
+
+        // Editor owns art -> edit_own succeeds; other has view_draft + edit_own -> Forbidden!
+        let saved = save_draft_managed(mut db, registry, editor, art.id, SaveDraftInput {
+            expected_version: 1,
+            title: .Some("Hello v2"),
+            content: r#"{"title":"Hello v2","reading_minutes":6,"featured":true,"category":"guide","author":{"name":"Editor"}}"#,
+        }, "req-4")?
+        assert saved.version == 2
+        assert saved.title == "Hello v2"
+        assert (try {
+            let _ = save_draft_managed(mut db, registry, other, art.id, SaveDraftInput {
+                expected_version: 2,
+                content: r#"{"title":"Hijack","reading_minutes":1,"featured":false,"category":"news","author":{"name":"Other"}}"#,
+            }, "req-5")?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+
+        // Failed validation leaves ALL tables completely unchanged.
+        let before_counts = table_counts(mut db)?
+        let bad_rejected = try {
+            let _ = save_draft_managed(mut db, registry, editor, art.id, SaveDraftInput {
+                expected_version: 2,
+                content: r#"{"title":""}"#,
+            }, "req-6")?
+            false
+        } catch { sanguine.schema.ValidationError { .. } => true, _ => ? }
+        assert bad_rejected
+        assert table_counts(mut db)? == before_counts
+
+        // Cross-scope move from sec_a to sec_b by editor is rejected with Missing (no view_draft on sec_b).
+        assert (try {
+            let _ = move_entry_managed(mut db, editor, art.id, MoveEntryInput {
+                expected_version: 2,
+                destination_parent_id: sec_b.id.clone(),
+                position: 0,
+            }, "req-7")?
+            false
+        } catch { Error.Missing => true, _ => ? })
+
+        // Cycle rejection: admin cannot move sec_a under its own child art.
+        assert (try {
+            let _ = move_entry_managed(mut db, admin, sec_a.id, MoveEntryInput {
+                expected_version: sec_a.version,
+                destination_parent_id: art.id.clone(),
+                position: 0,
+            }, "req-8")?
+            false
+        } catch { Error.Cycle => true, _ => ? })
+
+        // Non-empty branch archive rejection.
+        assert (try {
+            let _ = archive_entry_managed(mut db, admin, sec_a.id, sec_a.version, "req-9")?
+            false
+        } catch { Error.HasChildren => true, _ => ? })
+
+        // Archive leaf art, verify hidden by default and visible with include_archived=true.
+        let archived = archive_entry_managed(mut db, editor, art.id, 2, "req-10")?
+        assert archived.archived_at.is_some()
+        assert list_entries_managed(mut db, editor, ListEntriesQuery { parent_id: .Some(sec_a.id.clone()) })?.items.is_empty()
+        let with_arch = list_entries_managed(mut db, editor, ListEntriesQuery {
+            parent_id: .Some(sec_a.id.clone()),
+            include_archived: true,
+        })?
+        assert with_arch.items.len() == 1
+        assert with_arch.items[0].id == art.id
+        assert with_arch.items[0].archived_at.is_some()
+
+        // Verify space_id matches on archived detail.
+        assert archived.space_id == space_id
+    }
+}

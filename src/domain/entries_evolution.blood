@@ -127,6 +127,7 @@ priv fn persist_upgraded_draft(
         validate_extracted_references(mut tx, registry, current.key.space_id, refs, .None)?
         let next_draft = Draft {
             slug: current.slug.clone(),
+            title: current.title.clone(),
             author_id: actor_id.clone(),
             created_ms: sanguine.storage.now_ms(),
             schema_version: target_version,
@@ -136,7 +137,7 @@ priv fn persist_upgraded_draft(
         let id = new_id(mut tx)?
         append_revision(mut tx, current.key, id, current.type_key, next_draft)?
         insert_entry_references(mut tx, current.key, id, refs)?
-        advance_draft(mut tx, current, id, next_draft.slug)?
+        advance_draft(mut tx, current, id, next_draft.slug, next_draft.title)?
         let saved = read(mut tx, current.key)?
         record(mut tx, saved, "entry.schema_upgrade", actor_id, request_id, .None)?
         saved

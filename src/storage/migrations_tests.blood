@@ -415,3 +415,39 @@ test "upgrade from version 9 adds entries.restricted flag with validation trigge
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "upgrade from version 10 adds entries.title and revisions.title and backfills from content" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+
+        let _ = apply(mut db, migrations().slice(0, 10))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','root',NULL,0,'','en','index',1,'r1'),
+                       ('s','art','root',0,'hello','en','article',1,'r2'),
+                       ('s','callout','root',1,'promo','en','callout',1,'r3')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+                VALUES ('s','root','r1','index','','editor',10,1,'{}'),
+                       ('s','art','r2','article','hello','editor',10,1,'{"title":"Hello World"}'),
+                       ('s','callout','r3','callout','promo','editor',10,1,'{"heading":"Sale"}')
+                """, [])?
+        }?
+
+        assert apply(mut db, migrations())?.version >= 11
+        let root = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "root" })?
+        assert root.title == ""
+        let art = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "art" })?
+        assert art.title == "Hello World"
+        let art_rev = sanguine.entries.revision(mut db, art.key, art.draft_id)?
+        assert art_rev.snapshot.title == "Hello World"
+        let callout = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "callout" })?
+        assert callout.title == ""
+        assert (try db.execute("UPDATE revisions SET title = 'mutated' WHERE space_id='s' AND id='r2'", [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

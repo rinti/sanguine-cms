@@ -51,6 +51,7 @@ pub struct Entry {
     pub parent_id: Option<str>,
     pub position: i64,
     pub slug: str,
+    pub title: str = "",
     pub locale: str,
     pub type_key: str,
     pub version: i64,
@@ -64,6 +65,7 @@ pub struct Entry {
 @derive(Eq, Show)
 pub struct Draft {
     pub slug: str,
+    pub title: str = "",
     pub author_id: str,
     pub created_ms: i64,
     pub schema_version: i64,
@@ -173,7 +175,7 @@ pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft:
         validate(draft, current.parent_id.is_none())?
         let id = new_id(mut tx)?
         append_revision(mut tx, key, id, current.type_key, draft)?
-        advance_draft(mut tx, current, id, draft.slug)?
+        advance_draft(mut tx, current, id, draft.slug, draft.title)?
         let saved = read(mut tx, key)?
         record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?
         saved
@@ -233,7 +235,7 @@ priv fn persist_revision_typed(mut tx: sanguine.storage.Connection, registry: sa
     let id = new_id(mut tx)?
     append_revision(mut tx, current.key, id, current.type_key, normalized)?
     insert_entry_references(mut tx, current.key, id, refs)?
-    advance_draft(mut tx, current, id, normalized.slug)?
+    advance_draft(mut tx, current, id, normalized.slug, normalized.title)?
     let saved = read(mut tx, current.key)?
     record(mut tx, saved, "entry.save", normalized.author_id, request_id, .None)?
     saved
@@ -400,6 +402,7 @@ pub fn edit_composition(mut db: sanguine.storage.Connection, registry: sanguine.
         )?
         let next_draft = Draft {
             slug: current.slug.clone(),
+            title: current.title.clone(),
             author_id: author_id.clone(),
             created_ms,
             schema_version: rev.snapshot.schema_version,
@@ -430,6 +433,7 @@ pub fn edit_composition_with(mut db: sanguine.storage.Connection, registry: sang
         )?
         let next_draft = Draft {
             slug: current.slug.clone(),
+            title: current.title.clone(),
             author_id: author_id.clone(),
             created_ms,
             schema_version: rev.snapshot.schema_version,
@@ -461,6 +465,7 @@ pub fn edit_composition_for(mut db: sanguine.storage.Connection, registry: sangu
         )?
         let next_draft = Draft {
             slug: current.slug.clone(),
+            title: current.title.clone(),
             author_id: actor.principal_id.clone(),
             created_ms,
             schema_version: rev.snapshot.schema_version,
@@ -492,6 +497,7 @@ pub fn edit_composition_for_with(mut db: sanguine.storage.Connection, registry: 
         )?
         let next_draft = Draft {
             slug: current.slug.clone(),
+            title: current.title.clone(),
             author_id: actor.principal_id.clone(),
             created_ms,
             schema_version: rev.snapshot.schema_version,

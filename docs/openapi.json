@@ -556,6 +556,172 @@
         "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
       }
     },
+    "/v1/manage/entries": {
+      "get": {
+        "operationId": "listEntries",
+        "summary": "List authorized child Entries of a parent Entry or the Space root, filtered by view_draft before pagination",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "parent_id", "in": "query", "required": false, "schema": {"type": "string", "minLength": 1}},
+          {"name": "include_archived", "in": "query", "required": false, "schema": {"type": "boolean", "default": false}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "offset", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized child Entry page",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listEntriesHeaders",
+        "summary": "Check access to the Entry listing without a response body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      },
+      "post": {
+        "operationId": "createEntry",
+        "summary": "Create a typed child Entry with initial immutable draft revision, reference indexing, and audit/outbox event",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryCreate"}}}},
+        "responses": {
+          "201": {
+            "description": "Entry created with initial draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}": {
+      "get": {
+        "operationId": "getEntry",
+        "summary": "Read Entry metadata, authorized tree breadcrumbs, and current draft revision payload",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Entry metadata and current draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getEntryHeaders",
+        "summary": "Check access to an Entry without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      }
+    },
+    "/v1/manage/entries/{id}/draft": {
+      "put": {
+        "operationId": "saveEntryDraft",
+        "summary": "Append a new schema-validated immutable draft revision guarded by expected_version without altering published pointers",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDraftSave"}}}},
+        "responses": {
+          "200": {
+            "description": "Saved Entry metadata and new draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/move": {
+      "post": {
+        "operationId": "moveEntry",
+        "summary": "Move or reorder an Entry under destination_parent_id at target position guarded by expected_version",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryMove"}}}},
+        "responses": {
+          "200": {
+            "description": "Moved Entry metadata and current draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/archive": {
+      "post": {
+        "operationId": "archiveEntry",
+        "summary": "Archive an empty, unpublished, unreferenced Entry guarded by expected_version",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryArchive"}}}},
+        "responses": {
+          "200": {
+            "description": "Archived Entry metadata and current draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "health",
@@ -912,6 +1078,131 @@
           "version": {"type": "integer", "minimum": 1, "format": "int64"}
         }
       },
+      "Breadcrumb": {
+        "type": "object",
+        "required": ["id", "slug", "title", "type_key"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "slug": {"type": "string"},
+          "title": {"type": "string"},
+          "type_key": {"type": "string"}
+        }
+      },
+      "EntrySummary": {
+        "type": "object",
+        "required": [
+          "id", "space_id", "parent_id", "position", "slug", "title", "locale",
+          "type_key", "schema_version", "version", "draft_revision_id",
+          "published_revision_id", "published_path", "archived_at", "restricted"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "parent_id": {"type": ["string", "null"]},
+          "position": {"type": "integer", "minimum": 0, "format": "int64"},
+          "slug": {"type": "string"},
+          "title": {"type": "string"},
+          "locale": {"type": "string"},
+          "type_key": {"type": "string"},
+          "schema_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "draft_revision_id": {"type": "string"},
+          "published_revision_id": {"type": ["string", "null"]},
+          "published_path": {"type": ["string", "null"]},
+          "archived_at": {"type": ["integer", "null"], "format": "int64"},
+          "restricted": {"type": "boolean"}
+        }
+      },
+      "EntryPage": {
+        "type": "object",
+        "required": ["parent_id", "items", "limit", "offset", "has_more"],
+        "additionalProperties": false,
+        "properties": {
+          "parent_id": {"type": ["string", "null"]},
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/EntrySummary"}},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "offset": {"type": "integer", "minimum": 0, "format": "int64"},
+          "has_more": {"type": "boolean"}
+        }
+      },
+      "EntryDetail": {
+        "type": "object",
+        "required": [
+          "id", "space_id", "parent_id", "position", "slug", "title", "locale",
+          "type_key", "schema_version", "version", "draft_revision_id",
+          "published_revision_id", "published_path", "archived_at", "restricted",
+          "author_id", "created_ms", "breadcrumbs", "content"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "parent_id": {"type": ["string", "null"]},
+          "position": {"type": "integer", "minimum": 0, "format": "int64"},
+          "slug": {"type": "string"},
+          "title": {"type": "string"},
+          "locale": {"type": "string"},
+          "type_key": {"type": "string"},
+          "schema_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "draft_revision_id": {"type": "string"},
+          "published_revision_id": {"type": ["string", "null"]},
+          "published_path": {"type": ["string", "null"]},
+          "archived_at": {"type": ["integer", "null"], "format": "int64"},
+          "restricted": {"type": "boolean"},
+          "author_id": {"type": "string"},
+          "created_ms": {"type": "integer", "format": "int64"},
+          "breadcrumbs": {"type": "array", "items": {"$ref": "#/components/schemas/Breadcrumb"}},
+          "content": {"type": "object", "additionalProperties": true}
+        }
+      },
+      "EntryCreate": {
+        "type": "object",
+        "required": ["type_key", "slug", "title", "content"],
+        "additionalProperties": false,
+        "properties": {
+          "parent_id": {"type": ["string", "null"], "minLength": 1},
+          "type_key": {"type": "string", "minLength": 1, "maxLength": 64},
+          "slug": {"type": "string", "minLength": 1, "maxLength": 128},
+          "title": {"type": "string", "minLength": 1, "maxLength": 256},
+          "content": {"type": "object", "additionalProperties": true},
+          "position": {"type": "integer", "minimum": 0, "format": "int64"},
+          "schema_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "locale": {"type": "string", "minLength": 1, "maxLength": 64}
+        }
+      },
+      "EntryDraftSave": {
+        "type": "object",
+        "required": ["expected_version", "content"],
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "content": {"type": "object", "additionalProperties": true},
+          "title": {"type": "string", "minLength": 1, "maxLength": 256},
+          "slug": {"type": "string", "maxLength": 128},
+          "schema_version": {"type": "integer", "minimum": 1, "format": "int64"}
+        }
+      },
+      "EntryMove": {
+        "type": "object",
+        "required": ["expected_version", "destination_parent_id", "position"],
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "destination_parent_id": {"type": "string", "minLength": 1},
+          "position": {"type": "integer", "minimum": 0, "format": "int64"}
+        }
+      },
+      "EntryArchive": {
+        "type": "object",
+        "required": ["expected_version"],
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1, "format": "int64"}
+        }
+      },
       "Failure": {
         "type": "object",
         "required": ["error"],
@@ -926,6 +1217,7 @@
                 "type": "string",
                 "x-http-status": {
                   "bad_request": 400,
+                  "invalid_position": 400,
                   "invalid_utf8": 400,
                   "malformed_json": 400,
                   "unexpected_body": 400,
@@ -936,12 +1228,27 @@
                   "method_not_allowed": 405,
                   "request_timeout": 408,
                   "conflict": 409,
+                  "version_conflict": 409,
+                  "duplicate_slug": 409,
+                  "cannot_modify_root": 409,
+                  "tree_cycle": 409,
+                  "published_branch": 409,
+                  "path_taken": 409,
+                  "unpublished_parent": 409,
+                  "entry_archived": 409,
+                  "entry_has_children": 409,
+                  "entry_referenced": 409,
                   "last_admin": 409,
                   "body_too_large": 413,
                   "target_too_long": 414,
                   "unsupported_media_type": 415,
                   "expectation_failed": 417,
                   "unprocessable_entity": 422,
+                  "invalid_draft": 422,
+                  "unknown_schema": 422,
+                  "invalid_entry_ref": 422,
+                  "disallowed_target_type": 422,
+                  "non_reusable_target": 422,
                   "rate_limited": 429,
                   "headers_too_large": 431,
                   "internal_error": 500,

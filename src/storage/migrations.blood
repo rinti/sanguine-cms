@@ -440,6 +440,37 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 11,
+            name: "entry titles",
+            statements: [
+                "DROP TRIGGER immutable_revision",
+                "ALTER TABLE entries ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE revisions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                """
+                UPDATE revisions
+                SET title = CASE
+                    WHEN json_type(content, '$.title') = 'text' THEN json_extract(content, '$.title')
+                    ELSE ''
+                END
+                WHERE title = ''
+                """,
+                """
+                UPDATE entries
+                SET title = coalesce((
+                    SELECT r.title FROM revisions r
+                    WHERE r.space_id = entries.space_id
+                      AND r.entry_id = entries.id
+                      AND r.id = entries.draft_id
+                ), '')
+                WHERE title = ''
+                """,
+                """
+                CREATE TRIGGER immutable_revision BEFORE UPDATE ON revisions
+                BEGIN SELECT RAISE(ABORT, 'immutable revision'); END
+                """,
+            ],
+        },
     ]
 }
 

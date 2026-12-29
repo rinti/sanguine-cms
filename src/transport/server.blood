@@ -117,20 +117,21 @@ priv const SERVER_WORKERS: u64 = 16
 priv const ACCEPT_QUEUE_CAP: u64 = 64
 
 priv fn handle_connection(move fd: std.os.Fd, router: http.Router, cfg: sanguine.config.Config,
-    failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight)
+    failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight,
+    registry: sanguine.schema.Registry)
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let peer = http.Socket.from_fd(move fd) catch {
         std.sys.IoError { .. } => return,
     }
     defer http.Socket.close(move peer)
     let id = (try std.Uuid.v4()).ok().map { move u => u.text() } ?? "unknown"
-    provide { Api(cfg.db_path, cfg.media_dir, cfg.max_upload_bytes, id, failures, variants) } {
+    provide { Api(cfg.db_path, cfg.media_dir, cfg.max_upload_bytes, id, failures, variants, registry) } {
         exchange(mut peer, router, cfg, failures, id)
     }
 }
 
 priv fn listen(router: http.Router, cfg: sanguine.config.Config, failures: ratelimit.AtomicLimiter,
-    variants: sanguine.media.VariantFlight)
+    variants: sanguine.media.VariantFlight, registry: sanguine.schema.Registry)
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(cfg.listen, std.sys.ListenOptions {})?
@@ -146,7 +147,7 @@ priv fn listen(router: http.Router, cfg: sanguine.config.Config, failures: ratel
                     let fd = ch.recv() catch {
                         std.sync.ChannelClosed { .. } => break,
                     }
-                    handle_connection(move fd, router, cfg, failures, variants)
+                    handle_connection(move fd, router, cfg, failures, variants, registry)
                 }
             })
         }
@@ -176,9 +177,15 @@ priv fn listen(router: http.Router, cfg: sanguine.config.Config, failures: ratel
 
 pub fn serve(cfg: sanguine.config.Config) -> u8
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let registry = sanguine.schema.builtin_registry() catch {
+        _ => {
+            std.sys.Stdio.eprintln("sanguine: invalid built-in schema registry")
+            return 1
+        },
+    }
     let variants = sanguine.media.VariantFlight.new()
     defer sanguine.media.VariantFlight.release(move variants)
-    let router = provide { Api(cfg.db_path, cfg.media_dir, cfg.max_upload_bytes, "", failure_budget(), variants) } {
+    let router = provide { Api(cfg.db_path, cfg.media_dir, cfg.max_upload_bytes, "", failure_budget(), variants, registry) } {
         http.compile_app() catch {
             _ => {
                 std.sys.Stdio.eprintln("sanguine: invalid route configuration")
@@ -187,7 +194,7 @@ pub fn serve(cfg: sanguine.config.Config) -> u8
         }
     }
     // Share one authentication budget and one singleflight variant coordinator across all worker threads.
-    listen(router, cfg, failure_budget(), variants) catch {
+    listen(router, cfg, failure_budget(), variants, registry) catch {
         _ => std.sys.Stdio.eprintln("sanguine: HTTP service failed on SANGUINE_LISTEN"),
     }
     1

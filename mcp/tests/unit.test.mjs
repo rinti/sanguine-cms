@@ -212,6 +212,37 @@ test("strict JSON Schema argument validation rejects invalid types, ranges, enum
     validateToolArguments({ id: "a1", version: 1, focal_x: Number.POSITIVE_INFINITY }, updateAssetTool.inputSchema).ok,
     false,
   );
+
+  const createEntryTool = TOOLS.find((tool) => tool.name === "sanguine_create_entry");
+  assert.ok(createEntryTool);
+  assert.equal(
+    validateToolArguments(
+      { type_key: "index", slug: "news", title: "News", content: { title: "News" }, position: 0 },
+      createEntryTool.inputSchema,
+    ).ok,
+    true,
+  );
+  assert.equal(
+    validateToolArguments(
+      { type_key: "index", slug: "news", title: "News", content: "not-an-object" },
+      createEntryTool.inputSchema,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateToolArguments(
+      { type_key: "index", slug: "news", title: "News", content: {}, position: -1 },
+      createEntryTool.inputSchema,
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateToolArguments(
+      { type_key: "index", slug: "news", title: "News", content: {}, unexpected: true },
+      createEntryTool.inputSchema,
+    ).ok,
+    false,
+  );
 });
 
 test("HTTP client never sends Origin, scopes Authorization properly and enforces timeouts", async (t) => {
@@ -282,16 +313,16 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 20\/20/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 26\/26/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 
   // Negative check 1: unmapped OpenAPI operation must fail
   const withUnmapped = structuredClone(baseSpec);
-  withUnmapped.paths["/v1/manage/entries"] = {
+  withUnmapped.paths["/v1/manage/workflows"] = {
     get: {
-      operationId: "listEntries",
-      summary: "List entries",
+      operationId: "listWorkflows",
+      summary: "List workflows",
       responses: { "200": { description: "ok" } },
     },
   };
@@ -299,7 +330,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   await writeFile(unmappedFile, JSON.stringify(withUnmapped, null, 2));
   const unmappedRun = runCoverage(["--openapi", unmappedFile]);
   assert.equal(unmappedRun.status, 1);
-  assert.match(unmappedRun.stderr, /Missing MCP tool for OpenAPI operation 'listEntries'/);
+  assert.match(unmappedRun.stderr, /Missing MCP tool for OpenAPI operation 'listWorkflows'/);
 
   // Negative check 2: mismatched HTTP method must fail
   const withMismatch = structuredClone(baseSpec);
@@ -411,14 +442,14 @@ test("pre-commit hook enforces docs, transport route sync and OpenAPI coverage",
   // 4. Staged docs/openapi.json with unmapped route fails coverage check
   git("reset", "-q", "--hard", "HEAD");
   const spec = JSON.parse(await readFile(join(dir, "docs", "openapi.json"), "utf8"));
-  spec.paths["/v1/manage/entries"] = {
-    get: { operationId: "listEntries", responses: { "200": { description: "ok" } } },
+  spec.paths["/v1/manage/workflows"] = {
+    get: { operationId: "listWorkflows", responses: { "200": { description: "ok" } } },
   };
   await writeFile(join(dir, "docs", "openapi.json"), JSON.stringify(spec, null, 2));
   git("add", "docs/openapi.json");
   res = runHook();
   assert.equal(res.status, 1);
-  assert.match(res.stderr, /Missing MCP tool for OpenAPI operation 'listEntries'/);
+  assert.match(res.stderr, /Missing MCP tool for OpenAPI operation 'listWorkflows'/);
 });
 
 test("MCP rejects path-parameter traversal and header-injection content_type before making HTTP requests", async () => {
