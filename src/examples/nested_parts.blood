@@ -1,0 +1,106 @@
+namespace sanguine.example.nested_parts
+
+/// Run with blood run sanguine.example.nested_parts.main. Uses an isolated in-memory store.
+pub fn main() needs { std.sys.Stdio }
+    fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error, sanguine.schema.RegisterError, sanguine.schema.ValidationError } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let registry = sanguine.schema.Registry.new()
+        registry.register(sanguine.schema.index_v1())?
+        registry.register(sanguine.schema.layout_page_v1())?
+
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let home = sanguine.entries.create_space_typed(
+            mut db,
+            registry,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "", author_id: "editor", created_ms: 1700000000000,
+                schema_version: 1, content: r#"{"title":"Editorial"}"#,
+            },
+        )?
+
+        let gen = sanguine.schema.PartIdGenerator.sequential("np_")
+        let page = sanguine.entries.create_typed_with(
+            mut db,
+            registry,
+            home.key,
+            "en",
+            "layout_page",
+            sanguine.entries.Draft {
+                slug: "layout", author_id: "editor", created_ms: 1700000000001,
+                schema_version: 1,
+                content: r#"{"title":"Layout Demo","body":[{"kind":"columns","value":{"left":[{"kind":"paragraph","value":{"text":"Left intro"}},{"kind":"gallery","value":{"title":"Photos","photos":[{"kind":"image","value":{"caption":"Sunrise","url":"https://example.com/sunrise.jpg"}}]}}],"right":[{"kind":"paragraph","value":{"text":"Right intro"}}]}}]}"#,
+            },
+            mut gen,
+        )?
+
+        // Cross-column move preserving Part IDs (gallery np_3 and its nested image np_4).
+        let moved = sanguine.entries.edit_composition(
+            mut db,
+            registry,
+            page.key,
+            page.version,
+            .Move {
+                part_id: "np_3",
+                container: .Part { part_id: "np_1", field: "right" },
+                index: 1,
+            },
+            "editor",
+            1700000000002,
+        )?
+
+        // Deep duplicate of the columns group np_1 with fresh deterministic IDs at every nested level.
+        let duplicated = sanguine.entries.edit_composition_with(
+            mut db,
+            registry,
+            moved.key,
+            moved.version,
+            .Duplicate {
+                part_id: "np_1",
+                container: .Root { field: "body" },
+                index: 1,
+            },
+            "editor",
+            1700000000003,
+            mut gen,
+        )?
+
+        // Insert a heading at index 0 and delete the duplicated gallery subtree np_9.
+        let headed = sanguine.entries.edit_composition_with(
+            mut db,
+            registry,
+            duplicated.key,
+            duplicated.version,
+            .Insert {
+                container: .Root { field: "body" },
+                index: 0,
+                part_json: r#"{"kind":"heading","value":{"level":2,"text":"Overview"}}"#,
+            },
+            "editor",
+            1700000000004,
+            mut gen,
+        )?
+
+        let final_entry = sanguine.entries.edit_composition(
+            mut db,
+            registry,
+            headed.key,
+            headed.version,
+            .Delete { part_id: "np_9" },
+            "editor",
+            1700000000005,
+        )?
+
+        let rev_init = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        let rev_moved = sanguine.entries.revision(mut db, moved.key, moved.draft_id)?
+        let rev_final = sanguine.entries.revision(mut db, final_entry.key, final_entry.draft_id)?
+        registry.validate_persisted_json(rev_final.type_key, rev_final.snapshot.schema_version, rev_final.snapshot.content)?
+
+        std.sys.Stdio.write_out(
+            "bounds depth=${sanguine.schema.MAX_NESTING_DEPTH} parts=${sanguine.schema.MAX_PARTS_PER_REVISION} bytes=${sanguine.schema.MAX_REVISION_JSON_BYTES} json_depth=${sanguine.schema.MAX_JSON_DEPTH}\ninit ${rev_init.snapshot.content}\nmoved ${rev_moved.snapshot.content}\nfinal ${rev_final.snapshot.content}\n",
+        )?
+    }
+}

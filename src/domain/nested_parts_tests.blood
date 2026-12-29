@@ -1,0 +1,1045 @@
+namespace sanguine.schema
+
+priv fn np_draft(slug: str, version: i64, content: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft {
+        slug: slug.clone(),
+        author_id: "editor",
+        created_ms: 1700000001000,
+        schema_version: version,
+        content: content.clone(),
+    }
+}
+
+priv fn np_table_counts(mut db: sanguine.storage.Connection) -> (i64, i64, i64, i64)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let entries_rows = db.query("SELECT count(*) FROM entries", [])?
+    let rev_rows = db.query("SELECT count(*) FROM revisions", [])?
+    let audit_rows = db.query("SELECT count(*) FROM audit_events", [])?
+    let outbox_rows = db.query("SELECT count(*) FROM outbox", [])?
+    let .Integer(e) = entries_rows[0][0] else { fail .InvalidValue }
+    let .Integer(r) = rev_rows[0][0] else { fail .InvalidValue }
+    let .Integer(a) = audit_rows[0][0] else { fail .InvalidValue }
+    let .Integer(o) = outbox_rows[0][0] else { fail .InvalidValue }
+    (e, r, a, o)
+}
+
+priv fn collect_all_part_ids_rec(fields: Vec<Field>, value: std.json.Value, mut out: Vec<str>) {
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .Record(nested) => collect_all_part_ids_rec(nested, fv, mut out),
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    if lookup_object_field(item, "id") is .Some(std.json.Value.Str { value: pid }) {
+                        out.push(pid)
+                    }
+                    if lookup_object_field(item, "kind") is .Some(std.json.Value.Str { value: k_str }) {
+                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
+                            if lookup_object_field(item, "value") is .Some(v_val) {
+                                collect_all_part_ids_rec(c.parts[part_idx].fields, v_val, mut out)
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn collect_all_part_ids(schema: Schema, raw: str) -> Vec<str> fails { std.json.Bad } {
+    let val = std.json.Value.parse(raw)?
+    let out: Vec<str> = []
+    collect_all_part_ids_rec(schema.fields, val, mut out)
+    out
+}
+
+priv fn list_ids_at(val: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .List { items } = val else { return out }
+    for i in 0..items.len() {
+        if lookup_object_field(items.get(i), "id") is .Some(std.json.Value.Str { value: pid }) {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+priv fn part_child_ids(raw: str, root_field: str, part_idx: u64, child_field: str) -> Vec<str> fails { std.json.Bad } {
+    let val = std.json.Value.parse(raw)?
+    let .Some(std.json.Value.List { items }) = lookup_object_field(val, root_field) else { return [] }
+    if part_idx >= items.len() { return [] }
+    let .Some(v_obj) = lookup_object_field(items.get(part_idx), "value") else { return [] }
+    let .Some(child_list) = lookup_object_field(v_obj, child_field) else { return [] }
+    list_ids_at(child_list)
+}
+
+priv fn root_field_ids(raw: str, root_field: str) -> Vec<str> fails { std.json.Bad } {
+    let val = std.json.Value.parse(raw)?
+    let .Some(list_val) = lookup_object_field(val, root_field) else { return [] }
+    list_ids_at(list_val)
+}
+
+/// Build a schema with `depth` nested Composition layers (`depth = 1` means top-level `body`
+/// containing leaf `item` Parts; `depth = 8` means 8 nested Composition layers).
+priv fn nested_composition_schema(depth: u64) -> Schema {
+    let current_fields: Vec<Field> = [
+        Field {
+            key: "text",
+            label: "Text",
+            required: true,
+            kind: .Text(TextConstraints { min_length: .Some(1) }),
+        },
+    ]
+    for i in 0..depth {
+        let field_key = if i + 1 == depth { "body" } else { "nested_${i}" }
+        current_fields = [
+            Field {
+                key: field_key,
+                label: "Layer ${i}",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    parts: [
+                        PartKind {
+                            kind: "node",
+                            label: "Node",
+                            fields: current_fields,
+                        },
+                    ],
+                }),
+            },
+        ]
+    }
+    Schema {
+        type_key: "deep_comp",
+        version: 1,
+        label: "Deep Composition",
+        fields: current_fields,
+    }
+}
+
+priv fn nested_composition_payload(depth: u64) -> str {
+    let inner = r#"{"text":"leaf"}"#
+    for i in 0..depth {
+        let field_key = if i + 1 == depth { "body" } else { "nested_${i}" }
+        inner = "{\"$field_key\":[{\"id\":\"lvl_${i}\",\"kind\":\"node\",\"value\":$inner}]}"
+    }
+    inner
+}
+
+priv fn repeat_char(ch: u8, n: u64) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        b.push_byte(ch)
+    }
+    b.to_str()?
+}
+
+priv fn build_many_parts_payload(left_count: u64, right_count: u64) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity((left_count + right_count) * 64 + 128)
+    b.push_str(r#"{"title":"Load","body":[{"id":"cols","kind":"columns","value":{"left":["#)
+    for i in 0..left_count {
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"id\":\"l_$i\",\"kind\":\"paragraph\",\"value\":{\"text\":\"x\"}}")
+    }
+    b.push_str(r#"],"right":["#)
+    for i in 0..right_count {
+        if i > 0 { b.push_byte(44) }
+        b.push_str("{\"id\":\"r_$i\",\"kind\":\"paragraph\",\"value\":{\"text\":\"x\"}}")
+    }
+    b.push_str(r#"]}}]}"#)
+    b.to_str()?
+}
+
+test "nested two-column group, section, and homogeneous gallery list round-trip and enforce global Part ID uniqueness" {
+    let reg = Registry.new()
+    reg.register(layout_page_v1())?
+    let json = reg.to_json()
+    let reloaded = Registry.from_json(json)?
+    assert reloaded == reg
+    assert reloaded.to_json() == json
+
+    let schema = layout_page_v1()
+    // Valid nested payload containing columns -> left (section -> gallery -> image) & right (paragraph).
+    let valid_nested = r#"{"title":"Nested","body":[{"id":"cols_1","kind":"columns","value":{"left":[{"id":"sec_1","kind":"section","value":{"title":"Photos","items":[{"id":"gal_1","kind":"gallery","value":{"title":"Trip","photos":[{"id":"img_1","kind":"image","value":{"caption":"Peak","url":"https://example.com/1.jpg"}},{"id":"img_2","kind":"image","value":{"caption":"Lake","url":"https://example.com/2.jpg"}}]}}]}}],"right":[{"id":"p_r1","kind":"paragraph","value":{"text":"Right column copy."}}]}}]}"#
+    schema.validate_persisted_json(valid_nested)?
+
+    // Homogeneous gallery list rejects non-image Part kind with exact nested JSON Pointer.
+    let bad_gallery = r#"{"title":"Nested","body":[{"id":"cols_1","kind":"columns","value":{"left":[{"id":"gal_1","kind":"gallery","value":{"photos":[{"id":"img_1","kind":"image","value":{"caption":"Ok","url":"https://example.com/1.jpg"}},{"id":"bad_1","kind":"paragraph","value":{"text":"Not an image"}}]}}],"right":[]}}]}"#
+    let err_gal = try schema.validate_json(bad_gallery)
+    let .Err(e_gal) = err_gal else { assert false; return }
+    assert e_gal.code == "unknown_part_kind"
+    assert e_gal.path == "/body/0/value/left/0/value/photos/1/kind"
+
+    // Duplicate Part ID across separate column branches (left vs right).
+    let dup_cols = r#"{"title":"Dup Cols","body":[{"id":"cols_1","kind":"columns","value":{"left":[{"id":"shared_id","kind":"paragraph","value":{"text":"Left"}}],"right":[{"id":"shared_id","kind":"paragraph","value":{"text":"Right"}}]}}]}"#
+    let err_cols = try schema.validate_json(dup_cols)
+    let .Err(e_cols) = err_cols else { assert false; return }
+    assert e_cols.code == "duplicate_part_id"
+    assert e_cols.path == "/body/0/value/right/0/id"
+
+    // Duplicate Part ID between top-level heading and deeply nested gallery image.
+    let dup_deep = r#"{"title":"Dup Deep","body":[{"id":"h_top","kind":"heading","value":{"level":2,"text":"Top"}},{"id":"cols_1","kind":"columns","value":{"left":[{"id":"sec_1","kind":"section","value":{"title":"S","items":[{"id":"gal_1","kind":"gallery","value":{"photos":[{"id":"h_top","kind":"image","value":{"caption":"Dup","url":"https://example.com/a.jpg"}}]}}]}}],"right":[]}}]}"#
+    let err_deep = try schema.validate_json(dup_deep)
+    let .Err(e_deep) = err_deep else { assert false; return }
+    assert e_deep.code == "duplicate_part_id"
+    assert e_deep.path == "/body/1/value/left/0/value/items/0/value/photos/0/id"
+}
+
+test "two-column group cross-column moves, multi-level moves, and same-container forward/backward index shifts preserve IDs" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("nested_moves.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(layout_page_v1())?
+        let home = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index", np_draft("", 1, "{}"),
+        )?
+
+        let initial = r#"{"title":"Columns","body":[{"id":"cols_1","kind":"columns","value":{"left":[{"id":"l1","kind":"paragraph","value":{"text":"L1"}},{"id":"l2","kind":"paragraph","value":{"text":"L2"}},{"id":"sec_1","kind":"section","value":{"title":"Box","items":[{"id":"gal_1","kind":"gallery","value":{"photos":[{"id":"img_1","kind":"image","value":{"caption":"One","url":"https://example.com/1.png"}}]}}]}}],"right":[{"id":"r1","kind":"paragraph","value":{"text":"R1"}}]}}]}"#
+        let e = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "layout_page", np_draft("cols", 1, initial),
+        )?
+        let rev0 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+
+        // 1. Cross-column move of leaf l1 from left[0] to right[len=1] (append) preserving ID.
+        let e = sanguine.entries.edit_composition(
+            mut db, reg, e.key, e.version,
+            .Move { part_id: "l1", container: .Part { part_id: "cols_1", field: "right" }, index: 1 },
+            "editor", 1700000001001,
+        )?
+        let rev1 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+        assert part_child_ids(rev1.snapshot.content, "body", 0, "left")? == ["l2", "sec_1"]
+        assert part_child_ids(rev1.snapshot.content, "body", 0, "right")? == ["r1", "l1"]
+
+        // 2. Cross-column move of nested subtree sec_1 (with gal_1 -> img_1) to right[0], preserving every ID.
+        let e = sanguine.entries.edit_composition(
+            mut db, reg, e.key, e.version,
+            .Move { part_id: "sec_1", container: .Part { part_id: "cols_1", field: "right" }, index: 0 },
+            "editor", 1700000001002,
+        )?
+        let rev2 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+        assert part_child_ids(rev2.snapshot.content, "body", 0, "left")? == ["l2"]
+        assert part_child_ids(rev2.snapshot.content, "body", 0, "right")? == ["sec_1", "r1", "l1"]
+        let all_ids = collect_all_part_ids(layout_page_v1(), rev2.snapshot.content)?
+        assert all_ids == ["cols_1", "l2", "sec_1", "gal_1", "img_1", "r1", "l1"]
+
+        // 3. Move nested Part UP to top-level body[0] (before cols_1), then move a sibling BEFORE cols_1
+        //    DOWN into cols_1.left[1] (testing both ancestor and later-sibling path transforms).
+        let e = sanguine.entries.edit_composition(
+            mut db, reg, e.key, e.version,
+            .Move { part_id: "r1", container: .Root { field: "body" }, index: 0 },
+            "editor", 1700000001003,
+        )?
+        let rev3 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+        assert root_field_ids(rev3.snapshot.content, "body")? == ["r1", "cols_1"]
+        assert part_child_ids(rev3.snapshot.content, "body", 1, "right")? == ["sec_1", "l1"]
+
+        let e = sanguine.entries.edit_composition(
+            mut db, reg, e.key, e.version,
+            .Move { part_id: "r1", container: .Part { part_id: "cols_1", field: "left" }, index: 1 },
+            "editor", 1700000001004,
+        )?
+        let rev4 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+        assert root_field_ids(rev4.snapshot.content, "body")? == ["cols_1"]
+        assert part_child_ids(rev4.snapshot.content, "body", 0, "left")? == ["l2", "r1"]
+
+        // Also move r1 UP to body[len=1] (after cols_1) and back DOWN from after cols_1 into cols_1.left[0].
+        let e = sanguine.entries.edit_composition(
+            mut db, reg, e.key, e.version,
+            .Move { part_id: "r1", container: .Root { field: "body" }, index: 1 },
+            "editor", 1700000001005,
+        )?
+        let rev5 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+        assert root_field_ids(rev5.snapshot.content, "body")? == ["cols_1", "r1"]
+        assert part_child_ids(rev5.snapshot.content, "body", 0, "left")? == ["l2"]
+
+        let e = sanguine.entries.edit_composition(
+            mut db, reg, e.key, e.version,
+            .Move { part_id: "r1", container: .Part { part_id: "cols_1", field: "left" }, index: 0 },
+            "editor", 1700000001006,
+        )?
+        let rev6 = sanguine.entries.revision(mut db, e.key, e.draft_id)?
+        assert root_field_ids(rev6.snapshot.content, "body")? == ["cols_1"]
+        assert part_child_ids(rev6.snapshot.content, "body", 0, "left")? == ["r1", "l2"]
+
+        // 4. Same-container index shifts on a 4-item column [a, b, c, d].
+        let shift_init = r#"{"title":"Shifts","body":[{"id":"cols","kind":"columns","value":{"left":[{"id":"a","kind":"paragraph","value":{"text":"A"}},{"id":"b","kind":"paragraph","value":{"text":"B"}},{"id":"c","kind":"paragraph","value":{"text":"C"}},{"id":"d","kind":"paragraph","value":{"text":"D"}}],"right":[]}}]}"#
+        let se = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "layout_page", np_draft("shifts", 1, shift_init),
+        )?
+        let left_box = ContainerPath.Part { part_id: "cols", field: "left" }
+
+        // Forward move: a (from 0) to index 3 -> adjusted 3-1=2 -> [b, c, a, d] (before d).
+        let se = sanguine.entries.edit_composition(
+            mut db, reg, se.key, se.version,
+            .Move { part_id: "a", container: left_box.clone(), index: 3 },
+            "editor", 1700000001010,
+        )?
+        assert part_child_ids(sanguine.entries.revision(mut db, se.key, se.draft_id)?.snapshot.content, "body", 0, "left")? == ["b", "c", "a", "d"]
+
+        // Forward move at len=4: b (from 0) to index 4 -> adjusted 4-1=3 -> [c, a, d, b] (appended).
+        let se = sanguine.entries.edit_composition(
+            mut db, reg, se.key, se.version,
+            .Move { part_id: "b", container: left_box.clone(), index: 4 },
+            "editor", 1700000001011,
+        )?
+        assert part_child_ids(sanguine.entries.revision(mut db, se.key, se.draft_id)?.snapshot.content, "body", 0, "left")? == ["c", "a", "d", "b"]
+
+        // Backward move: b (from 3) to index 1 -> unadjusted 1 -> [c, b, a, d] (before a).
+        let se = sanguine.entries.edit_composition(
+            mut db, reg, se.key, se.version,
+            .Move { part_id: "b", container: left_box.clone(), index: 1 },
+            "editor", 1700000001012,
+        )?
+        assert part_child_ids(sanguine.entries.revision(mut db, se.key, se.draft_id)?.snapshot.content, "body", 0, "left")? == ["c", "b", "a", "d"]
+
+        // Backward move to 0: d (from 3) to index 0 -> [d, c, b, a].
+        let se = sanguine.entries.edit_composition(
+            mut db, reg, se.key, se.version,
+            .Move { part_id: "d", container: left_box.clone(), index: 0 },
+            "editor", 1700000001013,
+        )?
+        assert part_child_ids(sanguine.entries.revision(mut db, se.key, se.draft_id)?.snapshot.content, "body", 0, "left")? == ["d", "c", "b", "a"]
+
+        // No-op moves: c (from 1) to index 1 and to index 2 both keep [d, c, b, a].
+        let se = sanguine.entries.edit_composition(
+            mut db, reg, se.key, se.version,
+            .Move { part_id: "c", container: left_box.clone(), index: 1 },
+            "editor", 1700000001014,
+        )?
+        assert part_child_ids(sanguine.entries.revision(mut db, se.key, se.draft_id)?.snapshot.content, "body", 0, "left")? == ["d", "c", "b", "a"]
+        let se = sanguine.entries.edit_composition(
+            mut db, reg, se.key, se.version,
+            .Move { part_id: "c", container: left_box, index: 2 },
+            "editor", 1700000001015,
+        )?
+        assert part_child_ids(sanguine.entries.revision(mut db, se.key, se.draft_id)?.snapshot.content, "body", 0, "left")? == ["d", "c", "b", "a"]
+
+        // Prior revision 0 remains byte-for-byte unchanged.
+        assert sanguine.entries.revision(mut db, e.key, rev0.id)?.snapshot.content == rev0.snapshot.content
+    }
+}
+
+test "insert, deep duplicate, and delete generate distinct fresh IDs throughout and preserve Record fields named id" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("insert_dup_del.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(layout_page_v1())?
+        let home = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index", np_draft("", 1, "{}"),
+        )?
+
+        let gen = PartIdGenerator.sequential("p_")
+        let page = sanguine.entries.create_typed_with(
+            mut db, reg, home.key, "en", "layout_page",
+            np_draft("dup-page", 1, r#"{"title":"Dup","body":[]}"#),
+            mut gen,
+        )?
+
+        // 1. Insert a nested columns subtree at index 0 (including template IDs that must be replaced by fresh IDs).
+        let nested_insert = r#"{"id":"tpl_cols","kind":"columns","value":{"left":[{"id":"tpl_sec","kind":"section","value":{"title":"Showcase","items":[{"kind":"gallery","value":{"title":"Shots","photos":[{"id":"tpl_img","kind":"image","value":{"caption":"A","url":"https://example.com/a.jpg"}}]}}]}}],"right":[{"kind":"paragraph","value":{"text":"Side note"}}]}}"#
+        let page = sanguine.entries.edit_composition_with(
+            mut db, reg, page.key, page.version,
+            .Insert { container: .Root { field: "body" }, index: 0, part_json: nested_insert },
+            "editor", 1700000001100, mut gen,
+        )?
+        let rev1 = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        reg.validate_persisted_json("layout_page", 1, rev1.snapshot.content)?
+        let ids1 = collect_all_part_ids(layout_page_v1(), rev1.snapshot.content)?
+        assert ids1 == ["p_1", "p_2", "p_3", "p_4", "p_5"]
+
+        // 2. Insert a heading at index 0 and another at index len=2 (using OS-random IDs).
+        let page = sanguine.entries.edit_composition(
+            mut db, reg, page.key, page.version,
+            .Insert { container: .Root { field: "body" }, index: 0, part_json: r#"{"kind":"heading","value":{"level":2,"text":"Start"}}"# },
+            "editor", 1700000001101,
+        )?
+        let page = sanguine.entries.edit_composition(
+            mut db, reg, page.key, page.version,
+            .Insert { container: .Root { field: "body" }, index: 2, part_json: r#"{"kind":"heading","value":{"level":3,"text":"End"}}"# },
+            "editor", 1700000001102,
+        )?
+        let rev_after_ins = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        let body_ids = root_field_ids(rev_after_ins.snapshot.content, "body")?
+        assert body_ids.len() == 3
+        assert body_ids[1] == "p_1"
+        assert body_ids[0].len() == 36 && valid_part_id(body_ids[0])
+        assert body_ids[2].len() == 36 && valid_part_id(body_ids[2])
+        assert body_ids[0] != body_ids[2]
+
+        // 3. Deep duplicate the entire columns subtree p_1 at index 2 (in body) using deterministic IDs.
+        let page = sanguine.entries.edit_composition_with(
+            mut db, reg, page.key, page.version,
+            .Duplicate { part_id: "p_1", container: .Root { field: "body" }, index: 2 },
+            "editor", 1700000001103, mut gen,
+        )?
+        let rev_dup = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        reg.validate_persisted_json("layout_page", 1, rev_dup.snapshot.content)?
+        let dup_body_ids = root_field_ids(rev_dup.snapshot.content, "body")?
+        assert dup_body_ids.len() == 4
+        assert dup_body_ids[1] == "p_1"
+        assert dup_body_ids[2] == "p_6"
+
+        // All 5 nested IDs in the original columns (p_1..p_5) remain untouched, and the duplicated
+        // subtree carries 5 brand-new distinct IDs (p_6..p_10) at every nested level.
+        let all_dup_ids = collect_all_part_ids(layout_page_v1(), rev_dup.snapshot.content)?
+        assert all_dup_ids.len() == 12
+        let unique: Set<str> = Set.new()
+        for id in all_dup_ids {
+            assert unique.insert(id.clone())
+        }
+        for orig_id in ["p_1", "p_2", "p_3", "p_4", "p_5"] {
+            assert unique.contains(orig_id)
+        }
+        for fresh_id in ["p_6", "p_7", "p_8", "p_9", "p_10"] {
+            assert unique.contains(fresh_id)
+        }
+
+        // 4. Cross-container duplicate of section p_2 (with nested gallery p_3 and image p_4) into p_1.right[len=1].
+        let page = sanguine.entries.edit_composition_with(
+            mut db, reg, page.key, page.version,
+            .Duplicate { part_id: "p_2", container: .Part { part_id: "p_1", field: "right" }, index: 1 },
+            "editor", 1700000001104, mut gen,
+        )?
+        let rev_cross_dup = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        reg.validate_persisted_json("layout_page", 1, rev_cross_dup.snapshot.content)?
+        assert part_child_ids(rev_cross_dup.snapshot.content, "body", 1, "right")? == ["p_5", "p_11"]
+        let cross_ids = collect_all_part_ids(layout_page_v1(), rev_cross_dup.snapshot.content)?
+        assert cross_ids.contains("p_11") && cross_ids.contains("p_12") && cross_ids.contains("p_13")
+
+        // 5. Delete the duplicated columns subtree p_6 (removes p_6..p_10 together).
+        let page = sanguine.entries.edit_composition(
+            mut db, reg, page.key, page.version,
+            .Delete { part_id: "p_6" },
+            "editor", 1700000001105,
+        )?
+        let rev_del = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        reg.validate_persisted_json("layout_page", 1, rev_del.snapshot.content)?
+        let after_del_ids = collect_all_part_ids(layout_page_v1(), rev_del.snapshot.content)?
+        assert after_del_ids.len() == 10
+        for gone_id in ["p_6", "p_7", "p_8", "p_9", "p_10"] {
+            assert !after_del_ids.contains(gone_id)
+        }
+
+        // 6. Verify Record field named "id" inside a Part is preserved across Duplicate & optional omitted composition insert works.
+        let record_id_schema = Schema {
+            type_key: "tagged",
+            version: 1,
+            label: "Tagged",
+            fields: [
+                Field {
+                    key: "body",
+                    label: "Body",
+                    required: false,
+                    kind: .Composition(CompositionConstraints {
+                        parts: [
+                            PartKind {
+                                kind: "card",
+                                label: "Card",
+                                fields: [
+                                    Field {
+                                        key: "meta",
+                                        label: "Meta",
+                                        required: true,
+                                        kind: .Record([
+                                            Field { key: "id", label: "External ID", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) },
+                                        ]),
+                                    },
+                                ],
+                            },
+                        ],
+                    }),
+                },
+            ],
+        }
+        let g2 = PartIdGenerator.sequential("c_")
+        let inserted = record_id_schema.apply_composition_op_with(
+            "{}",
+            .Insert { container: .Root { field: "body" }, index: 0, part_json: r#"{"kind":"card","value":{"meta":{"id":"keep-me"}}}"# },
+            mut g2,
+        )?
+        assert inserted == r#"{"body":[{"id":"c_1","kind":"card","value":{"meta":{"id":"keep-me"}}}]}"#
+        let duped = record_id_schema.apply_composition_op_with(
+            inserted,
+            .Duplicate { part_id: "c_1", container: .Root { field: "body" }, index: 1 },
+            mut g2,
+        )?
+        assert duped == r#"{"body":[{"id":"c_1","kind":"card","value":{"meta":{"id":"keep-me"}}},{"id":"c_2","kind":"card","value":{"meta":{"id":"keep-me"}}}]}"#
+    }
+}
+
+test "exact boundary checks at and one above nesting depth, total Parts count, and JSON payload size limits" {
+    // 1. Nesting depth boundary: MAX_NESTING_DEPTH (8) succeeds; MAX_NESTING_DEPTH + 1 (9) fails.
+    assert MAX_NESTING_DEPTH == 8
+    let reg = Registry.new()
+    let depth_ok = nested_composition_schema(MAX_NESTING_DEPTH)
+    reg.register(depth_ok)?
+    let depth_ok_json = depth_ok.to_json()
+    assert Schema.from_json(depth_ok_json)? == depth_ok
+    let payload_ok = nested_composition_payload(MAX_NESTING_DEPTH)
+    depth_ok.validate_persisted_json(payload_ok)?
+
+    let depth_too_deep = nested_composition_schema(MAX_NESTING_DEPTH + 1)
+    assert (try reg.register(depth_too_deep)) is .Err(.MaxDepthExceeded { limit: 8, .. })
+    // Schema JSON parsing also rejects depth 9.
+    let too_deep_schema_json = depth_too_deep.to_json()
+    assert try {
+        let _ = Schema.from_json(too_deep_schema_json)?
+        false
+    } catch {
+        ValidationError { code, .. } => code == "max_depth_exceeded",
+        RegisterError.MaxDepthExceeded { .. } => true,
+        _ => ?,
+    }
+    // Runtime validation on an unvalidated depth-9 schema also rejects with max_depth_exceeded.
+    let payload_too_deep = nested_composition_payload(MAX_NESTING_DEPTH + 1)
+    let runtime_deep_err = try depth_too_deep.validate_json(payload_too_deep)
+    let .Err(e_rdeep) = runtime_deep_err else { assert false; return }
+    assert e_rdeep.code == "max_depth_exceeded"
+
+    // Raw JSON pre-scan depth boundary: MAX_JSON_DEPTH (64) passes pre-scan; 65 fails before parse.
+    assert MAX_JSON_DEPTH == 64
+    let open64 = repeat_char(91, MAX_JSON_DEPTH)?
+    let close64 = repeat_char(93, MAX_JSON_DEPTH)?
+    let raw64 = "${open64}${close64}"
+    let res64 = try layout_page_v1().validate_json(raw64)
+    let .Err(e64) = res64 else { assert false; return }
+    assert e64.code == "invalid_type" // passed depth pre-scan, parsed, failed root object check
+
+    let raw65 = "[${raw64}]"
+    let res65 = try layout_page_v1().validate_json(raw65)
+    let .Err(e65) = res65 else { assert false; return }
+    assert e65.code == "max_depth_exceeded"
+    assert e65.path == ""
+
+    // 2. Total Parts per revision boundary: 500 succeeds; 501 fails across validate, insert, and duplicate.
+    assert MAX_PARTS_PER_REVISION == 500
+    let big_schema = Schema {
+        type_key: "big_page",
+        version: 1,
+        label: "Big Page",
+        fields: [
+            Field { key: "title", label: "Title", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) },
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    parts: [
+                        PartKind {
+                            kind: "columns",
+                            label: "Columns",
+                            fields: [
+                                Field {
+                                    key: "left",
+                                    label: "Left",
+                                    required: true,
+                                    kind: .Composition(CompositionConstraints {
+                                        parts: [
+                                            PartKind {
+                                                kind: "paragraph",
+                                                label: "Paragraph",
+                                                fields: [Field { key: "text", label: "Text", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) }],
+                                            },
+                                        ],
+                                    }),
+                                },
+                                Field {
+                                    key: "right",
+                                    label: "Right",
+                                    required: true,
+                                    kind: .Composition(CompositionConstraints {
+                                        parts: [
+                                            PartKind {
+                                                kind: "paragraph",
+                                                label: "Paragraph",
+                                                fields: [Field { key: "text", label: "Text", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) }],
+                                            },
+                                        ],
+                                    }),
+                                },
+                            ],
+                        },
+                        PartKind {
+                            kind: "paragraph",
+                            label: "Paragraph",
+                            fields: [Field { key: "text", label: "Text", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) }],
+                        },
+                    ],
+                }),
+            },
+        ],
+    }
+
+    // 1 columns + 250 left + 249 right = 500 Parts -> VALID.
+    let payload_500 = build_many_parts_payload(250, 249)?
+    big_schema.validate_persisted_json(payload_500)?
+
+    // 1 columns + 250 left + 250 right = 501 Parts -> REJECTED at exact 501st Part pointer.
+    let payload_501 = build_many_parts_payload(250, 250)?
+    let err_501 = try big_schema.validate_json(payload_501)
+    let .Err(e501) = err_501 else { assert false; return }
+    assert e501.code == "max_parts_exceeded"
+    assert e501.path == "/body/0/value/right/249"
+
+    // Structural Insert pushing 500 -> 501 fails with max_parts_exceeded at /body/1.
+    let gen_cnt = PartIdGenerator.sequential("x_")
+    let ins_501 = try big_schema.apply_composition_op_with(
+        payload_500,
+        .Insert { container: .Root { field: "body" }, index: 1, part_json: r#"{"kind":"paragraph","value":{"text":"over"}}"# },
+        mut gen_cnt,
+    )
+    let .Err(e_ins501) = ins_501 else { assert false; return }
+    assert e_ins501.code == "max_parts_exceeded"
+    assert e_ins501.path == "/body/1"
+
+    // 499 Parts: duplicating a single leaf (499 + 1 = 500) succeeds; duplicating columns (499 + 499 > 500) fails.
+    let payload_499 = build_many_parts_payload(249, 249)?
+    let dup_to_500 = big_schema.apply_composition_op_with(
+        payload_499,
+        .Duplicate { part_id: "r_0", container: .Part { part_id: "cols", field: "right" }, index: 249 },
+        mut gen_cnt,
+    )?
+    big_schema.validate_persisted_json(dup_to_500)?
+
+    let dup_over = try big_schema.apply_composition_op_with(
+        payload_499,
+        .Duplicate { part_id: "cols", container: .Root { field: "body" }, index: 1 },
+        mut gen_cnt,
+    )
+    let .Err(e_dup_over) = dup_over else { assert false; return }
+    assert e_dup_over.code == "max_parts_exceeded"
+    assert e_dup_over.path == "/body/1"
+
+    // 3. JSON payload size boundary: MAX_REVISION_JSON_BYTES (1048576) succeeds; +1 fails before parse and post-normalize.
+    assert MAX_REVISION_JSON_BYTES == 1048576
+    let size_schema = Schema {
+        type_key: "sized",
+        version: 1,
+        label: "Sized",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    parts: [
+                        PartKind {
+                            kind: "blob",
+                            label: "Blob",
+                            fields: [Field { key: "text", label: "Text", required: true, kind: .Text(TextConstraints {}) }],
+                        },
+                    ],
+                }),
+            },
+        ],
+    }
+    let prefix = r#"{"body":[{"id":"b1","kind":"blob","value":{"text":""#
+    let suffix = r#""}}]}"#
+    let exact_text_len = MAX_REVISION_JSON_BYTES - prefix.len() - suffix.len()
+    let exact_payload = "${prefix}${repeat_char(97, exact_text_len)?}${suffix}"
+    assert exact_payload.len() == MAX_REVISION_JSON_BYTES
+    size_schema.validate_persisted_json(exact_payload)?
+    let gen_sz = PartIdGenerator.sequential("s_")
+    assert size_schema.normalize_json_with(exact_payload, mut gen_sz)?.len() == MAX_REVISION_JSON_BYTES
+
+    // 1 byte above limit fails immediately before parsing.
+    let over_payload = "${prefix}${repeat_char(97, exact_text_len + 1)?}${suffix}"
+    assert over_payload.len() == MAX_REVISION_JSON_BYTES + 1
+    let err_over_sz = try size_schema.validate_json(over_payload)
+    let .Err(e_sz) = err_over_sz else { assert false; return }
+    assert e_sz.code == "payload_too_large"
+    assert e_sz.path == ""
+
+    // Input <= limit omitting Part ID, where adding generated ID pushes normalized output > limit.
+    let no_id_prefix = r#"{"body":[{"kind":"blob","value":{"text":""#
+    let near_max_len = MAX_REVISION_JSON_BYTES - no_id_prefix.len() - suffix.len()
+    let near_max_input = "${no_id_prefix}${repeat_char(97, near_max_len)?}${suffix}"
+    assert near_max_input.len() == MAX_REVISION_JSON_BYTES
+    let err_post_norm = try size_schema.normalize_json_with(near_max_input, mut gen_sz)
+    let .Err(e_pn) = err_post_norm else { assert false; return }
+    assert e_pn.code == "payload_too_large"
+    assert e_pn.path == ""
+
+    // Duplicating a large (>512 KiB) Part pushes candidate output > 1 MiB -> payload_too_large.
+    let half_plus = "${prefix}${repeat_char(97, 600000)?}${suffix}"
+    let err_dup_sz = try size_schema.apply_composition_op_with(
+        half_plus,
+        .Duplicate { part_id: "b1", container: .Root { field: "body" }, index: 1 },
+        mut gen_sz,
+    )
+    let .Err(e_dsz) = err_dup_sz else { assert false; return }
+    assert e_dsz.code == "payload_too_large"
+    assert e_dsz.path == ""
+}
+
+test "reject cyclic moves, unknown IDs, out-of-range indices, disallowed kinds, stale version conflicts, and roll back atomically" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("rollback.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(layout_page_v1())?
+        reg.register(page_v1())?
+        let home = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index", np_draft("", 1, "{}"),
+        )?
+
+        let initial = r#"{"title":"Guard","body":[{"id":"cols_1","kind":"columns","value":{"left":[{"id":"sec_1","kind":"section","value":{"title":"Inner","items":[{"id":"gal_1","kind":"gallery","value":{"photos":[{"id":"img_1","kind":"image","value":{"caption":"Pic","url":"https://example.com/p.jpg"}}]}}]}},{"id":"p_1","kind":"paragraph","value":{"text":"Copy"}}],"right":[]}}]}"#
+        let entry = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "layout_page", np_draft("guard", 1, initial),
+        )?
+        let before_rev = sanguine.entries.revision(mut db, entry.key, entry.draft_id)?
+        let before_counts = np_table_counts(mut db)?
+        let gen = PartIdGenerator.sequential("err_")
+
+        // 1. Cyclic move into self: cols_1 -> cols_1.left.
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Move { part_id: "cols_1", container: .Part { part_id: "cols_1", field: "left" }, index: 0 },
+                "editor", 1700000002000, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "cyclic_move" && path == "/body/0/value/left",
+            _ => ?,
+        }
+
+        // 2. Cyclic move into descendant: cols_1 -> sec_1.items.
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Move { part_id: "cols_1", container: .Part { part_id: "sec_1", field: "items" }, index: 0 },
+                "editor", 1700000002001, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "cyclic_move" && path == "/body/0/value/left/0/value/items",
+            _ => ?,
+        }
+
+        // 3. Unknown target Part ID on Move, Duplicate, Delete.
+        for op in [
+            CompositionOp.Move { part_id: "ghost", container: .Root { field: "body" }, index: 0 },
+            CompositionOp.Duplicate { part_id: "ghost", container: .Root { field: "body" }, index: 0 },
+            CompositionOp.Delete { part_id: "ghost" },
+        ] {
+            assert try {
+                let _ = sanguine.entries.edit_composition_with(
+                    mut db, reg, entry.key, entry.version, op, "editor", 1700000002002, mut gen,
+                )?
+                false
+            } catch {
+                ValidationError { code, path, .. } => code == "unknown_part_id" && path == "",
+                _ => ?,
+            }
+        }
+
+        // 4. Unknown container parent Part ID, unknown root field, unknown child field, non-composition fields.
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "missing_parent", field: "left" }, index: 0, part_json: r#"{"kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002003, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_container" && path == "",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Root { field: "missing_root" }, index: 0, part_json: r#"{"kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002004, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_container" && path == "/missing_root",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "cols_1", field: "middle" }, index: 0, part_json: r#"{"kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002005, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_container" && path == "/body/0/value/middle",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Root { field: "title" }, index: 0, part_json: r#"{"kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002006, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "not_a_composition" && path == "/title",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "sec_1", field: "title" }, index: 0, part_json: r#"{"kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002007, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "not_a_composition" && path == "/body/0/value/left/0/value/title",
+            _ => ?,
+        }
+
+        // 5. Out-of-range indices (-1 and len + 1) on Insert, Move, Duplicate.
+        let bad_indices: Vec<i64> = [-1, 3]
+        for bad_idx in bad_indices {
+            assert try {
+                let _ = sanguine.entries.edit_composition_with(
+                    mut db, reg, entry.key, entry.version,
+                    .Insert { container: .Part { part_id: "cols_1", field: "left" }, index: bad_idx, part_json: r#"{"kind":"paragraph","value":{"text":"x"}}"# },
+                    "editor", 1700000002008, mut gen,
+                )?
+                false
+            } catch {
+                ValidationError { code, path, .. } => code == "out_of_range_index" && path == "/body/0/value/left",
+                _ => ?,
+            }
+        }
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Move { part_id: "p_1", container: .Part { part_id: "cols_1", field: "right" }, index: 1 },
+                "editor", 1700000002009, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "out_of_range_index" && path == "/body/0/value/right",
+            _ => ?,
+        }
+
+        // 6. Disallowed Part kind moved or inserted into restricted container (paragraph -> gallery.photos).
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Move { part_id: "p_1", container: .Part { part_id: "gal_1", field: "photos" }, index: 1 },
+                "editor", 1700000002010, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_part_kind" && path == "/body/0/value/left/0/value/items/0/value/photos/1/kind",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "gal_1", field: "photos" }, index: 0, part_json: r#"{"kind":"heading","value":{"level":2,"text":"Bad"}}"# },
+                "editor", 1700000002011, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_part_kind" && path == "/body/0/value/left/0/value/items/0/value/photos/0/kind",
+            _ => ?,
+        }
+
+        // Duplicate disallowed kind into gallery.photos -> unknown_part_kind at exact pointer.
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Duplicate { part_id: "p_1", container: .Part { part_id: "gal_1", field: "photos" }, index: 0 },
+                "editor", 1700000002011, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_part_kind" && path == "/body/0/value/left/0/value/items/0/value/photos/0/kind",
+            _ => ?,
+        }
+
+        // Insert with malformed caller id, duplicate id key, or unknown property fails at exact pointer.
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "cols_1", field: "right" }, index: 0, part_json: r#"{"id":"bad id!","kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002011, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "invalid_part_id" && path == "/body/0/value/right/0/id",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "cols_1", field: "right" }, index: 0, part_json: r#"{"id":"a","id":"b","kind":"paragraph","value":{"text":"x"}}"# },
+                "editor", 1700000002011, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "duplicate_property" && path == "/body/0/value/right/0/id",
+            _ => ?,
+        }
+
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version,
+                .Insert { container: .Part { part_id: "cols_1", field: "right" }, index: 0, part_json: r#"{"kind":"paragraph","value":{"text":"x"},"extra":1}"# },
+                "editor", 1700000002011, mut gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_property" && path == "/body/0/value/right/0/extra",
+            _ => ?,
+        }
+
+        // 7. Stale expected-version conflict fails with Error.Conflict.
+        assert try {
+            let _ = sanguine.entries.edit_composition_with(
+                mut db, reg, entry.key, entry.version + 99,
+                .Delete { part_id: "p_1" },
+                "editor", 1700000002012, mut gen,
+            )?
+            false
+        } catch {
+            sanguine.entries.Error.Conflict => true,
+            _ => ?,
+        }
+
+        // Verify ZERO side effects across all SQLite tables after all rejected operations.
+        assert np_table_counts(mut db)? == before_counts
+        assert sanguine.entries.read(mut db, entry.key)? == entry
+        assert sanguine.entries.revision(mut db, entry.key, entry.draft_id)? == before_rev
+
+        // 8. Valid delete bumps version; reusing prior version now triggers Conflict.
+        let updated = sanguine.entries.edit_composition(
+            mut db, reg, entry.key, entry.version,
+            .Delete { part_id: "p_1" },
+            "editor", 1700000002013,
+        )?
+        assert updated.version == entry.version + 1
+        assert try {
+            let _ = sanguine.entries.edit_composition(
+                mut db, reg, entry.key, entry.version,
+                .Delete { part_id: "img_1" },
+                "editor", 1700000002014,
+            )?
+            false
+        } catch {
+            sanguine.entries.Error.Conflict => true,
+            _ => ?,
+        }
+
+        // 9. Delete violating min_count / min_items and cross-column Move violating min_items/max_items roll back atomically.
+        let strict_page = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "page",
+            np_draft("strict", 1, r#"{"title":"Strict","body":[{"id":"only_h","kind":"heading","value":{"level":2,"text":"Only Heading"}}]}"#),
+        )?
+        let strict_counts = np_table_counts(mut db)?
+        assert try {
+            let _ = sanguine.entries.edit_composition(
+                mut db, reg, strict_page.key, strict_page.version,
+                .Delete { part_id: "only_h" },
+                "editor", 1700000002015,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => (code == "too_few_items" || code == "part_kind_too_few") && path == "/body",
+            _ => ?,
+        }
+        assert np_table_counts(mut db)? == strict_counts
+        assert sanguine.entries.read(mut db, strict_page.key)? == strict_page
+
+        // Bounded columns: left requires min_items=1, right caps at max_items=1.
+        let bounded_cols = Schema {
+            type_key: "bounded_cols",
+            version: 1,
+            label: "Bounded Columns",
+            fields: [
+                Field {
+                    key: "body",
+                    label: "Body",
+                    required: true,
+                    kind: .Composition(CompositionConstraints {
+                        parts: [
+                            PartKind {
+                                kind: "columns",
+                                label: "Columns",
+                                fields: [
+                                    Field {
+                                        key: "left",
+                                        label: "Left",
+                                        required: true,
+                                        kind: .Composition(CompositionConstraints {
+                                            min_items: .Some(1),
+                                            max_items: .Some(2),
+                                            parts: [PartKind { kind: "p", label: "P", fields: [] }],
+                                        }),
+                                    },
+                                    Field {
+                                        key: "right",
+                                        label: "Right",
+                                        required: true,
+                                        kind: .Composition(CompositionConstraints {
+                                            min_items: .Some(0),
+                                            max_items: .Some(1),
+                                            parts: [PartKind { kind: "p", label: "P", fields: [] }],
+                                        }),
+                                    },
+                                ],
+                            },
+                        ],
+                    }),
+                },
+            ],
+        }
+        reg.register(bounded_cols)?
+        let bc = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "bounded_cols",
+            np_draft("bc", 1, r#"{"body":[{"id":"c1","kind":"columns","value":{"left":[{"id":"l1","kind":"p","value":{}}],"right":[{"id":"r1","kind":"p","value":{}}]}}]}"#),
+        )?
+        let bc_counts = np_table_counts(mut db)?
+        // Moving l1 from left (min_items=1) into right (max_items=1) violates both source min_items and dest max_items.
+        assert try {
+            let _ = sanguine.entries.edit_composition(
+                mut db, reg, bc.key, bc.version,
+                .Move { part_id: "l1", container: .Part { part_id: "c1", field: "right" }, index: 1 },
+                "editor", 1700000002016,
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "too_few_items" && path == "/body/0/value/left",
+            _ => ?,
+        }
+        assert np_table_counts(mut db)? == bc_counts
+        assert sanguine.entries.read(mut db, bc.key)? == bc
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

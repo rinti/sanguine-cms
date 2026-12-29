@@ -219,6 +219,77 @@ pub fn save_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.s
     }?
 }
 
+/// Apply one structural `CompositionOp` (`Insert`, `Move`, `Duplicate`, or `Delete`) to the
+/// Entry's current draft revision in memory, run full schema, uniqueness, count, and safety-limit
+/// validation, and persist the new immutable revision atomically with expected-version optimistic
+/// concurrency (using OS randomness for fresh Part IDs).
+pub fn edit_composition(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, expected: i64, op: sanguine.schema.CompositionOp, author_id: str, created_ms: i64,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.version != expected { fail Error.Conflict }
+        let rev = revision(mut tx, key, current.draft_id)?
+        let content = registry.apply_composition_op(
+            current.type_key,
+            rev.snapshot.schema_version,
+            rev.snapshot.content,
+            op,
+        )?
+        let next_draft = Draft {
+            slug: current.slug.clone(),
+            author_id: author_id.clone(),
+            created_ms,
+            schema_version: rev.snapshot.schema_version,
+            content,
+        }
+        validate(next_draft, current.parent_id.is_none())?
+        let id = new_id(mut tx)?
+        append_revision(mut tx, key, id, current.type_key, next_draft)?
+        advance_draft(mut tx, current, id, next_draft.slug)?
+        let saved = read(mut tx, key)?
+        record(mut tx, saved, "entry.save", next_draft.author_id, request_id, .None)?
+        saved
+    }?
+}
+
+/// Apply one structural `CompositionOp` atomically with expected-version optimistic concurrency
+/// using a deterministic `PartIdGenerator` for any fresh Part IDs.
+pub fn edit_composition_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, expected: i64, op: sanguine.schema.CompositionOp, author_id: str, created_ms: i64,
+    mut gen: sanguine.schema.PartIdGenerator, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.version != expected { fail Error.Conflict }
+        let rev = revision(mut tx, key, current.draft_id)?
+        let content = registry.apply_composition_op_with(
+            current.type_key,
+            rev.snapshot.schema_version,
+            rev.snapshot.content,
+            op,
+            mut gen,
+        )?
+        let next_draft = Draft {
+            slug: current.slug.clone(),
+            author_id: author_id.clone(),
+            created_ms,
+            schema_version: rev.snapshot.schema_version,
+            content,
+        }
+        validate(next_draft, current.parent_id.is_none())?
+        let id = new_id(mut tx)?
+        append_revision(mut tx, key, id, current.type_key, next_draft)?
+        advance_draft(mut tx, current, id, next_draft.slug)?
+        let saved = read(mut tx, key)?
+        record(mut tx, saved, "entry.save", next_draft.author_id, request_id, .None)?
+        saved
+    }?
+}
+
 /// Position is the final zero-based index. Reordering never rewrites content.
 pub fn reorder(mut db: sanguine.storage.Connection, key: Key, expected: i64, position: i64,
     actor: str = "local", request_id: str = "") -> Entry

@@ -1,0 +1,557 @@
+namespace sanguine.schema
+
+/// Explicit destination Composition container within an Entry revision.
+@derive(Eq, Show)
+pub enum ContainerPath {
+    /// Top-level `composition` field on the Entry (for example `field: "body"`).
+    Root { field: str },
+    /// Nested `composition` field inside an existing Part's `value` record
+    /// (for example `part_id: "cols_1", field: "left"`).
+    Part { part_id: str, field: str },
+}
+
+/// Domain-level structural editing operation on an Entry's Composition tree.
+///
+/// Target `index` uses uniform pre-mutation insertion-slot semantics in `0..=len`:
+/// - `0` prepends before all existing Parts; `len` appends after the last Part.
+/// - Same-container `Move` from `from` to `index`: backward (`index <= from`) inserts at `index`;
+///   forward (`index > from`) adjusts to `index - 1` after removing `from` (so `index == len`
+///   moves the Part to the end, and `index == from` or `index == from + 1` preserves order).
+@derive(Eq, Show)
+pub enum CompositionOp {
+    /// Insert a new Part (and any nested Parts) at 0-based `index` (`0..=len`),
+    /// assigning fresh unique Part IDs throughout the inserted subtree.
+    Insert {
+        container: ContainerPath,
+        index: i64,
+        part_json: str,
+    },
+    /// Relocate the existing Part `part_id` (and its subtree) to 0-based `index` (`0..=len`),
+    /// preserving every Part ID unchanged.
+    Move {
+        part_id: str,
+        container: ContainerPath,
+        index: i64,
+    },
+    /// Deep-copy the existing Part `part_id` (and its subtree) into `container` at 0-based
+    /// `index` (`0..=len`), assigning fresh unique Part IDs at every nested level.
+    Duplicate {
+        part_id: str,
+        container: ContainerPath,
+        index: i64,
+    },
+    /// Remove the existing Part `part_id` and its entire subtree.
+    Delete {
+        part_id: str,
+    },
+}
+
+priv struct LocatedPart {
+    part_path: str,
+    container_path: str,
+    index: u64,
+    constraints: CompositionConstraints,
+    value: std.json.Value,
+}
+
+priv struct LocatedContainer {
+    path: str,
+    len: u64,
+    constraints: CompositionConstraints,
+}
+
+priv struct EditPlan {
+    remove_container: Option<str>,
+    remove_index: u64,
+    insert_container: Option<str>,
+    insert_index: u64,
+    insert_value: Option<std.json.Value>,
+}
+
+priv fn find_field(fields: Vec<Field>, key: str) -> Option<Field> {
+    for field in fields {
+        if field.key == key { return .Some(field.clone()) }
+    }
+    .None
+}
+
+priv fn locate_part(fields: Vec<Field>, value: std.json.Value, base_path: str, target_id: str) -> Option<LocatedPart> {
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        let field_path = pointer_push(base_path, field.key)
+        match field.kind {
+            .Record(nested) => {
+                if locate_part(nested, fv, field_path, target_id) is .Some(found) {
+                    return .Some(found)
+                }
+            },
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let item_path = pointer_push(field_path, std.text.show(i))
+                    if lookup_object_field(item, "id") is .Some(std.json.Value.Str { value: pid }) {
+                        if pid == target_id {
+                            return .Some(LocatedPart {
+                                part_path: item_path,
+                                container_path: field_path,
+                                index: i,
+                                constraints: c.clone(),
+                                value: item.clone(),
+                            })
+                        }
+                    }
+                    if lookup_object_field(item, "kind") is .Some(std.json.Value.Str { value: k_str }) {
+                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
+                            if lookup_object_field(item, "value") is .Some(v_val) {
+                                if locate_part(c.parts[part_idx].fields, v_val, pointer_push(item_path, "value"), target_id) is .Some(found) {
+                                    return .Some(found)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn locate_container(schema: Schema, root_val: std.json.Value, container: ContainerPath) -> LocatedContainer
+    fails { ValidationError } {
+    match container {
+        .Root { field } => {
+            let field_path = pointer_push("", field)
+            let .Some(def) = find_field(schema.fields, field) else {
+                fail single_error("unknown_container", field_path, "container field is not defined in schema")
+            }
+            let FieldKind.Composition(c) = def.kind else {
+                fail single_error("not_a_composition", field_path, "target field is not a composition")
+            }
+            let len: u64 = match lookup_object_field(root_val, field) {
+                .Some(std.json.Value.List { items }) => items.len(),
+                _ => 0,
+            }
+            LocatedContainer { path: field_path, len, constraints: c }
+        },
+        .Part { part_id, field } => {
+            let .Some(parent) = locate_part(schema.fields, root_val, "", part_id) else {
+                fail single_error("unknown_container", "", "container parent part id does not exist")
+            }
+            let value_path = pointer_push(parent.part_path, "value")
+            let field_path = pointer_push(value_path, field)
+            let .Some(std.json.Value.Str { value: k_str }) = lookup_object_field(parent.value, "kind") else {
+                fail single_error("unknown_container", value_path, "container parent part has unknown kind")
+            }
+            let .Some(part_idx) = find_part_kind(parent.constraints.parts, k_str) else {
+                fail single_error("unknown_container", value_path, "container parent part kind is not defined in schema")
+            }
+            let .Some(def) = find_field(parent.constraints.parts[part_idx].fields, field) else {
+                fail single_error("unknown_container", field_path, "container field is not defined on parent part")
+            }
+            let FieldKind.Composition(c) = def.kind else {
+                fail single_error("not_a_composition", field_path, "target field on parent part is not a composition")
+            }
+            let len: u64 = match lookup_object_field(parent.value, "value") {
+                .Some(v_obj) => match lookup_object_field(v_obj, field) {
+                    .Some(std.json.Value.List { items }) => items.len(),
+                    _ => 0,
+                },
+                _ => 0,
+            }
+            LocatedContainer { path: field_path, len, constraints: c }
+        },
+    }
+}
+
+priv fn count_parts_in_record(fields: Vec<Field>, value: std.json.Value, depth: u64, limit: u64) -> u64 {
+    if depth > MAX_NESTING_DEPTH { return 0 }
+    let total: u64 = 0
+    for field in fields {
+        if total > limit { return total }
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .Record(nested) => {
+                total += count_parts_in_record(nested, fv, depth + 1, limit - total)
+            },
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    if total > limit { return total }
+                    total += count_parts_in_part_value(c, items.get(i), depth, limit - total)
+                }
+            },
+            _ => (),
+        }
+    }
+    total
+}
+
+priv fn count_parts_in_part_value(constraints: CompositionConstraints, part_val: std.json.Value, depth: u64, limit: u64) -> u64 {
+    let total: u64 = 1
+    if total > limit || depth + 1 > MAX_NESTING_DEPTH { return total }
+    if lookup_object_field(part_val, "kind") is .Some(std.json.Value.Str { value: k_str }) {
+        if find_part_kind(constraints.parts, k_str) is .Some(part_idx) {
+            if lookup_object_field(part_val, "value") is .Some(v_val) {
+                total += count_parts_in_record(constraints.parts[part_idx].fields, v_val, depth + 1, limit - total)
+            }
+        }
+    }
+    total
+}
+
+priv fn strip_part_ids_record(fields: Vec<Field>, value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > MAX_NESTING_DEPTH { return value.clone() }
+    let .Object { keys, values } = value else { return value.clone() }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        let v = values.get(i)
+        out_keys.push(k.clone())
+        match find_field(fields, k) {
+            .Some(field) => match field.kind {
+                .Record(nested) => {
+                    out_vals.push(strip_part_ids_record(nested, v, depth + 1))
+                },
+                .Composition(c) => {
+                    if v is .List { items } {
+                        let mapped: Vec<std.json.Value> = []
+                        for j in 0..items.len() {
+                            mapped.push(strip_part_ids_part(c, items.get(j), depth))
+                        }
+                        out_vals.push(std.json.Value.List { items: mapped.items })
+                    } else {
+                        out_vals.push(v.clone())
+                    }
+                },
+                _ => out_vals.push(v.clone()),
+            },
+            .None => out_vals.push(v.clone()),
+        }
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+priv fn strip_part_ids_part(constraints: CompositionConstraints, part_val: std.json.Value, depth: u64) -> std.json.Value {
+    if depth + 1 > MAX_NESTING_DEPTH { return part_val.clone() }
+    let .Object { keys, values } = part_val else { return part_val.clone() }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let id_occurrences: u64 = 0
+    for i in 0..count {
+        if keys.get(i) == "id" { id_occurrences += 1 }
+    }
+    let part_idx_opt: Option<u64> = match lookup_object_field(part_val, "kind") {
+        .Some(std.json.Value.Str { value: k_str }) => find_part_kind(constraints.parts, k_str),
+        _ => .None,
+    }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    for i in 0..count {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "id" && id_occurrences == 1 {
+            if v is .Str { value: pid } {
+                if valid_part_id(pid) {
+                    continue
+                }
+            }
+        }
+        out_keys.push(k.clone())
+        if k == "value" {
+            match part_idx_opt {
+                .Some(part_idx) => {
+                    out_vals.push(strip_part_ids_record(constraints.parts[part_idx].fields, v, depth + 1))
+                },
+                .None => out_vals.push(v.clone()),
+            }
+        } else {
+            out_vals.push(v.clone())
+        }
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+priv fn insert_at_index(items: Vec<std.json.Value>, idx: u64, value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if i == idx {
+            out.push(value.clone())
+        }
+        out.push(items[i].clone())
+    }
+    if idx >= items.len() {
+        out.push(value.clone())
+    }
+    out
+}
+
+priv fn transform_part_value(constraints: CompositionConstraints, item: std.json.Value, item_path: str, plan: EditPlan) -> std.json.Value {
+    let .Object { keys, values } = item else { return item.clone() }
+    let part_idx_opt: Option<u64> = match lookup_object_field(item, "kind") {
+        .Some(std.json.Value.Str { value: k_str }) => find_part_kind(constraints.parts, k_str),
+        _ => .None,
+    }
+    let .Some(part_idx) = part_idx_opt else { return item.clone() }
+    let value_path = pointer_push(item_path, "value")
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        let v = values.get(i)
+        out_keys.push(k.clone())
+        if k == "value" {
+            out_vals.push(transform_record(constraints.parts[part_idx].fields, v, value_path, plan))
+        } else {
+            out_vals.push(v.clone())
+        }
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+priv fn transform_composition(constraints: CompositionConstraints, value: std.json.Value, orig_path: str, plan: EditPlan) -> std.json.Value {
+    let .List { items } = value else { return value.clone() }
+    let is_remove = match plan.remove_container {
+        .Some(rc) => rc == orig_path,
+        .None => false,
+    }
+    let is_insert = match plan.insert_container {
+        .Some(ic) => ic == orig_path,
+        .None => false,
+    }
+    if is_remove && is_insert {
+        let without: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            if i == plan.remove_index { continue }
+            without.push(items.get(i).clone())
+        }
+        let .Some(ins_val) = plan.insert_value else {
+            return std.json.Value.List { items: without.items }
+        }
+        let reordered = insert_at_index(without, plan.insert_index, ins_val)
+        return std.json.Value.List { items: reordered.items }
+    }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if is_remove && i == plan.remove_index { continue }
+        let item_path = pointer_push(orig_path, std.text.show(i))
+        kept.push(transform_part_value(constraints, items.get(i), item_path, plan))
+    }
+    if is_insert {
+        if plan.insert_value is .Some(ins_val) {
+            let updated = insert_at_index(kept, plan.insert_index, ins_val)
+            return std.json.Value.List { items: updated.items }
+        }
+    }
+    std.json.Value.List { items: kept.items }
+}
+
+priv fn transform_record(fields: Vec<Field>, value: std.json.Value, orig_path: str, plan: EditPlan) -> std.json.Value {
+    let .Object { keys, values } = value else { return value.clone() }
+    let seen_keys: Set<str> = Set.new()
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        let v = values.get(i)
+        seen_keys.insert(k.clone())
+        out_keys.push(k.clone())
+        let field_path = pointer_push(orig_path, k)
+        match find_field(fields, k) {
+            .Some(field) => match field.kind {
+                .Record(nested) => {
+                    out_vals.push(transform_record(nested, v, field_path, plan))
+                },
+                .Composition(c) => {
+                    out_vals.push(transform_composition(c, v, field_path, plan))
+                },
+                _ => out_vals.push(v.clone()),
+            },
+            .None => out_vals.push(v.clone()),
+        }
+    }
+    if plan.insert_container is .Some(ic) {
+        if plan.insert_value is .Some(ins_val) {
+            for field in fields {
+                if !seen_keys.contains(field.key) && pointer_push(orig_path, field.key) == ic {
+                    let synthesized: Vec<std.json.Value> = [ins_val.clone()]
+                    out_keys.push(field.key.clone())
+                    out_vals.push(std.json.Value.List { items: synthesized.items })
+                }
+            }
+        }
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+priv fn build_candidate(schema: Schema, raw: str, op: CompositionOp) -> (std.json.Value, bool)
+    fails { ValidationError } {
+    let root_val = parse_json_strict(raw)?
+    let issues: Vec<ValidationIssue> = []
+    let seen_ids: Set<str> = Set.new()
+    let current_total_parts: u64 = 0
+    validate_record_value(schema.fields, root_val, "", 0, true, mut seen_ids, mut current_total_parts, mut issues)
+    finalize_issues(issues)?
+
+    match op {
+        .Insert { container, index, part_json } => {
+            let parsed_part = parse_json_strict(part_json)?
+            let dest = locate_container(schema, root_val, container)?
+            if index < 0 || index.to_u64() > dest.len {
+                fail single_error("out_of_range_index", dest.path, "target index is out of range for destination container")
+            }
+            let insert_idx = index.to_u64()
+            let remaining: u64 = if current_total_parts <= MAX_PARTS_PER_REVISION {
+                MAX_PARTS_PER_REVISION - current_total_parts
+            } else {
+                0
+            }
+            let added = count_parts_in_part_value(dest.constraints, parsed_part, 0, remaining)
+            if current_total_parts + added > MAX_PARTS_PER_REVISION {
+                fail single_error(
+                    "max_parts_exceeded",
+                    pointer_push(dest.path, std.text.show(insert_idx)),
+                    "revision exceeds maximum total parts limit",
+                )
+            }
+            let stripped = strip_part_ids_part(dest.constraints, parsed_part, 0)
+            let plan = EditPlan {
+                remove_container: .None,
+                remove_index: 0,
+                insert_container: .Some(dest.path),
+                insert_index: insert_idx,
+                insert_value: .Some(stripped),
+            }
+            (transform_record(schema.fields, root_val, "", plan), true)
+        },
+        .Move { part_id, container, index } => {
+            let .Some(src) = locate_part(schema.fields, root_val, "", part_id) else {
+                fail single_error("unknown_part_id", "", "part id does not exist in revision")
+            }
+            let dest = locate_container(schema, root_val, container)?
+            if dest.path.starts_with("${src.part_path}/") {
+                fail single_error("cyclic_move", dest.path, "cannot move a part into itself or its descendant")
+            }
+            if index < 0 || index.to_u64() > dest.len {
+                fail single_error("out_of_range_index", dest.path, "target index is out of range for destination container")
+            }
+            let raw_idx = index.to_u64()
+            let target_idx = if src.container_path == dest.path && raw_idx > src.index {
+                raw_idx - 1
+            } else {
+                raw_idx
+            }
+            let plan = EditPlan {
+                remove_container: .Some(src.container_path),
+                remove_index: src.index,
+                insert_container: .Some(dest.path),
+                insert_index: target_idx,
+                insert_value: .Some(src.value),
+            }
+            (transform_record(schema.fields, root_val, "", plan), false)
+        },
+        .Duplicate { part_id, container, index } => {
+            let .Some(src) = locate_part(schema.fields, root_val, "", part_id) else {
+                fail single_error("unknown_part_id", "", "part id does not exist in revision")
+            }
+            let dest = locate_container(schema, root_val, container)?
+            if index < 0 || index.to_u64() > dest.len {
+                fail single_error("out_of_range_index", dest.path, "target index is out of range for destination container")
+            }
+            let insert_idx = index.to_u64()
+            let remaining: u64 = if current_total_parts <= MAX_PARTS_PER_REVISION {
+                MAX_PARTS_PER_REVISION - current_total_parts
+            } else {
+                0
+            }
+            let added = count_parts_in_part_value(src.constraints, src.value, 0, remaining)
+            if current_total_parts + added > MAX_PARTS_PER_REVISION {
+                fail single_error(
+                    "max_parts_exceeded",
+                    pointer_push(dest.path, std.text.show(insert_idx)),
+                    "revision exceeds maximum total parts limit",
+                )
+            }
+            let stripped = strip_part_ids_part(src.constraints, src.value, 0)
+            let plan = EditPlan {
+                remove_container: .None,
+                remove_index: 0,
+                insert_container: .Some(dest.path),
+                insert_index: insert_idx,
+                insert_value: .Some(stripped),
+            }
+            (transform_record(schema.fields, root_val, "", plan), true)
+        },
+        .Delete { part_id } => {
+            let .Some(src) = locate_part(schema.fields, root_val, "", part_id) else {
+                fail single_error("unknown_part_id", "", "part id does not exist in revision")
+            }
+            let plan = EditPlan {
+                remove_container: .Some(src.container_path),
+                remove_index: src.index,
+                insert_container: .None,
+                insert_index: 0,
+                insert_value: .None,
+            }
+            (transform_record(schema.fields, root_val, "", plan), false)
+        },
+    }
+}
+
+priv fn finalize_preserved_candidate(schema: Schema, candidate: std.json.Value) -> str fails { ValidationError } {
+    schema.validate_persisted_value(candidate)?
+    let w = std.json.Writer.new()
+    let empty_ids: Vec<str> = []
+    let cursor: u64 = 0
+    write_normalized_record(mut w, schema.fields, candidate, empty_ids, mut cursor)
+    let out = w.finish()
+    if out.len() > MAX_REVISION_JSON_BYTES {
+        fail single_error("payload_too_large", "", "normalized revision JSON exceeds maximum allowed size")
+    }
+    out
+}
+
+/// Apply one structural `CompositionOp` to an in-memory candidate revision, run full schema,
+/// uniqueness, count, and safety-limit validation, assign OS-random fresh IDs where needed,
+/// and return normalized compact JSON.
+pub fn Schema.apply_composition_op(schema: Schema, raw: str, op: CompositionOp) -> str
+    needs { std.sys.Random } fails { ValidationError } {
+    let (candidate, needs_ids) = build_candidate(schema, raw, op)?
+    if needs_ids {
+        return schema.normalize_value(candidate)?
+    }
+    finalize_preserved_candidate(schema, candidate)?
+}
+
+/// Apply one structural `CompositionOp` using a deterministic `PartIdGenerator` for any fresh IDs.
+pub fn Schema.apply_composition_op_with(schema: Schema, raw: str, op: CompositionOp, mut gen: PartIdGenerator) -> str
+    fails { ValidationError } {
+    let (candidate, needs_ids) = build_candidate(schema, raw, op)?
+    if needs_ids {
+        return schema.normalize_value_with(candidate, mut gen)?
+    }
+    finalize_preserved_candidate(schema, candidate)?
+}
+
+/// Look up `(type_key, version)` in `reg` and apply `op` with OS-random fresh ID generation.
+pub fn Registry.apply_composition_op(reg: Registry, type_key: str, version: i64, raw: str, op: CompositionOp) -> str
+    needs { std.sys.Random } fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.apply_composition_op(raw, op)?
+}
+
+/// Look up `(type_key, version)` in `reg` and apply `op` with deterministic fresh ID generation.
+pub fn Registry.apply_composition_op_with(reg: Registry, type_key: str, version: i64, raw: str,
+    op: CompositionOp, mut gen: PartIdGenerator) -> str
+    fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.apply_composition_op_with(raw, op, mut gen)?
+}

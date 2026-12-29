@@ -45,8 +45,8 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 | `integer` | `min`, `max` | Exact signed 64-bit JSON integers (`i64::MIN`..=`i64::MAX`). Fractions (`1.5`), scientific notation (`1e2`), booleans, and strings are rejected as `invalid_type`; out-of-range integer literals are rejected as `out_of_range`. |
 | `boolean` | none | Accepts JSON `true` or `false` only. |
 | `enum` | `values` | Non-empty list of unique, non-empty string values without ASCII control characters. |
-| `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_RECORD_DEPTH = 8` (top-level Entry fields are depth `0`; each nested `record` increments depth by `1`). |
-| `composition` | `min_items`, `max_items`, `parts` (per-kind `kind`, `label`, `help`, `min_count`, `max_count`, `fields`) | Ordered JSON array of typed Part objects shaped strictly as `{"id":"<opaque-id>","kind":"<part-kind>","value":{...}}`. See [Ordered Compositions of typed Parts](composition.md) for the wire format, Part ID lifecycle, and fixtures. |
+| `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_NESTING_DEPTH = 8` (`MAX_RECORD_DEPTH = 8`; top-level Entry fields are depth `0`; each nested `record` or `composition` Part record increments depth by `1`). |
+| `composition` | `min_items`, `max_items`, `parts` (per-kind `kind`, `label`, `help`, `min_count`, `max_count`, `fields`) | Ordered JSON array of typed Part objects shaped strictly as `{"id":"<opaque-id>","kind":"<part-kind>","value":{...}}`. Part records may contain nested `composition` fields (groups and single-kind homogeneous lists) up to `MAX_NESTING_DEPTH = 8`, `MAX_PARTS_PER_REVISION = 500`, and `MAX_REVISION_JSON_BYTES = 1048576`. See [Ordered Compositions of typed Parts](composition.md) for the wire format, Part ID lifecycle, structural operations, and fixtures. |
 
 ### Registration rejections
 
@@ -130,6 +130,14 @@ Paths follow RFC 6901 JSON Pointer syntax (`""` for the root document,
 | `part_kind_too_few` | Composition has fewer Parts of a declared kind than `min_count` |
 | `part_kind_too_many` | Composition exceeds `max_count` Parts for a declared kind |
 | `id_generation_failed` | Part ID generator could not produce a fresh unique ID |
+| `max_depth_exceeded` | Nested `record`/`composition` exceeds `MAX_NESTING_DEPTH` (`8`) or raw JSON exceeds `MAX_JSON_DEPTH` (`64`) |
+| `max_parts_exceeded` | Revision exceeds `MAX_PARTS_PER_REVISION` (`500`) total Parts across all Compositions |
+| `payload_too_large` | Raw or normalized revision JSON exceeds `MAX_REVISION_JSON_BYTES` (`1048576` bytes) |
+| `unknown_part_id` | Target `part_id` for `Move`, `Duplicate`, or `Delete` does not exist in the revision |
+| `unknown_container` | Destination `ContainerPath` field or parent `part_id` does not exist |
+| `not_a_composition` | Destination `ContainerPath` field is not a `composition` field |
+| `out_of_range_index` | Target 0-based index is outside `0..=len` for the destination container |
+| `cyclic_move` | `Move` targets the Part itself or one of its descendants |
 
 ## Persistence and migration 8
 
@@ -159,8 +167,12 @@ round-trip example.
 
 `sanguine.schema.page_v1()` defines a version 1 `page` schema with a required
 `body` `composition` field (`heading`, `paragraph`, and `callout` Parts with
-total and per-kind count limits). See [Ordered Compositions of typed Parts](composition.md)
-and [`src/examples/composition.blood`](../src/examples/composition.blood).
+total and per-kind count limits). `sanguine.schema.layout_page_v1()` extends
+this pattern with nested group Parts (`columns` and `section`) and a
+homogeneous single-kind list Part (`gallery` allowing only `image` Parts). See
+[Ordered Compositions of typed Parts](composition.md),
+[`src/examples/composition.blood`](../src/examples/composition.blood), and
+[`src/examples/nested_parts.blood`](../src/examples/nested_parts.blood).
 
 ## Verification
 

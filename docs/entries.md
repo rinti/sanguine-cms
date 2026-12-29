@@ -33,6 +33,7 @@ errors with `?` to roll back the entire operation.
 | `root(space_id)`, `read(key)` | Returns the root key or current editorial Entry. A key combines the Space ID and Entry ID. |
 | `create(parent_key, locale, type_key, draft)` | Appends a child with version 1 and an initial revision. Sibling slugs are unique per locale. |
 | `save(key, expected, draft)` | Appends a revision and advances the working slug, draft ID and version. |
+| `edit_composition(registry, key, expected, op, author_id, created_ms)`, `edit_composition_with(...)` | Applies one atomic structural Composition operation (`Insert`, `Move`, `Duplicate`, `Delete`) to the current draft revision, runs full schema, uniqueness, count, and safety-limit validation, and persists a new immutable revision using expected-version optimistic concurrency. |
 | `revision(key, revision_id)` | Returns that Entry’s exact historical snapshot, including its persisted `type_key`, slug, author ID, Unix timestamp in milliseconds, positive schema version and original JSON text. |
 | `reorder(key, expected, position)`, `move_to(key, expected, parent_key, position)` | Places a subtree at its final zero-based sibling index. Shifted siblings also advance their versions. Descendants keep their links. |
 | `reserve(key, expected, revision_id)` | Pins the current draft ID and reserves its public path using the parent’s published path. The root reserves `/`. |
@@ -54,9 +55,11 @@ blocked. Tree placement is independent of content history.
 
 These are trusted domain operations. The reservation functions provide
 storage for a future publication service. For schema-validated Entry writes
-(`create_space_typed`, `create_typed`, `save_typed`), see the
-[versioned content schemas guide](schemas.md). Keep these operations behind
-permission and visibility checks when adding HTTP handlers.
+(`create_space_typed`, `create_typed`, `save_typed`) see the
+[versioned content schemas guide](schemas.md), and for nested Composition
+structural operations (`edit_composition`, `edit_composition_with`) see
+[Ordered Compositions of typed Parts](composition.md). Keep these operations
+behind permission and visibility checks when adding HTTP handlers.
 
 ## Verification
 

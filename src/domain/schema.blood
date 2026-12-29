@@ -1,8 +1,25 @@
 namespace sanguine.schema
 
-/// Maximum nesting depth for nested `record` fields. Top-level schema fields sit at depth 0;
-/// a `record` field at depth 0 holds children at depth 1, up to this bound inclusive.
+/// Maximum nesting depth for nested `record` and `composition` fields. Top-level Entry fields
+/// sit at depth 0; each nested `record` or `composition` Part record increments depth by 1, up
+/// to this bound inclusive (depth 8 allowed, depth 9 rejected with `max_depth_exceeded`).
 pub const MAX_RECORD_DEPTH: u64 = 8
+
+/// Canonical alias for maximum nested `record` / `composition` depth (`8`).
+pub const MAX_NESTING_DEPTH: u64 = MAX_RECORD_DEPTH
+
+/// Maximum total number of Composition Parts across an entire Entry revision (summed across
+/// all top-level and nested Compositions). 500 Parts are allowed; the 501st is rejected with
+/// `max_parts_exceeded`.
+pub const MAX_PARTS_PER_REVISION: u64 = 500
+
+/// Maximum UTF-8 byte length of an Entry revision JSON payload (1 MiB, matching the default
+/// HTTP body limit). Enforced before parsing input JSON and before returning normalized output.
+pub const MAX_REVISION_JSON_BYTES: u64 = 1048576
+
+/// Maximum raw JSON container nesting depth (`{` / `[`) enforced by a zero-allocation pre-scan
+/// before `std.json.Value.parse` to prevent unbounded recursion on pathological inputs.
+pub const MAX_JSON_DEPTH: u64 = 64
 
 /// Maximum length in bytes for `type_key`, field `key`, and Part `kind` identifiers.
 pub const MAX_KEY_LEN: u64 = 64
@@ -422,8 +439,17 @@ priv fn find_part_kind(parts: Vec<PartKind>, kind: str) -> Option<u64> {
     .None
 }
 
-priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_path: str,
-    require_part_ids: bool, mut seen_ids: Set<str>, mut issues: Vec<ValidationIssue>) {
+priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_path: str, depth: u64,
+    require_part_ids: bool, mut seen_ids: Set<str>, mut part_count: u64, mut issues: Vec<ValidationIssue>) {
+    if part_count > MAX_PARTS_PER_REVISION { return }
+    if depth > MAX_NESTING_DEPTH {
+        issues.push(ValidationIssue {
+            code: "max_depth_exceeded",
+            path: base_path.clone(),
+            message: "nesting depth exceeds maximum limit",
+        })
+        return
+    }
     let .Object { keys, values } = value else {
         issues.push(ValidationIssue {
             code: "invalid_type",
@@ -454,6 +480,7 @@ priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_pa
     }
     // Validate declared fields in deterministic schema order.
     for field in fields {
+        if part_count > MAX_PARTS_PER_REVISION { return }
         let field_path = pointer_push(base_path, field.key)
         match present.lookup(field.key) {
             .None => {
@@ -466,10 +493,11 @@ priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_pa
                 }
             },
             .Some(idx) => {
-                validate_field_value(field, values.get(idx), field_path, require_part_ids, mut seen_ids, mut issues)
+                validate_field_value(field, values.get(idx), field_path, depth, require_part_ids, mut seen_ids, mut part_count, mut issues)
             },
         }
     }
+    if part_count > MAX_PARTS_PER_REVISION { return }
     // Report duplicate and unknown keys in sorted order for deterministic output.
     duplicates.sort()
     for dup in duplicates {
@@ -490,7 +518,16 @@ priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_pa
 }
 
 priv fn validate_composition_value(constraints: CompositionConstraints, value: std.json.Value, base_path: str,
-    require_part_ids: bool, mut seen_ids: Set<str>, mut issues: Vec<ValidationIssue>) {
+    depth: u64, require_part_ids: bool, mut seen_ids: Set<str>, mut part_count: u64, mut issues: Vec<ValidationIssue>) {
+    if part_count > MAX_PARTS_PER_REVISION { return }
+    if depth + 1 > MAX_NESTING_DEPTH {
+        issues.push(ValidationIssue {
+            code: "max_depth_exceeded",
+            path: base_path.clone(),
+            message: "composition nesting depth exceeds maximum limit",
+        })
+        return
+    }
     let .List { items } = value else {
         issues.push(ValidationIssue {
             code: "invalid_type",
@@ -521,6 +558,16 @@ priv fn validate_composition_value(constraints: CompositionConstraints, value: s
     let kind_counts: Map<str, i64> = Map.new()
     for i in 0..items.len() {
         let item_path = pointer_push(base_path, std.text.show(i))
+        if part_count >= MAX_PARTS_PER_REVISION {
+            part_count += 1
+            issues.push(ValidationIssue {
+                code: "max_parts_exceeded",
+                path: item_path,
+                message: "revision exceeds maximum total parts limit",
+            })
+            return
+        }
+        part_count += 1
         let item = items.get(i)
         if item is .Null {
             issues.push(ValidationIssue {
@@ -661,10 +708,13 @@ priv fn validate_composition_value(constraints: CompositionConstraints, value: s
                                 constraints.parts[part_idx].fields,
                                 v_val,
                                 value_path,
+                                depth + 1,
                                 require_part_ids,
                                 mut seen_ids,
+                                mut part_count,
                                 mut issues,
                             )
+                            if part_count > MAX_PARTS_PER_REVISION { return }
                         },
                         .None => {
                             if !(v_val is .Object { .. }) {
@@ -696,6 +746,7 @@ priv fn validate_composition_value(constraints: CompositionConstraints, value: s
             })
         }
     }
+    if part_count > MAX_PARTS_PER_REVISION { return }
     for part in constraints.parts {
         let count = kind_counts.lookup(part.kind) ?? 0
         if part.min_count is .Some(lo) {
@@ -719,8 +770,8 @@ priv fn validate_composition_value(constraints: CompositionConstraints, value: s
     }
 }
 
-priv fn validate_field_value(field: Field, value: std.json.Value, path: str,
-    require_part_ids: bool, mut seen_ids: Set<str>, mut issues: Vec<ValidationIssue>) {
+priv fn validate_field_value(field: Field, value: std.json.Value, path: str, depth: u64,
+    require_part_ids: bool, mut seen_ids: Set<str>, mut part_count: u64, mut issues: Vec<ValidationIssue>) {
     if value is .Null {
         issues.push(ValidationIssue {
             code: "null_not_allowed",
@@ -855,10 +906,10 @@ priv fn validate_field_value(field: Field, value: std.json.Value, path: str,
             }
         },
         .Record(nested) => {
-            validate_record_value(nested, value, path, require_part_ids, mut seen_ids, mut issues)
+            validate_record_value(nested, value, path, depth + 1, require_part_ids, mut seen_ids, mut part_count, mut issues)
         },
         .Composition(constraints) => {
-            validate_composition_value(constraints, value, path, require_part_ids, mut seen_ids, mut issues)
+            validate_composition_value(constraints, value, path, depth, require_part_ids, mut seen_ids, mut part_count, mut issues)
         },
     }
 }
@@ -1023,7 +1074,8 @@ priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fail
         if field.default is .Some(default_val) {
             let default_issues: Vec<ValidationIssue> = []
             let default_seen: Set<str> = Set.new()
-            validate_field_value(field, default_val, path, false, mut default_seen, mut default_issues)
+            let default_parts: u64 = 0
+            validate_field_value(field, default_val, path, depth, false, mut default_seen, mut default_parts, mut default_issues)
             if !default_issues.is_empty() {
                 fail .InvalidDefault { path, error: default_issues[0].clone() }
             }
@@ -1050,7 +1102,8 @@ pub fn Schema.validate_definition(schema: Schema) fails { RegisterError } {
 pub fn Schema.validate_value(schema: Schema, value: std.json.Value) fails { ValidationError } {
     let issues: Vec<ValidationIssue> = []
     let seen_ids: Set<str> = Set.new()
-    validate_record_value(schema.fields, value, "", false, mut seen_ids, mut issues)
+    let part_count: u64 = 0
+    validate_record_value(schema.fields, value, "", 0, false, mut seen_ids, mut part_count, mut issues)
     finalize_issues(issues)?
 }
 
@@ -1058,14 +1111,51 @@ pub fn Schema.validate_value(schema: Schema, value: std.json.Value) fails { Vali
 pub fn Schema.validate_persisted_value(schema: Schema, value: std.json.Value) fails { ValidationError } {
     let issues: Vec<ValidationIssue> = []
     let seen_ids: Set<str> = Set.new()
-    validate_record_value(schema.fields, value, "", true, mut seen_ids, mut issues)
+    let part_count: u64 = 0
+    validate_record_value(schema.fields, value, "", 0, true, mut seen_ids, mut part_count, mut issues)
     finalize_issues(issues)?
 }
 
-priv fn parse_json_strict(raw: str) -> std.json.Value fails { ValidationError } {
+/// Enforce payload byte size and raw JSON container depth BEFORE calling `std.json.Value.parse`.
+priv fn check_json_bounds(raw: str, max_bytes: u64) fails { ValidationError } {
+    if raw.len() > max_bytes {
+        fail single_error("payload_too_large", "", "JSON payload exceeds maximum allowed size")
+    }
     if raw.contains("\0") {
         fail single_error("malformed_json", "", "JSON payload contains NUL byte")
     }
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92 { // '\'
+                escaped = true
+            } else if b == 34 { // '"'
+                in_string = false
+            }
+            continue
+        }
+        if b == 34 { // '"'
+            in_string = true
+        } else if b == 123 || b == 91 { // '{' or '['
+            depth += 1
+            if depth > MAX_JSON_DEPTH {
+                fail single_error("max_depth_exceeded", "", "JSON nesting exceeds maximum allowed depth")
+            }
+        } else if b == 125 || b == 93 { // '}' or ']'
+            if depth > 0 {
+                depth -= 1
+            }
+        }
+    }
+}
+
+priv fn parse_json_strict(raw: str) -> std.json.Value fails { ValidationError } {
+    check_json_bounds(raw, MAX_REVISION_JSON_BYTES)?
     std.json.Value.parse(raw) catch {
         std.json.Bad { .. } => fail single_error("malformed_json", "", "content is not valid JSON"),
     }
@@ -1234,14 +1324,19 @@ pub fn Schema.normalize_value(schema: Schema, value: std.json.Value) -> str
     needs { std.sys.Random } fails { ValidationError } {
     let issues: Vec<ValidationIssue> = []
     let seen_ids: Set<str> = Set.new()
-    validate_record_value(schema.fields, value, "", false, mut seen_ids, mut issues)
+    let part_count: u64 = 0
+    validate_record_value(schema.fields, value, "", 0, false, mut seen_ids, mut part_count, mut issues)
     finalize_issues(issues)?
     let needed = count_missing_part_ids_record(schema.fields, value)
     let fresh_ids = generate_random_part_ids(needed, mut seen_ids)?
     let w = std.json.Writer.new()
     let cursor: u64 = 0
     write_normalized_record(mut w, schema.fields, value, fresh_ids, mut cursor)
-    w.finish()
+    let out = w.finish()
+    if out.len() > MAX_REVISION_JSON_BYTES {
+        fail single_error("payload_too_large", "", "normalized revision JSON exceeds maximum allowed size")
+    }
+    out
 }
 
 /// Validate raw JSON, generate OS-random opaque IDs for Parts omitting `id`, preserve caller-supplied valid IDs,
@@ -1258,14 +1353,19 @@ pub fn Schema.normalize_value_with(schema: Schema, value: std.json.Value, mut ge
     fails { ValidationError } {
     let issues: Vec<ValidationIssue> = []
     let seen_ids: Set<str> = Set.new()
-    validate_record_value(schema.fields, value, "", false, mut seen_ids, mut issues)
+    let part_count: u64 = 0
+    validate_record_value(schema.fields, value, "", 0, false, mut seen_ids, mut part_count, mut issues)
     finalize_issues(issues)?
     let needed = count_missing_part_ids_record(schema.fields, value)
     let fresh_ids = generate_deterministic_part_ids(needed, mut seen_ids, mut gen)?
     let w = std.json.Writer.new()
     let cursor: u64 = 0
     write_normalized_record(mut w, schema.fields, value, fresh_ids, mut cursor)
-    w.finish()
+    let out = w.finish()
+    if out.len() > MAX_REVISION_JSON_BYTES {
+        fail single_error("payload_too_large", "", "normalized revision JSON exceeds maximum allowed size")
+    }
+    out
 }
 
 /// Validate raw JSON, generate deterministic IDs via `gen` for Parts omitting `id`, preserve caller-supplied valid IDs,
@@ -1996,6 +2096,171 @@ pub fn page_v1() -> Schema {
                             ],
                         },
                     ],
+                }),
+            },
+        ],
+    }
+}
+
+/// Sample `layout_page` schema definition (v1) demonstrating nested group Parts (`columns`,
+/// `section`) and a homogeneous list Part (`gallery` with a single allowed `image` Part kind).
+pub fn layout_page_v1() -> Schema {
+    let heading_part = PartKind {
+        kind: "heading",
+        label: "Heading",
+        help: "Section heading.",
+        fields: [
+            Field {
+                key: "level",
+                label: "Level",
+                help: "Heading level from 2 to 4.",
+                required: true,
+                default: default_integer(2),
+                kind: .Integer(IntegerConstraints { min: .Some(2), max: .Some(4) }),
+            },
+            Field {
+                key: "text",
+                label: "Text",
+                help: "Heading text.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+        ],
+    }
+    let paragraph_part = PartKind {
+        kind: "paragraph",
+        label: "Paragraph",
+        help: "Body copy paragraph.",
+        fields: [
+            Field {
+                key: "text",
+                label: "Text",
+                help: "Paragraph body text.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
+            },
+        ],
+    }
+    let gallery_part = PartKind {
+        kind: "gallery",
+        label: "Gallery",
+        help: "Homogeneous ordered list of images.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Optional gallery heading.",
+                required: false,
+                kind: .Text(TextConstraints { max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "photos",
+                label: "Photos",
+                help: "Ordered list of image Parts.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(12),
+                    parts: [
+                        PartKind {
+                            kind: "image",
+                            label: "Image",
+                            help: "Single gallery image.",
+                            fields: [
+                                Field {
+                                    key: "caption",
+                                    label: "Caption",
+                                    help: "Image caption text.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(200), format: .Plain }),
+                                },
+                                Field {
+                                    key: "url",
+                                    label: "URL",
+                                    help: "Image source URL.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
+                                },
+                            ],
+                        },
+                    ],
+                }),
+            },
+        ],
+    }
+    let section_part = PartKind {
+        kind: "section",
+        label: "Section",
+        help: "Titled group containing nested content Parts.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Section title.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "items",
+                label: "Items",
+                help: "Nested Parts inside this section.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(20),
+                    parts: [heading_part.clone(), paragraph_part.clone(), gallery_part.clone()],
+                }),
+            },
+        ],
+    }
+    let column_constraints = CompositionConstraints {
+        min_items: .Some(0),
+        max_items: .Some(20),
+        parts: [heading_part.clone(), paragraph_part.clone(), section_part.clone(), gallery_part.clone()],
+    }
+    let columns_part = PartKind {
+        kind: "columns",
+        label: "Two Columns",
+        help: "Two-column layout group with independent child Compositions.",
+        fields: [
+            Field {
+                key: "left",
+                label: "Left Column",
+                help: "Parts rendered in the left column.",
+                required: true,
+                kind: .Composition(column_constraints.clone()),
+            },
+            Field {
+                key: "right",
+                label: "Right Column",
+                help: "Parts rendered in the right column.",
+                required: true,
+                kind: .Composition(column_constraints),
+            },
+        ],
+    }
+    Schema {
+        type_key: "layout_page",
+        version: 1,
+        label: "Layout Page",
+        help: "Editorial page supporting nested groups and homogeneous lists.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Page title shown to readers.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Top-level ordered Composition.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(50),
+                    parts: [heading_part, paragraph_part, columns_part, section_part, gallery_part],
                 }),
             },
         ],
