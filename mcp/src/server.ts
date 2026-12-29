@@ -468,9 +468,9 @@ export class McpServer {
     }
 
     // Match only the advertised templates, excluding dot segments and encoded separators.
-    const lease = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/lease$/.exec(uri);
-    if (lease) {
-      return this.#readApiResource(id, uri, `/v1/manage/entries/${lease[1]}/lease`, "manage");
+    const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules)$/.exec(uri);
+    if (entryResource) {
+      return this.#readApiResource(id, uri, `/v1/manage/entries/${entryResource[1]}/${entryResource[2]}`, "manage");
     }
     const revision = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/revisions(?:\/([A-Za-z0-9_-]{1,128})|\/diff\?from=([A-Za-z0-9_-]{1,128})&to=([A-Za-z0-9_-]{1,128}))?$/.exec(uri);
     if (revision && revision[2] !== "diff") {

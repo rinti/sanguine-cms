@@ -23,22 +23,22 @@ pub fn now_ms() -> i64 needs { std.sys.Clock } {
 }
 
 /// Append inside the owning mutation. The enqueue trigger participates in the same statement.
-pub fn Connection.record(mut db: Connection, space: str, event: Event)
+pub fn Connection.record(mut db: Connection, space: str, event: Event, event_id: str = "")
     needs { SQLite, std.sys.Clock } fails { Error } {
     if !db.writing { fail .InvalidStatement }
     let count = db.execute("""
         INSERT INTO audit_events(space_id,actor_id,action,target_kind,target_id,revision_id,
-            request_id,occurred_ms,scope_kind,scope_id,source_parent_id,destination_parent_id,member_id,permission,stage_index,review_reason)
+            request_id,occurred_ms,scope_kind,scope_id,source_parent_id,destination_parent_id,member_id,permission,stage_index,review_reason,event_id)
         VALUES (?1,?2,?3,?4,?5,nullif(?6,''),coalesce(nullif(?7,''),lower(hex(randomblob(16)))),?8,
             ?9,coalesce(nullif(?10,''),?1),nullif(?11,''),nullif(?12,''),nullif(?13,''),nullif(?14,''),
-            nullif(?15,-1),nullif(?16,''))
+            nullif(?15,-1),nullif(?16,''),coalesce(nullif(?17,''),lower(hex(randomblob(16)))))
         """, [
         .Text(space.clone()), .Text(event.actor_id.clone()), .Text(event.action.clone()),
         .Text(event.target_kind.clone()), .Text(event.target_id.clone()), .Text(event.revision_id.clone()),
         .Text(event.request_id.clone()), .Integer(now_ms()), .Text(event.scope_kind.clone()), .Text(event.scope_id.clone()),
         .Text(event.source_parent_id.clone()), .Text(event.destination_parent_id.clone()),
         .Text(event.member_id.clone()), .Text(event.permission.clone()),
-        .Integer(event.stage_index), .Text(event.review_reason.clone()),
+        .Integer(event.stage_index), .Text(event.review_reason.clone()), .Text(event_id.clone()),
     ])?
     if count != 1 { fail .Constraint }
 }

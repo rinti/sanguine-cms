@@ -17,6 +17,8 @@ pruning or audit HTTP route.
 
 | Actions | Target and context |
 | --- | --- |
+| `schedule.create`, `schedule.cancelled`, `schedule.executed`, `schedule.skipped`, `schedule.failed` | Schedule ID, Entry scope, target revision and actor. Join `entry_schedules` by Space and target ID for timing and outcome. The creation event ID is the schedule ID. |
+| `entry.publish`, `entry.withdraw` | Entry and exact revision. For [scheduled changes](workflows.md#run-due-schedules), the schedule ID correlates the transition and outcome as their request ID. |
 | `review_policy.create`, `review_policy.update`, `review_policy.assign`, `review_policy.unassign` | Policy ID, acting administrator and target scope. |
 | `review.submit`, `review.approve`, `review.request_changes`, `review.cancel` | Review request ID, Entry scope, actor, exact revision and zero-based stage at the time of the action. Optional decision text is stored in `review_reason`. Outbox consumers can join by Space and event ID. See [review workflows](workflows.md). |
 | `entry.lease_override` | Acting administrator and affected Entry, scoped to that Entry. No revision or lease generation. Routine acquisition, renewal, expiry and release produce no events. See [edit leases](entries.md#edit-leases). |
@@ -45,7 +47,8 @@ it. Raw SQL changes outside the domain writers bypass this instrumentation.
 The local CLI requires database file access. Restrict it to trusted operators.
 The JSON server does not poll jobs. A handler claims only its own action in
 one Space, performs its work and reports the result. There is no automatic
-external delivery. Use a short nonsecret worker name of 1 to 128 bytes.
+external delivery. The CLI reserves `schedule.create` jobs for
+`jobs run-schedules`. Generic claim and finish reject them. Use a short nonsecret worker name of 1 to 128 bytes.
 
 Try this with Python 3 and a disposable Space. The example verifies the
 claimed root revision and acknowledges that single job.

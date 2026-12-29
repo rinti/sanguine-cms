@@ -120,6 +120,7 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
 };
 
 const ENTRY_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Entry ID in the authenticated Space." };
+const SCHEDULE_TIME: JsonSchema = { type: "integer", minimum: 0, maximum: 9223372036854, description: "UTC Unix milliseconds." };
 const LEASE_GENERATION: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Opaque generation returned to the holding session." };
 const REVISION_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Revision ID of this Entry." };
 
@@ -185,7 +186,7 @@ const REVIEW_DECISION: JsonSchema = {
   },
 };
 
-const REVIEW_PAGE: JsonSchema = {
+const PAGE_INPUT: JsonSchema = {
   type: "object",
   additionalProperties: false,
   properties: {
@@ -1246,7 +1247,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     path: "/v1/manage/reviews",
     auth: "manage",
     queryParams: ["limit", "offset"],
-    inputSchema: REVIEW_PAGE,
+    inputSchema: PAGE_INPUT,
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
@@ -1281,6 +1282,55 @@ export const TOOLS: readonly ToolDefinition[] = [
     pathParams: ["review_id"],
     inputSchema: REVIEW_DECISION,
     annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_list_entry_schedules",
+    description: "List schedule history in run order with view_draft.",
+    operationId: "listEntrySchedules",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/schedules",
+    auth: "manage",
+    pathParams: ["id"],
+    queryParams: ["limit", "offset"],
+    inputSchema: {
+      type: "object", required: ["id"], additionalProperties: false,
+      properties: { id: ENTRY_ID, ...PAGE_INPUT.properties },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_create_entry_schedules",
+    description: "Schedule publication, expiry or both with view_draft and publish. Provide at least one UTC time. Expiry must follow publication.",
+    operationId: "createEntrySchedules",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/schedules",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object", required: ["id", "expected_version"], additionalProperties: false,
+      properties: {
+        id: ENTRY_ID,
+        expected_version: { type: "integer", minimum: 1, description: "Current Entry version." },
+        publish_at_ms: SCHEDULE_TIME,
+        expire_at_ms: SCHEDULE_TIME,
+      },
+    },
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_cancel_entry_schedule",
+    description: "Cancel one pending schedule with view_draft and publish. Terminal rows stay unchanged.",
+    operationId: "cancelEntrySchedule",
+    method: "DELETE",
+    path: "/v1/manage/entries/{id}/schedules/{schedule_id}",
+    auth: "manage",
+    requestKind: "query",
+    pathParams: ["id", "schedule_id"],
+    inputSchema: {
+      type: "object", required: ["id", "schedule_id"], additionalProperties: false,
+      properties: { id: ENTRY_ID, schedule_id: { type: "string", minLength: 1, maxLength: 128 } },
+    },
+    annotations: { ...MUTATING_POLICY_ANNOTATIONS, idempotentHint: true },
   },
   {
     name: "sanguine_publish_entry",
@@ -1424,6 +1474,7 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 ];
 
 export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://entries/{id}/schedules", name: "Entry schedules", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/lease", name: "Entry edit lease", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions", name: "Entry revision history", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions/{rev_id}", name: "Entry revision detail", mimeType: "application/json" },

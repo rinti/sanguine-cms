@@ -592,6 +592,39 @@ priv fn migrations() -> Vec<Migration> {
                 "ALTER TABLE audit_events ADD COLUMN review_reason TEXT",
             ],
         },
+        Migration {
+            version: 15,
+            name: "publication instances and scheduled transitions",
+            statements: [
+                "ALTER TABLE entries ADD COLUMN publication_instance_id TEXT",
+                "ALTER TABLE entries ADD COLUMN published_ms INTEGER",
+                """
+                UPDATE entries SET publication_instance_id=lower(hex(randomblob(16))),
+                    published_ms=coalesce((SELECT max(a.occurred_ms) FROM audit_events a
+                        WHERE a.space_id=entries.space_id AND a.target_id=entries.id
+                        AND a.action IN ('entry.publish','entry.reserve') AND a.revision_id=entries.published_id),0)
+                WHERE published_id IS NOT NULL
+                """,
+                """
+                CREATE TABLE entry_schedules (
+                    space_id TEXT NOT NULL, id TEXT NOT NULL, entry_id TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK(action IN ('publish','expire')),
+                    target_revision_id TEXT NOT NULL, publication_instance_id TEXT NOT NULL,
+                    run_at_ms INTEGER NOT NULL CHECK(run_at_ms>=0),
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending','executed','skipped','cancelled','failed')),
+                    reason TEXT, created_by TEXT NOT NULL, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                    PRIMARY KEY(space_id,id),
+                    FOREIGN KEY(space_id,id) REFERENCES outbox(space_id,event_id),
+                    FOREIGN KEY(space_id,entry_id,target_revision_id) REFERENCES revisions(space_id,entry_id,id),
+                    FOREIGN KEY(space_id,created_by) REFERENCES principals(space_id,id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE UNIQUE INDEX scheduled_action ON entry_schedules(space_id,entry_id,action) WHERE status='pending'",
+                "CREATE INDEX schedule_history ON entry_schedules(space_id,entry_id,run_at_ms,id)",
+                "CREATE INDEX schedule_instance ON entry_schedules(space_id,publication_instance_id,action)",
+            ],
+        },
     ]
 }
 

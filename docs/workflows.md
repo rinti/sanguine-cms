@@ -1,9 +1,9 @@
-# Review before publication
+# Review and schedule publication
 
 A review policy requires one approval at each ordered stage for the **exact
 draft revision**. The last approval leaves the Entry unpublished or keeps
-its previous publication live. A publisher must still call
-[publish](entries.md#publish-and-withdraw). With no applicable assignment,
+its previous publication live. A publisher can [publish immediately](entries.md#publish-and-withdraw)
+or [schedule a release](#schedule-publication-and-expiry). With no applicable assignment,
 ordinary publication works directly.
 
 Stop older writers, rebuild the [CLI](../README.md) and run
@@ -88,6 +88,110 @@ Withdrawal is independent of review.
 Review decisions and [audit and outbox records](events.md) commit together.
 Reasons are retained as private editorial text. Keep credentials, personal
 data and draft bodies out of them.
+
+## Schedule publication and expiry
+
+Stop old writers and workers, rebuild and run `./sanguine migrate` before
+restarting. Migration 15 adds schedule history and gives every live Entry a
+publication instance ID. It uses the latest matching publish or reservation
+audit time for existing pins, or zero when no such history exists. It creates
+no schedules and leaves the current draft and publication in place.
+
+Use a management credential with `view_draft` on the Entry. Creation and
+cancellation also require scoped `publish`. Missing credentials return 401.
+A hidden or foreign Entry returns 404. A reader without `publish` gets 403
+on writes.
+
+1. Send `POST /v1/manage/entries/{id}/schedules` with the Entry's current
+   `version` as `expected_version` and at least one of `publish_at_ms`
+   and `expire_at_ms`. Use integer UTC Unix milliseconds from 0 to
+   9223372036854. Convert local times before sending. Times over one second
+   in the past, expiry at or before publication, unknown or repeated fields
+   and nulls return 400. Both rows commit together. The 201 response is
+   an array of the new schedules. Scheduling leaves the Entry version
+   and public visibility unchanged.
+2. Publication targets the current draft. An expiry targets the pending
+   publication, including one created in the same request, or the current
+   live instance if no publication is pending. A stale version, duplicate
+   pending action, expiry without a target, or new publication at or before
+   an existing expiry returns 409 `version_conflict`. Archived Entries
+   return 409 `entry_archived` on creation.
+3. Read `GET /v1/manage/entries/{id}/schedules?limit=50&offset=0` for the
+   history ordered by `run_at_ms`, then `id`. Limit defaults to 50 and
+   accepts 1–100. Offset starts at zero. Each row includes the action,
+   target revision, publication instance, creator, timestamps, status
+   and nullable reason.
+4. Send `DELETE /v1/manage/entries/{id}/schedules/{schedule_id}` without
+   a body to cancel one pending row. The 200 response contains the current
+   row. Cancellation clears any claim and records one event. Repeating it
+   or targeting another terminal state leaves that state unchanged. A
+   schedule outside the specified Entry returns 404. Cancel each half of a
+   pair separately. An expiry never transfers to a replacement publication.
+
+### Run due schedules
+
+Run `./sanguine jobs run-schedules --space "$space" --limit 50` periodically
+for each Space against the same database as the API. The server does no
+polling. Use a synchronized system clock. Limit defaults to 50, range 1–100.
+The printed number counts attempts and final abandoned leases handled,
+including skips and retries. Zero means no eligible work was found.
+A worker can run late. It never advances the public pointer before the
+scheduled millisecond. If the entire window elapsed, it skips publication.
+
+Each run checks the creator's current principal and grants, including
+inherited permissions. Rotating the original credential does not cancel
+a schedule. Publication checks the exact draft, active review policy,
+ancestors, references and path in the writer transaction. Approval can
+arrive after scheduling and must be complete when the worker runs.
+Expiry uses the same checks as immediate withdrawal. A newer draft survives.
+Withdrawing and republishing even the same revision creates a new
+instance that an older expiry cannot withdraw.
+
+- `pending` includes claimed work and jobs awaiting retry. `executed`
+  records a committed change. `cancelled` records a cancellation.
+- `skipped` records the reason, including `superseded_draft`,
+  `permission_revoked`, `review_incomplete`, `already_published`,
+  `already_withdrawn`, `republished_instance`, `window_elapsed` or a
+  publication constraint such as `published_branch`. Resolve the cause and
+  create a new schedule if needed.
+- Storage errors roll back the change. The [job runner](events.md#run-a-worker)
+  retries after five seconds, with a 30-second lease and three attempts
+  including crashes. Exhaustion records `failed` with `handler_failed` or
+  `lease_expired`. Inspect `jobs failed` and the Entry history. An expired
+  final lease is recorded in history on the next schedule run.
+
+### Try a release locally
+
+From the repository root with the compiled CLI and Python 3.10+, use the
+disposable loopback fixture to publish a draft and cancel its future expiry.
+
+```sh
+PYTHONPATH=tests python3 -B - <<'PY'
+from test_schedules import Schedules, now_ms, path
+
+demo = Schedules()
+try:
+    demo.setUp()
+    story = demo.create("morning")
+    now = now_ms()
+    publish, expire = demo.call("POST", path(story), {
+        "expected_version": story["version"],
+        "publish_at_ms": now,
+        "expire_at_ms": now + 60_000,
+    }, status=201)
+    assert demo.detail(story)["published_revision_id"] is None
+    assert demo.worker(limit=1) == 1
+    assert demo.detail(story)["published_revision_id"] == publish["target_revision_id"]
+    demo.call("DELETE", f"{path(story)}/{expire['id']}")
+    print([item["status"] for item in demo.history(story)])
+finally:
+    demo.doCleanups()
+PY
+```
+
+Expect `['executed', 'cancelled']`. Run `python3 -B tests/test_schedules.py`
+for HTTP and competing CLI workers. The Blood tests inject a clock and
+check public reads one millisecond before and exactly at each deadline.
 
 ## Try two stages locally
 

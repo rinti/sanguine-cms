@@ -36,7 +36,7 @@ pub fn root(mut db: sanguine.storage.Connection, space_id: str) -> Key
 pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT parent_id, position, slug, title, locale, type_key, version, draft_id, published_id, published_path, archived_at, restricted
+        SELECT parent_id, position, slug, title, locale, type_key, version, draft_id, published_id, published_path, archived_at, restricted, publication_instance_id, published_ms
         FROM entries WHERE space_id = ? AND id = ?
         """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
     if rows.is_empty() { fail .Missing }
@@ -47,6 +47,7 @@ pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
         version: integer(row[6])?, draft_id: text(row[7])?,
         published_id: optional(row[8])?, published_path: optional(row[9])?,
         archived_at: opt_integer(row[10])?, restricted: integer(row[11])? != 0,
+        publication_instance_id: optional(row[12])?, published_ms: opt_integer(row[13])?,
     }
 }
 
@@ -263,12 +264,14 @@ priv fn has_published_descendants(mut db: sanguine.storage.Connection, key: Key)
     !rows.is_empty()
 }
 
-priv fn pin(mut db: sanguine.storage.Connection, entry: Entry, path: str)
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+priv fn pin(mut db: sanguine.storage.Connection, entry: Entry, path: str, instance: str = "")
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     let changed = db.execute("""
-        UPDATE entries SET published_id = draft_id, published_path = ?, version = version + 1
+        UPDATE entries SET publication_instance_id=coalesce(nullif(?,''),lower(hex(randomblob(16)))),
+            published_ms=?, published_id = draft_id, published_path = ?, version = version + 1
         WHERE space_id = ? AND id = ? AND version = ? AND draft_id = ?
         """, [
+        .Text(instance.clone()), .Integer(sanguine.storage.now_ms()),
         .Text(path.clone()), .Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()),
         .Integer(entry.version), .Text(entry.draft_id.clone()),
     ]) catch {
@@ -283,12 +286,14 @@ priv fn pin(mut db: sanguine.storage.Connection, entry: Entry, path: str)
     if changed != 1 { fail .Conflict }
 }
 
-priv fn pin_unroutable(mut db: sanguine.storage.Connection, entry: Entry)
-    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+priv fn pin_unroutable(mut db: sanguine.storage.Connection, entry: Entry, instance: str)
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     let changed = db.execute("""
-        UPDATE entries SET published_id = draft_id, published_path = NULL, version = version + 1
+        UPDATE entries SET publication_instance_id=coalesce(nullif(?,''),lower(hex(randomblob(16)))),
+            published_ms=?, published_id = draft_id, published_path = NULL, version = version + 1
         WHERE space_id = ? AND id = ? AND version = ? AND draft_id = ?
         """, [
+        .Text(instance.clone()), .Integer(sanguine.storage.now_ms()),
         .Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()),
         .Integer(entry.version), .Text(entry.draft_id.clone()),
     ])?
@@ -298,7 +303,7 @@ priv fn pin_unroutable(mut db: sanguine.storage.Connection, entry: Entry)
 priv fn clear_published(mut db: sanguine.storage.Connection, entry: Entry, revision_id: str)
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let changed = db.execute("""
-        UPDATE entries SET published_id = NULL, published_path = NULL, version = version + 1
+        UPDATE entries SET publication_instance_id=NULL, published_ms=NULL, published_id = NULL, published_path = NULL, version = version + 1
         WHERE space_id = ? AND id = ? AND version = ? AND published_id = ?
         """, [
         .Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()),

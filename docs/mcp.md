@@ -136,6 +136,9 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_approve_review` | `approveReview` | `POST /v1/manage/reviews/{review_id}/approve` | `false` | `true` | `false` | Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate. |
 | `sanguine_request_review_changes` | `requestReviewChanges` | `POST /v1/manage/reviews/{review_id}/request-changes` | `false` | `true` | `false` | Require a new draft as a current stage reviewer with review permission. |
 | `sanguine_cancel_review` | `cancelReview` | `POST /v1/manage/reviews/{review_id}/cancel` | `false` | `true` | `false` | Cancel the pending request as a current stage reviewer with review permission. |
+| `sanguine_list_entry_schedules` | `listEntrySchedules` | `GET /v1/manage/entries/{id}/schedules` | `true` | `false` | `true` | List schedule history with `view_draft`, `limit` and `offset`. |
+| `sanguine_create_entry_schedules` | `createEntrySchedules` | `POST /v1/manage/entries/{id}/schedules` | `false` | `true` | `false` | Schedule publication, expiry or both with `view_draft` and `publish`. |
+| `sanguine_cancel_entry_schedule` | `cancelEntrySchedule` | `DELETE /v1/manage/entries/{id}/schedules/{schedule_id}` | `false` | `true` | `true` | Cancel a pending schedule with `view_draft` and `publish`. |
 | `sanguine_publish_entry` | `publishEntry` | `POST /v1/manage/entries/{id}/publish` | `false` | `true` | `false` | Publish the exact current draft with `id`, `expected_version` and `revision_id`. |
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
@@ -152,6 +155,16 @@ Pass `id`, `expected_version` and `revision_id` from the current Entry to
 never publishes. Call `sanguine_publish_entry` separately with the exact
 Entry and revision guards. See [review workflows](workflows.md) for
 policy inputs, permissions and recovery from `review_incomplete`.
+
+### Schedule a release
+
+Pass the Entry `id`, `expected_version` and one or both of `publish_at_ms`
+and `expire_at_ms` to `sanguine_create_entry_schedules`. Use UTC Unix
+milliseconds with expiry strictly after publication. Save each returned
+`id` as a `schedule_id` for cancellation. To cancel one pending row, pass
+the Entry `id` and that `schedule_id` to `sanguine_cancel_entry_schedule`.
+Check history for skips or failures. The [local schedule worker](workflows.md#run-due-schedules)
+executes changes and rechecks access and review at the deadline.
 
 ### Coordinate edits
 
@@ -216,10 +229,11 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://reviews` | `GET /v1/manage/reviews` | `SANGUINE_API_TOKEN` | First 50 pending requests for the current reviewer. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
-Use `resources/templates/list` to discover four read-only templates for
+Use `resources/templates/list` to discover five read-only templates for
 generated Entry and revision IDs. Each requires `SANGUINE_API_TOKEN` and
 the same access as its corresponding tool.
 
+- `sanguine://entries/{id}/schedules` returns the first 50 schedules by run time. Page with `sanguine_list_entry_schedules`.
 - `sanguine://entries/{id}/lease` returns the current edit lease status.
 - `sanguine://entries/{id}/revisions` returns the first page. Use the list tool for pagination.
 - `sanguine://entries/{id}/revisions/{rev_id}` returns revision detail.

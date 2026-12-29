@@ -1,0 +1,98 @@
+namespace sanguine.entries
+
+test "exact UTC publication and expiry boundaries preserve a newer draft" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let entry = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "story", title: "Story", content: "{}",
+        })?
+        let key = Key { space_id: space.clone(), id: entry.id.clone() }
+        let pair = create_schedules(mut db, admin, entry.id, ScheduleInput {
+            expected_version: 1, publish_at_ms: .Some(1000), expire_at_ms: .Some(2000),
+        })?
+        assert pair.len() == 2 && pair[0].publication_instance_id == pair[1].publication_instance_id
+        std.sys.Clock.TestControl.advance(std.time.millis(999))
+        assert run_schedules(mut db, reg, space, 10)? == 0
+        assert (try { let _ = read_published(mut db, reg, key)?; false } catch { Error.Missing => true, _ => ? })
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert run_schedules(mut db, reg, space, 10)? == 1
+        assert read_published(mut db, reg, key)?.revision_id == entry.draft_revision_id
+        let live = read(mut db, key)?
+        assert live.published_ms == .Some(1000) && live.publication_instance_id == .Some(pair[1].publication_instance_id.clone())
+        let draft = save_draft_managed(mut db, reg, admin, entry.id, SaveDraftInput {
+            expected_version: 2, title: .Some("Later"), content: "{}",
+        })?
+        std.sys.Clock.TestControl.advance(std.time.millis(999))
+        assert run_schedules(mut db, reg, space, 10)? == 0
+        assert read_published(mut db, reg, key)?.revision_id == entry.draft_revision_id
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert run_schedules(mut db, reg, space, 10)? == 1
+        assert run_schedules(mut db, reg, space, 10)? == 0
+        let off = read(mut db, key)?
+        assert off.draft_id == draft.draft_revision_id && off.published_id.is_none() && off.publication_instance_id.is_none()
+        assert (try { let _ = read_published(mut db, reg, key)?; false } catch { Error.Missing => true, _ => ? })
+        for item in list_schedules(mut db, admin, entry.id)? {
+            assert item.status == "executed" && item.updated_ms == item.run_at_ms
+        }
+    }
+}
+
+test "stale receipts and cancelled claims cannot publish, final crashed attempt becomes audited failure" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let input = ScheduleInput { expected_version: 1, publish_at_ms: .Some(0) }
+        let first = create_schedules(mut db, admin, root_id, input)?
+        let .Some(job) = sanguine.jobs.claim(mut db, space, "schedule.create", "worker")? else { fail Error.Missing }
+        let cancelled = cancel_schedule(mut db, admin, root_id, first[0].id)?
+        assert cancelled.status == "cancelled"
+        assert try { execute_schedule(mut db, reg, job.receipt)?; false } catch { sanguine.jobs.Error.LostLease => true, _ => ? }
+        let _ = create_schedules(mut db, admin, root_id, input)?
+        let .Some(old) = sanguine.jobs.claim(mut db, space, "schedule.create", "worker")? else { fail Error.Missing }
+        for _ in 0..2 {
+            std.sys.Clock.TestControl.advance(std.time.millis(30000))
+            assert sanguine.jobs.claim(mut db, space, "schedule.create", "worker")?.is_some()
+        }
+        assert try { execute_schedule(mut db, reg, old.receipt)?; false } catch { sanguine.jobs.Error.LostLease => true, _ => ? }
+        std.sys.Clock.TestControl.advance(std.time.millis(30000))
+        assert run_schedules(mut db, reg, space, 1)? == 1
+        assert run_schedules(mut db, reg, space, 1)? == 0
+        assert db.query("SELECT 1 FROM entries WHERE published_id IS NOT NULL", [])?.is_empty()
+        assert db.query("SELECT 1 FROM entry_schedules WHERE status='failed' AND reason='lease_expired'", [])?.len() == 1
+        assert db.query("SELECT 1 FROM audit_events WHERE action='schedule.failed'", [])?.len() == 1
+        assert sanguine.jobs.failures(mut db, space, 0)?.len() == 1
+    }
+}
+
+test "outcome failure rolls back the pin and retries only up to the durable budget" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let _ = create_schedules(mut db, admin, root_id, ScheduleInput {
+            expected_version: 1, publish_at_ms: .Some(0),
+        })?
+        let _ = db.execute("""
+            CREATE TRIGGER reject_outcome BEFORE INSERT ON audit_events WHEN NEW.action='schedule.executed'
+            BEGIN SELECT RAISE(ABORT,'test failure'); END
+            """, [])?
+        for _ in 0..3 {
+            assert run_schedules(mut db, reg, space, 10)? == 1
+            std.sys.Clock.TestControl.advance(std.time.millis(4999))
+            assert run_schedules(mut db, reg, space, 10)? == 0
+            std.sys.Clock.TestControl.advance(std.time.millis(1))
+        }
+        assert run_schedules(mut db, reg, space, 10)? == 0
+        let item = list_schedules(mut db, admin, root_id)?[0]
+        assert item.status == "failed" && item.reason == .Some("handler_failed")
+        assert db.query("SELECT 1 FROM audit_events WHERE action='entry.publish'", [])?.is_empty()
+        assert db.query("SELECT 1 FROM entries WHERE published_id IS NOT NULL", [])?.is_empty()
+        assert sanguine.jobs.failures(mut db, space, 0)?[0].attempts == 3
+    }
+}

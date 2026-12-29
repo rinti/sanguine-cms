@@ -2,7 +2,8 @@ namespace sanguine.jobs
 
 priv const LEASE_MS: i64 = 30000
 priv const RETRY_MS: i64 = 5000
-priv const MAX_ATTEMPTS: i64 = 3
+pub const SCHEDULE_ACTION: str = "schedule.create"
+pub const MAX_ATTEMPTS: i64 = 3
 
 @derive(Copy, Show)
 pub enum Error { Invalid, LostLease }
@@ -43,12 +44,17 @@ pub fn claim(mut db: sanguine.storage.Connection, space: str, action: str, worke
     if db.in_transaction() || space.is_empty() || action.is_empty() || worker.trim().is_empty() || worker.len() > 128 { fail .Invalid }
     db.transaction { mut tx =>
         let now = sanguine.storage.now_ms()
-        // A crash consumes an attempt too, even if the worker never returned.
-        let _ = tx.execute("""
-            UPDATE outbox SET state='failed', failure='lease_expired', due_ms=lease_until_ms,
-                worker_id=NULL, lease_until_ms=NULL
-            WHERE space_id=? AND state='leased' AND attempts=? AND lease_until_ms<=?
-            """, [.Text(space.clone()), .Integer(MAX_ATTEMPTS), .Integer(now)])?
+        // Schedule failures also require an atomic domain outcome. Their worker
+        // reaps them individually within its requested batch size.
+        if action != SCHEDULE_ACTION {
+            let _ = tx.execute("""
+                UPDATE outbox SET state='failed', failure='lease_expired', due_ms=lease_until_ms,
+                    worker_id=NULL, lease_until_ms=NULL
+                WHERE space_id=? AND state='leased' AND attempts=? AND lease_until_ms<=?
+                    AND NOT EXISTS (SELECT 1 FROM entry_schedules s
+                        WHERE s.space_id=outbox.space_id AND s.id=outbox.event_id)
+                """, [.Text(space.clone()), .Integer(MAX_ATTEMPTS), .Integer(now)])?
+        }
         let rows = tx.query("""
             SELECT o.event_id,o.attempts,e.target_kind,e.target_id,e.revision_id
             FROM outbox o JOIN audit_events e USING(space_id,event_id)

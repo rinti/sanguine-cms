@@ -64,6 +64,8 @@ pub struct Entry {
     pub draft_id: str,
     pub published_id: Option<str>,
     pub published_path: Option<str>,
+    pub publication_instance_id: Option<str> = .None,
+    pub published_ms: Option<i64> = .None,
     pub archived_at: Option<i64> = .None,
     pub restricted: bool = false,
 }

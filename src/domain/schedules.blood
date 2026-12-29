@@ -1,0 +1,186 @@
+namespace sanguine.entries
+
+@derive(Copy, std.Json)
+pub struct ScheduleInput {
+    pub expected_version: i64,
+    pub publish_at_ms: Option<i64> = .None,
+    pub expire_at_ms: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct Schedule {
+    pub id: str,
+    pub entry_id: str,
+    pub action: str,
+    pub target_revision_id: str,
+    pub publication_instance_id: str,
+    pub run_at_ms: i64,
+    pub status: str,
+    pub reason: Option<str>,
+    pub created_by: str,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+priv const SCHEDULE_COLUMNS: str = "id,entry_id,action,target_revision_id,publication_instance_id,run_at_ms,status,reason,created_by,created_ms,updated_ms"
+
+priv fn schedule_row(r: Vec<sanguine.storage.Value>) -> Schedule fails { sanguine.storage.Error } {
+    Schedule {
+        id: text(r[0])?, entry_id: text(r[1])?, action: text(r[2])?, target_revision_id: text(r[3])?,
+        publication_instance_id: text(r[4])?, run_at_ms: integer(r[5])?, status: text(r[6])?,
+        reason: optional(r[7])?, created_by: text(r[8])?, created_ms: integer(r[9])?, updated_ms: integer(r[10])?,
+    }
+}
+
+priv fn find_schedule(mut db: sanguine.storage.Connection, space: str, id: str) -> Option<Schedule>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("SELECT $SCHEDULE_COLUMNS FROM entry_schedules WHERE space_id=? AND id=?",
+        [.Text(space.clone()), .Text(id.clone())])?
+    if rows.is_empty() { return .None }
+    .Some(schedule_row(rows[0])?)
+}
+
+priv fn schedule_rows(mut db: sanguine.storage.Connection, key: Key, pending: bool, limit: i64, offset: i64) -> Vec<Schedule>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let filter = if pending { "AND status='pending'" } else { "" }
+    let rows = db.query("""
+        SELECT $SCHEDULE_COLUMNS FROM entry_schedules WHERE space_id=? AND entry_id=? $filter
+        ORDER BY run_at_ms,id LIMIT ? OFFSET ?
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone()), .Integer(limit), .Integer(offset)])?
+    let items: Vec<Schedule> = []
+    for r in rows { items.push(schedule_row(r)?) }
+    items
+}
+
+pub fn list_schedules(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, entry_id: str,
+    limit: i64 = 50, offset: i64 = 0) -> Vec<Schedule>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let entry = require_entry_permission(mut db, actor, entry_id, "view_draft")?
+    if limit < 1 || limit > 100 || offset < 0 { fail .InvalidQuery }
+    schedule_rows(mut db, entry.key, false, limit, offset)?
+}
+
+priv fn schedule_event(mut db: sanguine.storage.Connection, space: str, item: Schedule,
+    actor: str, action: str, request_id: str)
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    let event_id = if action == "create" { item.id.clone() } else { "" }
+    db.record(space, sanguine.storage.Event {
+        actor_id: actor.clone(), action: "schedule.$action", target_kind: "schedule", target_id: item.id.clone(),
+        revision_id: item.target_revision_id.clone(), scope_kind: "entry", scope_id: item.entry_id.clone(),
+        request_id: request_id.clone(),
+    }, event_id)?
+}
+
+priv struct ScheduleTarget {
+    revision: str,
+    instance: str,
+    start_ms: i64,
+}
+
+priv fn enqueue_schedule(mut tx: sanguine.storage.Connection, actor: sanguine.identity.Identity, entry_id: str,
+    action: str, target: ScheduleTarget, due: i64, now: i64, request_id: str) -> Schedule
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    let item = Schedule {
+        id: new_id(mut tx)?, entry_id: entry_id.clone(), action: action.clone(), target_revision_id: target.revision.clone(),
+        publication_instance_id: target.instance.clone(), run_at_ms: due, status: "pending", reason: .None,
+        created_by: actor.principal_id.clone(), created_ms: now, updated_ms: now,
+    }
+    // The creation event is the durable job. Its key is also the schedule ID.
+    schedule_event(mut tx, actor.space_id, item, actor.principal_id, "create", request_id)?
+    if tx.execute("""
+        UPDATE outbox SET due_ms=? WHERE space_id=? AND event_id=? AND state='ready'
+        """, [.Integer(due), .Text(actor.space_id.clone()), .Text(item.id.clone())])? != 1 { fail .Constraint }
+    if tx.execute("""
+        INSERT INTO entry_schedules(space_id,id,entry_id,action,target_revision_id,publication_instance_id,
+            run_at_ms,created_by,created_ms,updated_ms) VALUES(?,?,?,?,?,?,?,?,?9,?9)
+        """, [.Text(actor.space_id.clone()), .Text(item.id.clone()), .Text(entry_id.clone()), .Text(action.clone()),
+              .Text(target.revision.clone()), .Text(target.instance.clone()), .Integer(due), .Text(actor.principal_id.clone()),
+              .Integer(now)])? != 1 { fail .Constraint }
+    item
+}
+
+pub fn create_schedules(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, entry_id: str,
+    input: ScheduleInput, request_id: str = "") -> Vec<Schedule>
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.actions.contains("publish") { fail Error.Forbidden }
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if input.expected_version < 1 || (input.publish_at_ms.is_none() && input.expire_at_ms.is_none()) {
+            fail Error.InvalidQuery
+        }
+        if entry.version != input.expected_version { fail Error.Conflict }
+        let now = sanguine.storage.now_ms()
+        for instant in [input.publish_at_ms, input.expire_at_ms] {
+            if instant is .Some(ms) {
+                if ms < 0 || ms < now - 1000 || ms > 9223372036854 { fail Error.InvalidQuery }
+            }
+        }
+        let target = ScheduleTarget {
+            revision: entry.published_id ?? "", instance: entry.publication_instance_id ?? "",
+            start_ms: entry.published_ms ?? 0,
+        }
+        for other in schedule_rows(mut tx, entry.key, true, 2, 0)? {
+            if other.action == "publish" {
+                if input.publish_at_ms.is_some() { fail Error.Conflict }
+                target.revision = other.target_revision_id.clone()
+                target.instance = other.publication_instance_id.clone()
+                target.start_ms = other.run_at_ms
+            } else {
+                if input.expire_at_ms.is_some() { fail Error.Conflict }
+                if input.publish_at_ms is .Some(at) {
+                    if at <= other.run_at_ms { fail Error.Conflict }
+                }
+            }
+        }
+        let items: Vec<Schedule> = []
+        if input.publish_at_ms is .Some(at) {
+            target = ScheduleTarget { revision: entry.draft_id.clone(), instance: new_id(mut tx)?, start_ms: at }
+            items.push(enqueue_schedule(mut tx, actor, entry_id, "publish", target, at, now, request_id)?)
+        }
+        if input.expire_at_ms is .Some(at) {
+            if target.instance.is_empty() || target.revision.is_empty() { fail Error.Conflict }
+            if at <= target.start_ms { fail Error.InvalidQuery }
+            items.push(enqueue_schedule(mut tx, actor, entry_id, "expire", target, at, now, request_id)?)
+        }
+        items
+    }?
+}
+
+priv struct ScheduleOutcome {
+    status: str,
+    reason: str = "",
+}
+
+priv fn conclude_schedule(mut tx: sanguine.storage.Connection, space: str, item: Schedule, actor: str,
+    outcome: ScheduleOutcome, request_id: str) -> Schedule
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    let updated = item.clone()
+    updated.status = outcome.status.clone()
+    updated.updated_ms = sanguine.storage.now_ms()
+    if !outcome.reason.is_empty() { updated.reason = .Some(outcome.reason.clone()) }
+    if tx.execute("""
+        UPDATE entry_schedules SET status=?,reason=nullif(?,''),updated_ms=?
+        WHERE space_id=? AND id=? AND status='pending'
+        """, [.Text(outcome.status.clone()), .Text(outcome.reason.clone()), .Integer(updated.updated_ms),
+              .Text(space.clone()), .Text(item.id.clone())])? != 1 { fail .Constraint }
+    schedule_event(mut tx, space, updated, actor, outcome.status, request_id)?
+    updated
+}
+
+pub fn cancel_schedule(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str, id: str, request_id: str = "") -> Schedule
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.actions.contains("publish") { fail Error.Forbidden }
+        let .Some(item) = find_schedule(mut tx, actor.space_id, id)? else { fail Error.Missing }
+        if item.entry_id != entry.key.id { fail Error.Missing }
+        if item.status != "pending" { return item.clone() }
+        if tx.execute("""
+            UPDATE outbox SET state='done',worker_id=NULL,lease_until_ms=NULL,failure=NULL
+            WHERE space_id=? AND event_id=? AND state IN ('ready','leased')
+            """, [.Text(actor.space_id.clone()), .Text(id.clone())])? != 1 { fail sanguine.storage.Error.Constraint }
+        conclude_schedule(mut tx, actor.space_id, item, actor.principal_id, ScheduleOutcome { status: "cancelled" }, request_id)?
+    }?
+}

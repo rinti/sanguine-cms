@@ -17,27 +17,36 @@ pub fn change_publication(mut db: sanguine.storage.Connection, registry: sanguin
         let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
         if !caps.actions.contains("publish") { fail Error.Forbidden }
         if entry.version != expected_version { fail Error.Conflict }
-        if entry.archived_at.is_some() { fail Error.Archived }
 
-        let updated = match action {
-            .Publish => {
-                if entry.draft_id != revision_id { fail Error.Conflict }
-                publish_head(mut tx, registry, entry, actor.principal_id, request_id, true)?
-            },
-            .Withdraw => {
-                if entry.published_id != .Some(revision_id.clone()) { fail Error.Conflict }
-                check_live_dependents(mut tx, registry, entry.key)?
-                withdraw_live(mut tx, entry, revision_id, actor.principal_id, request_id)?
-            },
-        }
+        let updated = apply_publication(mut tx, registry, entry, actor.principal_id, action, revision_id, request_id)?
         build_entry_detail(mut tx, registry, actor, updated)?
     }?
+}
+
+/// Caller checks current scoped authority inside this writer transaction.
+/// A scheduled publish supplies the instance reserved for its paired expiry.
+priv fn apply_publication(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    entry: Entry, principal: str, action: PublicationAction, revision_id: str, request_id: str, instance: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if entry.archived_at.is_some() { fail .Archived }
+    match action {
+        .Publish => {
+            if entry.draft_id != revision_id { fail .Conflict }
+            publish_head(mut tx, registry, entry, principal, request_id, true, instance)?
+        },
+        .Withdraw => {
+            if entry.published_id != .Some(revision_id.clone()) { fail .Conflict }
+            check_live_dependents(mut tx, registry, entry.key)?
+            withdraw_live(mut tx, entry, revision_id, principal, request_id)?
+        },
+    }
 }
 
 /// Trusted publish_typed fixtures may use unpublished reusable containers.
 /// Managed changes require visible ancestors and live required targets.
 priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    entry: Entry, actor: str, request_id: str, managed: bool) -> Entry
+    entry: Entry, actor: str, request_id: str, managed: bool, instance: str = "") -> Entry
     needs { sanguine.storage.SQLite, std.sys.Clock }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     require_review(mut tx, entry)?
@@ -73,8 +82,8 @@ priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.sch
         fail .PublishedBranch
     }
     match path {
-        .Some(url) => pin(mut tx, entry, url)?,
-        .None => pin_unroutable(mut tx, entry)?,
+        .Some(url) => pin(mut tx, entry, url, instance)?,
+        .None => pin_unroutable(mut tx, entry, instance)?,
     }
     record(mut tx, entry, "entry.publish", actor, request_id, .None)?
     read(mut tx, entry.key)?

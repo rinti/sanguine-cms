@@ -1173,6 +1173,88 @@
         }
       }
     },
+    "/v1/manage/entries/{id}/schedules": {
+      "get": {
+        "operationId": "listEntrySchedules",
+        "summary": "List schedule history in run order with view_draft.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Entry schedules including terminal outcomes",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/EntrySchedule"}}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listEntrySchedulesHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      },
+      "post": {
+        "operationId": "createEntrySchedules",
+        "summary": "Schedule publication, expiry or both with view_draft and publish.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateEntrySchedules"}}}},
+        "responses": {
+          "201": {
+            "description": "New schedules in run order",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/EntrySchedule"}}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        },
+        "description": "Use UTC Unix milliseconds. Allow up to 1000 ms in the past. Expiry must follow the pending or current publication. A stale Entry version, absent target or duplicate pending action returns 409. Review and permissions are checked at execution."
+      }
+    },
+    "/v1/manage/entries/{id}/schedules/{schedule_id}": {
+      "delete": {
+        "operationId": "cancelEntrySchedule",
+        "summary": "Cancel a pending schedule with view_draft and publish. Return terminal schedules unchanged.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}, {"in": "path", "name": "schedule_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "responses": {
+          "200": {
+            "description": "Current schedule after cancellation",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntrySchedule"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/publish": {
       "post": {
         "operationId": "publishEntry",
@@ -2052,6 +2134,35 @@
         }
       },
       "ReviewQueue": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewRequest"}},
+      "CreateEntrySchedules": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expected_version"],
+        "anyOf": [{"required": ["publish_at_ms"]}, {"required": ["expire_at_ms"]}],
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1},
+          "publish_at_ms": {"type": "integer", "minimum": 0, "maximum": 9223372036854, "description": "UTC Unix milliseconds"},
+          "expire_at_ms": {"type": "integer", "minimum": 0, "maximum": 9223372036854, "description": "UTC Unix milliseconds"}
+        }
+      },
+      "EntrySchedule": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "entry_id", "action", "target_revision_id", "publication_instance_id", "run_at_ms", "status", "reason", "created_by", "created_ms", "updated_ms"],
+        "properties": {
+          "id": {"type": "string"},
+          "entry_id": {"type": "string"},
+          "action": {"enum": ["publish", "expire"]},
+          "target_revision_id": {"type": "string"},
+          "publication_instance_id": {"type": "string"},
+          "run_at_ms": {"type": "integer", "minimum": 0, "maximum": 9223372036854, "description": "UTC Unix milliseconds"},
+          "status": {"enum": ["pending", "executed", "skipped", "cancelled", "failed"]},
+          "reason": {"type": ["string", "null"]},
+          "created_by": {"type": "string"},
+          "created_ms": {"type": "integer", "minimum": 0, "maximum": 9223372036854, "description": "UTC Unix milliseconds"},
+          "updated_ms": {"type": "integer", "minimum": 0, "maximum": 9223372036854, "description": "UTC Unix milliseconds"}
+        }
+      },
       "EntryPublication": {
         "type": "object",
         "required": ["expected_version", "revision_id"],

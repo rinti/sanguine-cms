@@ -6,6 +6,8 @@ priv enum JobCommand {
     Claim { space: str, action: str, worker: str },
     /// Settle the exact claim with outcome success or failure.
     Finish { space: str, event: str, worker: str, attempt: u64, outcome: str },
+    /// Run due publication and expiry jobs, including abandoned leases.
+    RunSchedules { space: str, @cli.Command(default: "50") limit: u64 },
     /// Inspect up to 100 terminal failures.
     Failed { space: str, @cli.Command(default: "0") offset: u64 },
 }
@@ -13,7 +15,14 @@ priv enum JobCommand {
 priv fn apply_job(mut db: storage.Connection, command: JobCommand) -> str
     needs { storage.SQLite, std.sys.Clock } fails { storage.Error, jobs.Error } {
     match command {
-        .Claim { space, action, worker } => std.json.encode(jobs.claim(mut db, space, action, worker)?),
+        .RunSchedules { space, limit } => {
+            let registry = schema.builtin_registry() catch { _ => fail storage.Error.InvalidValue }
+            std.json.encode(entries.run_schedules(mut db, registry, space, limit)?)
+        },
+        .Claim { space, action, worker } => {
+            if action == jobs.SCHEDULE_ACTION { fail jobs.Error.Invalid }
+            std.json.encode(jobs.claim(mut db, space, action, worker)?)
+        },
         .Finish { space, event, worker, attempt, outcome } => {
             if attempt == 0 || attempt > std.i64.MAX.to_u64() { fail jobs.Error.Invalid }
             let result: jobs.Outcome = match outcome {
@@ -21,6 +30,8 @@ priv fn apply_job(mut db: storage.Connection, command: JobCommand) -> str
                 "failure" => .Failure,
                 _ => fail jobs.Error.Invalid,
             }
+            if !db.query("SELECT 1 FROM entry_schedules WHERE space_id=? AND id=?",
+                [.Text(space.clone()), .Text(event.clone())])?.is_empty() { fail jobs.Error.Invalid }
             jobs.finish(mut db, jobs.Receipt {
                 space_id: space.clone(), event_id: event.clone(), worker: worker.clone(), attempt: attempt.to_i64(),
             }, result)?
@@ -42,7 +53,7 @@ priv fn run_jobs(path: str, command: JobCommand) -> u8
         apply_job(mut db, command)?
     } catch {
         jobs.Error.Invalid => {
-            std.sys.Stdio.eprintln("sanguine: check Space, action, worker, attempt, outcome and offset")
+            std.sys.Stdio.eprintln("sanguine: check Space, action, worker, attempt, outcome, offset and limit (1-100)")
             return 2
         },
         jobs.Error.LostLease => {

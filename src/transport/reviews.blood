@@ -27,7 +27,7 @@ priv struct AssignmentInput {
 
 /// Derived JSON decoding accepts extra keys. Reject misspelled reviewer sets
 /// and ambiguous guards, including repeated keys in nested stages and scopes.
-priv fn check_review_fields(mut obj: std.json.Cursor, allowed: Vec<str>) fails { EntryHttpError } {
+priv fn check_workflow_fields(mut obj: std.json.Cursor, allowed: Vec<str>) fails { EntryHttpError } {
     let seen: Set<str> = Set.new()
     loop {
         let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
@@ -37,24 +37,24 @@ priv fn check_review_fields(mut obj: std.json.Cursor, allowed: Vec<str>) fails {
         if !allowed.contains(key) || !seen.insert(key.clone()) || kind is .Null { fail .Fault(.BadRequest, "") }
         if key == "scope" {
             let scope = field.value
-            check_review_fields(mut scope, ["kind", "id"])?
+            check_workflow_fields(mut scope, ["kind", "id"])?
         }
         if key == "stages" {
             let stages = field.value
             loop {
                 let item = stages.next_elem() catch { _ => fail .Fault(.BadRequest, "/stages") }
                 let .Some(stage) = item else { break }
-                check_review_fields(mut stage, ["group_ids", "principal_ids"])?
+                check_workflow_fields(mut stage, ["group_ids", "principal_ids"])?
             }
         }
     }
 }
 
-priv fn decode_review<T: std.Json>(body: [u8], allowed: Vec<str>) -> T fails { EntryHttpError } {
+priv fn decode_workflow<T: std.Json>(body: [u8], allowed: Vec<str>) -> T fails { EntryHttpError } {
     let cur = std.json.Cursor.new(body)
     let doc = cur.next_doc() catch { _ => fail .Fault(.BadRequest, "") }
     let .Some(obj) = doc else { fail .Fault(.BadRequest, "") }
-    check_review_fields(mut obj, allowed)?
+    check_workflow_fields(mut obj, allowed)?
     std.json.decode_bytes<T>(body) catch { _ => fail .Fault(.BadRequest, "") }
 }
 
@@ -71,7 +71,7 @@ priv fn review_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
     match req.route_id {
         REVIEW_POLICIES => http.Response.json(200, sanguine.entries.review_directory(mut db, actor)?),
         REVIEW_CREATE | REVIEW_UPDATE => {
-            let input = decode_review<PolicyInput>(body, ["name", "stages", "expected_version"])?
+            let input = decode_workflow<PolicyInput>(body, ["name", "stages", "expected_version"])?
             let update = req.route_id == REVIEW_UPDATE
             if update != input.expected_version.is_some() { fail EntryHttpError.Fault(.BadRequest, "/expected_version") }
             let result = sanguine.entries.write_review_policy(mut db, actor, req.param(0),
@@ -79,7 +79,7 @@ priv fn review_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
             http.Response.json(if update { 200 } else { 201 }, result)
         },
         REVIEW_ASSIGN | REVIEW_UNASSIGN => {
-            let input = decode_review<AssignmentInput>(body, ["scope", "policy_id", "assignment_id"])?
+            let input = decode_workflow<AssignmentInput>(body, ["scope", "policy_id", "assignment_id"])?
             if (req.route_id == REVIEW_UNASSIGN) != input.assignment_id.is_some() {
                 fail EntryHttpError.Fault(.BadRequest, "/assignment_id")
             }
@@ -93,7 +93,7 @@ priv fn review_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
         },
         REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL => {
             let .Some(id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
-            let input = decode_review<sanguine.entries.ReviewDecision>(body,
+            let input = decode_workflow<sanguine.entries.ReviewDecision>(body,
                 ["expected_version", "stage_index", "reason"])?
             let action: sanguine.entries.ReviewAction = match req.route_id {
                 REVIEW_APPROVE => .Approve,

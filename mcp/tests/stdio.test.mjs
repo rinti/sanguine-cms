@@ -95,6 +95,7 @@ async function setupServer(t) {
   });
 
   return {
+    cli,
     apiUrl: `http://${listen}`,
     listen,
     space,
@@ -282,7 +283,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 48);
+  assert.equal(toolsList.result.tools.length, 51);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -573,7 +574,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 4);
+  assert.equal(templates.result.resourceTemplates.length, 5);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1114,4 +1115,49 @@ test("review policies, reviewer inbox and exact-stage decisions guard publicatio
   assert.equal((await call(admin, "publish_entry", revised)).published_revision_id, revised.revision_id);
   await call(admin, "unassign_review_policy", { scope, policy_id: policy.id, assignment_id: assignment.id });
   assert.deepEqual((await call(admin, "list_review_policies")).assignments, []);
+});
+
+test("schedule tools and resource follow worker outcomes and idempotent cancellation", async (t) => {
+  const srv = await setupServer(t);
+  const { token } = srv.issue(srv.owner);
+  const client = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: token }, [token],
+  );
+  t.after(() => client.close());
+  await client.initialize();
+  async function call(tool, args, code) {
+    const result = await client.callTool(`sanguine_${tool}`, args);
+    assert.equal(result.isError, !!code, tool + JSON.stringify(result.payload.error));
+    if (code) assert.equal(result.payload.error.code, code);
+    return result.payload;
+  }
+  const { id, version, draft_revision_id } = await call("create_entry", {
+    type_key: "index", title: "Future", slug: "future", content: {},
+  });
+  const guard = { id, expected_version: version };
+  const create = "create_entry_schedules";
+  const cancel = "cancel_entry_schedule";
+  const list = "list_entry_schedules";
+  const run = () => srv.cli("jobs", "run-schedules", "--space", srv.space, "--limit", "2");
+  await call(create, { ...guard, publish_at_ms: "tomorrow" }, "invalid_arguments");
+  const future = Date.now() + 60_000;
+  const [first] = await call(create, { ...guard, publish_at_ms: future });
+  assert.equal(run(), "0");
+  assert.equal((await call("get_entry", { id })).published_revision_id, null);
+  await call(create, { ...guard, publish_at_ms: future }, "version_conflict");
+  const target = { id, schedule_id: first.id };
+  const cancelled = await call(cancel, target);
+  assert.equal(cancelled.status, "cancelled");
+  assert.deepEqual(await call(cancel, target), cancelled);
+  const [publish, expire] = await call(create, { ...guard, publish_at_ms: Date.now(), expire_at_ms: future + 1 });
+  assert.equal(publish.publication_instance_id, expire.publication_instance_id);
+  assert.equal(run(), "1");
+  assert.equal((await call("get_entry", { id })).published_revision_id, draft_revision_id);
+  const history = await call(list, { id });
+  assert.deepEqual(history.map((s) => s.status), ["executed", "cancelled", "pending"]);
+  assert.deepEqual(await call(list, { id, limit: 1, offset: 1 }), [cancelled]);
+  const uri = `sanguine://entries/${id}/schedules`;
+  const resource = await client.request("resources/read", { uri });
+  assert.deepEqual(JSON.parse(resource.result.contents[0].text), history);
+  assert.equal((await call(cancel, { id, schedule_id: expire.id })).status, "cancelled");
 });

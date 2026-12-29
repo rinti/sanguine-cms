@@ -1,0 +1,125 @@
+namespace sanguine.entries
+
+priv fn pending_job(mut tx: sanguine.storage.Connection, space: str, id: str) -> Schedule
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.jobs.Error } {
+    let .Some(item) = find_schedule(mut tx, space, id)? else { fail .LostLease }
+    if item.status != "pending" { fail .LostLease }
+    item
+}
+
+/// An empty reason denotes success. Domain rejections roll back the nested
+/// publication savepoint before the enclosing transaction records a skip.
+priv fn transition_schedule(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, item: Schedule) -> str needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let caps = sanguine.policy.effective(mut tx, space, item.created_by,
+        sanguine.policy.Scope { kind: "entry", id: item.entry_id.clone() })?
+    if !caps.actions.contains("view_draft") || !caps.actions.contains("publish") { return "permission_revoked" }
+    let entry = read(mut tx, Key { space_id: space.clone(), id: item.entry_id.clone() })?
+    let action: PublicationAction = .Publish
+    if item.action == "publish" {
+        if entry.draft_id != item.target_revision_id { return "superseded_draft" }
+        if entry.published_id == .Some(item.target_revision_id.clone()) { return "already_published" }
+        // An expiry may have run first while this lease was abandoned.
+        if !tx.query("""
+            SELECT 1 FROM entry_schedules WHERE space_id=? AND entry_id=? AND publication_instance_id=?
+                AND action='expire' AND status<>'cancelled' AND run_at_ms<=? LIMIT 1
+            """, [.Text(space.clone()), .Text(item.entry_id.clone()), .Text(item.publication_instance_id.clone()),
+                  .Integer(sanguine.storage.now_ms())])?.is_empty() { return "window_elapsed" }
+    } else {
+        if entry.published_id.is_none() { return "already_withdrawn" }
+        if entry.published_id != .Some(item.target_revision_id.clone()) ||
+            entry.publication_instance_id != .Some(item.publication_instance_id.clone()) {
+            return "republished_instance"
+        }
+        action = .Withdraw
+    }
+    let _ = apply_publication(mut tx, registry, entry, item.created_by, action, item.target_revision_id,
+        item.id, item.publication_instance_id)?
+    ""
+}
+
+priv fn execute_schedule(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    receipt: sanguine.jobs.Receipt) needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.storage.Error, sanguine.jobs.Error } {
+    db.transaction { mut tx =>
+        let item = pending_job(mut tx, receipt.space_id, receipt.event_id)?
+        if item.run_at_ms > sanguine.storage.now_ms() { fail sanguine.jobs.Error.LostLease }
+        let reason = try {
+            tx.transaction { mut local =>
+                transition_schedule(mut local, registry, receipt.space_id, item)?
+            }?
+        } catch {
+            sanguine.schema.ValidationError { .. } => "invalid_draft",
+            Error.ReviewIncomplete => Error.ReviewIncomplete.code(),
+            Error.Archived => Error.Archived.code(),
+            Error.InvalidDraft => Error.InvalidDraft.code(),
+            Error.PublishedBranch => Error.PublishedBranch.code(),
+            Error.UnpublishedParent => Error.UnpublishedParent.code(),
+            Error.PathTaken => Error.PathTaken.code(),
+            Error.Referenced => Error.Referenced.code(),
+            _ => ?,
+        }
+        let status = if reason.is_empty() { "executed" } else { "skipped" }
+        let _ = conclude_schedule(mut tx, receipt.space_id, item, item.created_by, ScheduleOutcome { status, reason }, item.id)?
+        // A stale receipt rolls back the transition, outcome and both events.
+        sanguine.jobs.finish(mut tx, receipt, .Success)?
+    }?
+}
+
+priv fn retry_schedule(mut db: sanguine.storage.Connection, receipt: sanguine.jobs.Receipt)
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error, sanguine.jobs.Error } {
+    db.transaction { mut tx =>
+        sanguine.jobs.finish(mut tx, receipt, .Failure)?
+        if receipt.attempt >= sanguine.jobs.MAX_ATTEMPTS {
+            let item = pending_job(mut tx, receipt.space_id, receipt.event_id)?
+            let _ = conclude_schedule(mut tx, receipt.space_id, item, item.created_by,
+                ScheduleOutcome { status: "failed", reason: "handler_failed" }, item.id)?
+        }
+    }?
+}
+
+priv fn reap_schedule(mut db: sanguine.storage.Connection, space: str) -> bool
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error, sanguine.jobs.Error } {
+    db.transaction { mut tx =>
+        let rows = tx.query("""
+            SELECT o.event_id FROM outbox o JOIN entry_schedules s ON s.space_id=o.space_id AND s.id=o.event_id
+            WHERE o.space_id=? AND o.state='leased' AND o.attempts=? AND o.lease_until_ms<=?
+            ORDER BY o.lease_until_ms,o.event_id LIMIT 1
+            """, [.Text(space.clone()), .Integer(sanguine.jobs.MAX_ATTEMPTS), .Integer(sanguine.storage.now_ms())])?
+        if rows.is_empty() { return false }
+        let item = pending_job(mut tx, space, text(rows[0][0])?)?
+        if tx.execute("""
+            UPDATE outbox SET state='failed',failure='lease_expired',due_ms=lease_until_ms,worker_id=NULL,lease_until_ms=NULL
+            WHERE space_id=? AND event_id=?
+            """, [.Text(space.clone()), .Text(item.id.clone())])? != 1 { fail sanguine.storage.Error.Constraint }
+        let _ = conclude_schedule(mut tx, space, item, item.created_by,
+            ScheduleOutcome { status: "failed", reason: "lease_expired" }, item.id)?
+        true
+    }?
+}
+
+/// Count claims (including retries) and terminal crash recoveries, never
+/// unbounded scans of pending work. Every claim commits before processing.
+pub fn run_schedules(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, limit: u64) -> u64 needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { sanguine.storage.Error, sanguine.jobs.Error } {
+    if db.in_transaction() || space.trim().is_empty() || limit == 0 || limit > 100 { fail .Invalid }
+    let count: u64 = 0
+    while count < limit {
+        if reap_schedule(mut db, space)? {
+            count += 1
+            continue
+        }
+        let .Some(job) = sanguine.jobs.claim(mut db, space, sanguine.jobs.SCHEDULE_ACTION, "schedules")? else { break }
+        count += 1
+        try {
+            execute_schedule(mut db, registry, job.receipt)?
+        } catch {
+            // Cancellation or a replacement worker owns the result.
+            sanguine.jobs.Error.LostLease => continue,
+            _ => retry_schedule(mut db, job.receipt)?,
+        }
+    }
+    count
+}

@@ -250,7 +250,9 @@ same detail without advancing the version or recording another event.
   `entry.withdraw` with the exact affected revision. The published pointer
   selects active usage from the immutable reference index. Publication fills
   missing usage rows for previously unindexed imports. Audit or outbox failure
-  rolls back the entire change. No new migration is needed.
+  rolls back the entire change. Migration 15 assigns a new instance ID and
+  time to every new pin so [scheduled expiry](workflows.md#schedule-publication-and-expiry)
+  can distinguish two publications of the same revision.
 
 For a public domain read, call `sanguine.entries.read_published(mut db, registry, key)`.
 It returns a [ResolvedEntry](reusable-entries.md) from one snapshot with the

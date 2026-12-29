@@ -461,3 +461,25 @@ test "upgrade from version 10 adds entries.title and revisions.title and backfil
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "upgrade live Entries with stable publication instances and no schedules" {
+    provide { std.sys.Host, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("live.sqlite3")?
+        let db = connect(path, READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 2))?
+        let entry = legacy_space(mut db)?
+        let _ = apply(mut db, migrations().slice(0, 14))?
+        let _ = db.execute("UPDATE entries SET published_id=draft_id,published_path='/'", [])?
+        let _ = apply(mut db, migrations())?
+        let live = sanguine.entries.read(mut db, entry.key)?
+        assert live.publication_instance_id.is_some() && live.published_ms == .Some(0)
+        assert live.published_id == .Some(entry.draft_id.clone())
+        let _ = apply(mut db, migrations())?
+        assert sanguine.entries.read(mut db, entry.key)? == live
+        assert db.query("SELECT 1 FROM entry_schedules", [])?.is_empty()
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
