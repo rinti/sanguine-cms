@@ -373,6 +373,9 @@ priv fn entries_request(
             let detail = sanguine.entries.get_entry_managed(mut db, registry, actor, entry_id)?
             entry_detail_response(200, detail)?
         },
+        LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE => {
+            lease_request(mut db, actor, req, request_id)?
+        },
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
             let params = revision_query(req)?
@@ -444,7 +447,7 @@ priv fn entries_api(
 ) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
-    let readonly = req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET ||
+    let readonly = req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
         req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
     let db = sanguine.storage.Connection.open(db_path, access) catch { _ => fail .Fault(.Internal, "") }
@@ -469,6 +472,8 @@ priv fn entries_api(
         sanguine.entries.Error.InvalidQuery => fail .Fault(.BadRequest, ""),
         sanguine.entries.Error.InvalidPosition => fail .Custom { status: 400, code: "invalid_position", path: "/position" },
         sanguine.entries.Error.InvalidDraft => fail .Custom { status: 422, code: "invalid_draft", path: "" },
+        sanguine.entries.Error.LeaseHeld => fail .Custom { status: 409, code: "lease_held", path: "" },
+        sanguine.entries.Error.StaleLease => fail .Custom { status: 409, code: "stale_lease", path: "" },
         sanguine.entries.Error.Conflict => fail .Custom { status: 409, code: "version_conflict", path: "" },
         sanguine.entries.Error.DuplicateSlug => fail .Custom { status: 409, code: "duplicate_slug", path: "" },
         sanguine.entries.Error.Root => fail .Custom { status: 409, code: "cannot_modify_root", path: "" },

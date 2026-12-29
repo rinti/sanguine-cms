@@ -211,6 +211,7 @@ priv fn require_descendant_move(
     mut db: sanguine.storage.Connection,
     actor: sanguine.identity.Identity,
     source_key: Key,
+    now: i64,
 ) needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
         WITH RECURSIVE descendants(id) AS (
@@ -219,8 +220,11 @@ priv fn require_descendant_move(
             SELECT e.id FROM entries e JOIN descendants d ON e.parent_id = d.id
             WHERE e.space_id = ?1
         )
-        SELECT id FROM descendants
-        """, [.Text(source_key.space_id.clone()), .Text(source_key.id.clone())])?
+        SELECT d.id, l.holder_principal_id=?4 AND l.credential_id=?5
+        FROM descendants d LEFT JOIN entry_leases l
+          ON l.space_id=?1 AND l.entry_id=d.id AND l.expires_at_ms>?3
+        """, [.Text(source_key.space_id.clone()), .Text(source_key.id.clone()), .Integer(now),
+              .Text(actor.principal_id.clone()), .Text(actor.credential_id.clone())])?
     for row in rows {
         let desc_id = text(row[0])?
         let caps = sanguine.policy.effective(
@@ -233,6 +237,7 @@ priv fn require_descendant_move(
             if caps.actions.contains("view_draft") { fail .Forbidden }
             fail .Missing
         }
+        if opt_integer(row[1])? is .Some(owned) { guard_holder(owned, caps)? }
     }
 }
 
@@ -546,6 +551,7 @@ pub fn save_draft_managed(
         if current.archived_at.is_some() { fail Error.Archived }
         if current.version != input.expected_version { fail Error.Conflict }
 
+        guard_lease(mut tx, actor, entry_id, current_caps, sanguine.storage.now_ms())?
         let current_rev = revision(mut tx, current.key, current.draft_id)?
         let next_slug = match input.slug {
             .Some(s) => {
@@ -658,8 +664,7 @@ pub fn move_entry_managed(
     fails { Error, sanguine.storage.Error } {
     if actor.scope != "manage" { fail .Forbidden }
     db.transaction { mut tx =>
-        let entry = require_entry_permission(mut tx, actor, entry_id, "move")?
-        require_descendant_move(mut tx, actor, entry.key)?
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "move")?
 
         if !sanguine.schema.valid_entry_id(input.destination_parent_id) { fail Error.Missing }
         let dest_key = Key { space_id: actor.space_id.clone(), id: input.destination_parent_id.clone() }
@@ -685,6 +690,9 @@ pub fn move_entry_managed(
         if entry.version != input.expected_version { fail Error.Conflict }
         if entry.parent_id.is_none() { fail Error.Root }
 
+        let now = sanguine.storage.now_ms()
+        guard_lease(mut tx, actor, entry_id, caps, now)?
+        require_descendant_move(mut tx, actor, entry.key, now)?
         let moved = relocate(
             mut tx,
             entry.key,
@@ -712,7 +720,7 @@ pub fn archive_entry_managed(
     fails { Error, sanguine.storage.Error } {
     if actor.scope != "manage" { fail .Forbidden }
     db.transaction { mut tx =>
-        let current = require_entry_permission(mut tx, actor, entry_id, "delete")?
+        let (current, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "delete")?
         if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected_version { fail Error.Conflict }
         if current.parent_id.is_none() { fail Error.Root }
@@ -720,6 +728,8 @@ pub fn archive_entry_managed(
         if has_active_children(mut tx, current.key)? { fail Error.HasChildren }
         check_unreferenced(mut tx, current.key)?
         let now = sanguine.storage.now_ms()
+        guard_lease(mut tx, actor, entry_id, caps, now)?
+        clear_lease(mut tx, current.key)?
         mark_archived(mut tx, current, now)?
         let archived = read(mut tx, current.key)?
         record(mut tx, archived, "entry.archive", actor.principal_id, request_id, .None)?

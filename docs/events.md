@@ -7,7 +7,7 @@ History starts with the first mutation after the upgrade.
 
 ## What gets recorded
 
-Each successful domain mutation inserts one row into `audit_events` in its
+Each successful content, identity or policy change inserts one row into `audit_events` in its
 SQLite transaction. An insert trigger creates one `outbox` job. Both tables
 use the same primary key, `(space_id, event_id)`. Foreign keys require both
 rows at commit. Failure of either write rolls back the mutation. SQLite
@@ -17,6 +17,7 @@ pruning or audit HTTP route.
 
 | Actions | Target and context |
 | --- | --- |
+| `entry.lease_override` | Acting administrator and affected Entry, scoped to that Entry. No revision or lease generation. Routine acquisition, renewal, expiry and release produce no events. See [edit leases](entries.md#edit-leases). |
 | `entry.restore` | Entry and newly appended draft revision. Its immutable `restored_from_revision_id` identifies the source. See [revision history and restore](entries.md#revision-history-and-restore). |
 | `space.create`, `entry.create`, `entry.save`, `entry.schema_upgrade`, `entry.reserve` | Root or affected Entry and its exact draft revision. Schema upgrades append a new draft revision without mutating history or published pointers. A reservation records a storage change and does not authorize public delivery. |
 | `entry.move`, `entry.reorder` | Moved Entry, working revision and both parent IDs. Sibling shifts are part of the same event. Unchanged placement emits nothing. |

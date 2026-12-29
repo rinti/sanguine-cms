@@ -10,8 +10,9 @@ and migration 11 adds `entries.title` and `revisions.title` (backfilled from
 existing `$.title` text values). Migration 12 adds the revision history index
 and nullable `revisions.restored_from_revision_id`. Existing rows keep a null
 source. A trigger requires any source to belong to the same Space and Entry.
-Run `./sanguine migrate` on an older store
-before opening it.
+Migration 13 creates an empty `entry_leases` table keyed by Space and Entry.
+Stop older writers and run `./sanguine migrate` before restarting the service.
+Existing Entries start unlocked and retain their versions.
 Try the [Blood example](../src/examples/entries.blood) in a fresh in-memory
 store. It ignores `SANGUINE_DB_PATH`.
 
@@ -104,6 +105,51 @@ response schemas and [mcp.md](mcp.md) for the matching MCP tools and
 | `POST /v1/manage/entries/{id}/archive` | `delete` on `{id}` | Soft-archives an empty, unpublished, unreferenced non-root Entry guarded by `expected_version`. Rejects Space root (`cannot_modify_root`), already-archived Entries (`entry_archived`), published Entries or branches (`published_branch`), Entries with active children (`entry_has_children`), and Entries with active reverse usage (`entry_referenced`). Writes `"entry.archive"` atomically. |
 | `POST /v1/manage/entries/{id}/publish` | `view_draft` and `publish` on `{id}` | Publish the exact current draft and return `200` with Entry detail. |
 | `POST /v1/manage/entries/{id}/withdraw` | `view_draft` and `publish` on `{id}` | Withdraw the exact published revision and return `200` with current draft detail. |
+
+### Edit leases
+
+Use a distinct management credential per editor session. Two credentials for
+the same principal compete for the lease. Tabs sharing one credential count
+as the same session. All four requests require `view_draft`. Use the following
+methods at `/v1/manage/entries/{id}/lease`.
+
+| Request | Additional permission | Result |
+| --- | --- | --- |
+| `GET` | None | Read status without extending the lease. |
+| `POST` with `{}` or no body | Edit | Acquire an unheld or expired lease for 120 seconds. |
+| `POST` with `lease_generation` | Edit | Renew the matching session and generation for 120 seconds from now. The original acquisition time and generation stay fixed. |
+| `DELETE` with `lease_generation` | Edit | Release only the matching active generation. Send the JSON body through the proxy intact. |
+| `POST /override` with `{}` or no body | `admin` on the Entry | Break an active lease. An administrator with edit rights becomes the new holder with a fresh generation. A narrower administrator without edit rights clears it. The [audit event and outbox job](events.md) commit with the change. |
+
+Edit means `edit_any` or `edit_own` with original ownership. Success returns
+HTTP 200 and the current status. When `active` is true the response includes
+`holder_name`, `acquired_at_ms` and `expires_at_ms` (Unix milliseconds).
+Only the holding credential sees `held_by_me: true` and a non-null
+`lease_generation`. Inactive status has both flags false and all other fields
+null. Neither credential IDs nor principal IDs are returned. The server fixes
+the duration. Query parameters, unknown fields, duplicate fields and missing
+release generations return `400`. Archived Entries return `409 entry_archived`.
+
+Send the returned opaque string in a JSON object such as
+`{"lease_generation":"<generation>"}` for renewal or release. A heartbeat
+every 60 seconds leaves time to retry. Acquiring an active lease, even your
+own, or renewing another session's lease returns `409 lease_held` with a
+top-level `lease` status. Read status to recover after a lost response.
+An expired or mismatched generation cannot renew or release a replacement.
+A stale release, a stale renewal without a competing session, or an override
+with no active lease returns `409 stale_lease`. Keep unsaved input, acquire
+again and compare the latest Entry version before retrying a save.
+
+The database clock check uses the injected wall time. At expiry the row
+stops blocking immediately, even across a restart. The next acquisition
+replaces it. A lease never changes the Entry version. With no active lease,
+the ordinary permission and `expected_version` checks still apply. During
+a lease, only its session can save a draft, restore, move or archive. Each
+write checks the lease in its SQLite transaction. Move checks descendants
+too. A competing write returns `409 lease_held` without holder or descendant
+details. The holder still needs live edit and the operation's own permissions.
+Losing edit while retaining visibility gives `403`. Archiving releases the
+lease atomically. Publication and withdrawal use their existing guards.
 
 ### Revision history and restore
 
@@ -274,6 +320,12 @@ with local_server() as server:
     assert created.status == 201, created.body
     entry = created.json()
 
+    lease = f"/v1/manage/entries/{entry['id']}/lease"
+    acquired = server.request("POST", lease, b"{}", headers).json()
+    assert acquired["held_by_me"] and acquired["expires_at_ms"] - acquired["acquired_at_ms"] == 120000
+    generation = json.dumps({"lease_generation": acquired["lease_generation"]}).encode()
+    assert server.request("POST", lease, generation, headers).json()["held_by_me"]
+
     live = server.request("POST", f"/v1/manage/entries/{entry['id']}/publish", json.dumps({
         "expected_version": entry["version"],
         "revision_id": entry["draft_revision_id"],
@@ -315,6 +367,7 @@ with local_server() as server:
     }).encode(), headers)
     assert result.status == 200 and result.json()["published_revision_id"] is None
     assert result.json()["draft_revision_id"] == draft["draft_revision_id"]
+    assert not server.request("DELETE", lease, generation, headers).json()["active"]
     print(result.json()["slug"], result.json()["version"], result.json()["title"])
 PY
 ```
@@ -325,11 +378,12 @@ Run the Entry domain tests, live HTTP integration tests, and MCP suite from the
 repository root:
 
 ```sh
-blood test src/domain/entries_tests.blood src/domain/publication_tests.blood src/domain/revisions_tests.blood src/storage/migrations_tests.blood
+blood test src/domain/entries_tests.blood src/domain/publication_tests.blood src/domain/revisions_tests.blood src/domain/leases_tests.blood src/storage/migrations_tests.blood
 blood build -o ./sanguine
 python3 -B tests/test_entries_api.py -v
 python3 -B tests/test_publication.py
 python3 -B tests/test_revisions.py
+python3 -B tests/test_leases.py
 cd mcp && npm test
 ```
 

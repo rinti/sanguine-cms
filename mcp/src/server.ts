@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { RESOURCES, REVISION_TEMPLATES, TOOLS, type ToolDefinition } from "./catalog.js";
+import { RESOURCES, ENTRY_TEMPLATES, TOOLS, type ToolDefinition } from "./catalog.js";
 import type { Config } from "./config.js";
 import type { SanguineHttpClient } from "./http.js";
 import { redactText, redactUnknown } from "./redact.js";
@@ -205,7 +205,7 @@ export class McpServer {
           if (params !== undefined && !isPlainObject(params)) {
             return this.#err(requestId, ERR_INVALID_PARAMS, "resources/templates/list params must be an object");
           }
-          return this.#ok(requestId, { resourceTemplates: REVISION_TEMPLATES });
+          return this.#ok(requestId, { resourceTemplates: ENTRY_TEMPLATES });
         case "resources/read":
           if (!this.#initialized) {
             return this.#err(requestId, ERR_INVALID_REQUEST, "Server not initialized");
@@ -468,6 +468,10 @@ export class McpServer {
     }
 
     // Match only the advertised templates, excluding dot segments and encoded separators.
+    const lease = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/lease$/.exec(uri);
+    if (lease) {
+      return this.#readApiResource(id, uri, `/v1/manage/entries/${lease[1]}/lease`, "manage");
+    }
     const revision = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/revisions(?:\/([A-Za-z0-9_-]{1,128})|\/diff\?from=([A-Za-z0-9_-]{1,128})&to=([A-Za-z0-9_-]{1,128}))?$/.exec(uri);
     if (revision && revision[2] !== "diff") {
       const [, entryId, revisionId, from, to] = revision;

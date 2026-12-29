@@ -1,0 +1,63 @@
+namespace sanguine.transport
+
+priv const LEASE_GET: u32 = 35
+priv const LEASE_POST: u32 = 36
+priv const LEASE_DELETE: u32 = 37
+priv const LEASE_OVERRIDE: u32 = 38
+
+@derive(std.Json)
+priv struct LeaseConflict {
+    error: Detail,
+    lease: sanguine.entries.LeaseStatus,
+}
+
+priv fn decode_lease(req: http.Request) -> sanguine.entries.LeaseChange fails { EntryHttpError } {
+    let body = req.body_bytes()
+    let generation: Option<str> = .None
+    if !body.is_empty() {
+        let cur = std.json.Cursor.new(body)
+        let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+        let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+        let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+        if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+        loop {
+            let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+            let .Some(field) = next else { break }
+            let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+            if key != "lease_generation" || generation.is_some() || req.route_id == LEASE_OVERRIDE {
+                fail .Fault(.BadRequest, "/$key")
+            }
+            let value = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/lease_generation") }
+            if !sanguine.schema.valid_entry_id(value) { fail .Fault(.BadRequest, "/lease_generation") }
+            generation = .Some(value)
+        }
+    }
+    if req.route_id == LEASE_OVERRIDE { return .Override }
+    if req.route_id == LEASE_DELETE {
+        let .Some(value) = generation else { fail .Fault(.BadRequest, "/lease_generation") }
+        return .Release(value)
+    }
+    match generation {
+        .Some(value) => .Renew(value),
+        .None => .Acquire,
+    }
+}
+
+priv fn lease_request(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    req: http.Request, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.storage.Error } {
+    let .Some(id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+    if !req.query().is_empty() { fail EntryHttpError.Fault(.BadRequest, "") }
+    if req.route_id == LEASE_GET {
+        return http.Response.json(200, sanguine.entries.lease_status(mut db, actor, id)?)
+    }
+    let change = decode_lease(req)?
+    let result = sanguine.entries.change_lease(mut db, actor, id, change, request_id) catch {
+        sanguine.entries.LeaseBusy { lease } => {
+            return http.Response.json(409, LeaseConflict { error: Detail { code: "lease_held", path: "" }, lease })
+        },
+        _ => ?,
+    }
+    http.Response.json(200, result)
+}

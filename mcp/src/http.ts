@@ -9,6 +9,7 @@ export interface HttpErrorPayload {
   readonly status?: number;
   readonly request_id?: string;
   readonly retry_after?: number;
+  readonly lease?: { holder_name: string; expires_at_ms: number };
 }
 
 export type HttpResult<T = unknown> =
@@ -238,6 +239,8 @@ export class SanguineHttpClient {
     const apiFailure = parsedOk ? extractApiFailure(parsed) : undefined;
     const code = redactText(apiFailure?.code ?? `http_${response.status}`, this.#config.secrets);
     const path = redactText(apiFailure?.path ?? "", this.#config.secrets);
+    // Whitelist the display fields needed for recovery. Never forward a generation in an error.
+    const lease = code === "lease_held" ? (parsed as { lease?: Record<string, unknown> }).lease : undefined;
     const message = redactText(
       apiFailure !== undefined
         ? `Sanguine API returned HTTP ${response.status} (${apiFailure.code})`
@@ -253,6 +256,9 @@ export class SanguineHttpClient {
         status: response.status,
         ...(requestId !== undefined ? { request_id: redactText(requestId, this.#config.secrets) } : {}),
         ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
+        ...(typeof lease?.holder_name === "string" && typeof lease.expires_at_ms === "number"
+          ? { lease: { holder_name: redactText(lease.holder_name, this.#config.secrets), expires_at_ms: lease.expires_at_ms } }
+          : {}),
         message,
       },
     };

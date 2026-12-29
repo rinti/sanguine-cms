@@ -143,6 +143,7 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
             media_api(path, media_dir, max_upload_bytes, actor, req, variants, request_id) catch { fault => problem(fault) }
         },
         ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE | ENTRY_PUBLISH | ENTRY_WITHDRAW |
+        LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE |
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
         },
@@ -194,6 +195,10 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Put, "/v1/manage/entries/{id}/draft", ENTRY_SAVE_DRAFT)?
         builder.add(.Post, "/v1/manage/entries/{id}/move", ENTRY_MOVE)?
         builder.add(.Post, "/v1/manage/entries/{id}/archive", ENTRY_ARCHIVE)?
+        builder.add(.Get, "/v1/manage/entries/{id}/lease", LEASE_GET)?
+        builder.add(.Post, "/v1/manage/entries/{id}/lease", LEASE_POST)?
+        builder.add(.Delete, "/v1/manage/entries/{id}/lease", LEASE_DELETE)?
+        builder.add(.Post, "/v1/manage/entries/{id}/lease/override", LEASE_OVERRIDE)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions", REVISION_LIST)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions/diff", REVISION_DIFF)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions/{rev_id}", REVISION_GET)?
@@ -220,7 +225,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
-                req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET ||
+                req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
                 req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF ||
                 req.route_id == SCHEMAS_LIST || req.route_id == SCHEMA_GET {
                 return problem(.UnexpectedBody)

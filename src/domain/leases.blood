@@ -1,0 +1,128 @@
+namespace sanguine.entries
+
+priv const LEASE_MS: i64 = 120000
+
+@derive(std.Json)
+pub struct LeaseStatus {
+    pub active: bool = false,
+    pub held_by_me: bool = false,
+    pub holder_name: Option<str> = .None,
+    pub acquired_at_ms: Option<i64> = .None,
+    pub expires_at_ms: Option<i64> = .None,
+    pub lease_generation: Option<str> = .None,
+}
+
+/// Only lease requests may report the holder. Tree and draft writes use Error.LeaseHeld.
+pub struct LeaseBusy {
+    pub lease: LeaseStatus,
+}
+
+pub enum LeaseChange {
+    Acquire,
+    Renew(str),
+    Release(str),
+    Override,
+}
+
+priv fn active_lease(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str, now: i64) -> LeaseStatus
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT l.holder_principal_id = ?3 AND l.credential_id = ?4, p.name,
+               l.acquired_at_ms, l.expires_at_ms, l.lease_generation
+        FROM entry_leases l JOIN principals p
+          ON p.space_id = l.space_id AND p.id = l.holder_principal_id
+        WHERE l.space_id = ?1 AND l.entry_id = ?2 AND l.expires_at_ms > ?5
+        """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(actor.principal_id.clone()),
+              .Text(actor.credential_id.clone()), .Integer(now)])?
+    if rows.is_empty() { return LeaseStatus {} }
+    let row = rows[0]
+    let mine = integer(row[0])? == 1
+    LeaseStatus {
+        active: true, held_by_me: mine, holder_name: .Some(text(row[1])?),
+        acquired_at_ms: .Some(integer(row[2])?), expires_at_ms: .Some(integer(row[3])?),
+        lease_generation: if mine { .Some(text(row[4])?) } else { .None },
+    }
+}
+
+/// Read within the management request snapshot. Expiration never requires a cleanup job.
+pub fn lease_status(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str) -> LeaseStatus
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    let entry = require_entry_permission(mut db, actor, entry_id, "view_draft")?
+    if entry.archived_at.is_some() { fail .Archived }
+    active_lease(mut db, actor, entry_id, sanguine.storage.now_ms())?
+}
+
+priv fn clear_lease(mut db: sanguine.storage.Connection, key: Key)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("DELETE FROM entry_leases WHERE space_id=? AND entry_id=?",
+        [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+}
+
+/// The write lock covers the clock sample, ownership check and replacement, including audit.
+/// A heartbeat with a stale generation must never turn into a fresh acquisition.
+pub fn change_lease(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str, change: LeaseChange, request_id: str = "") -> LeaseStatus
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { LeaseBusy, Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if change is .Override {
+            if !caps.actions.contains("admin") { fail Error.Forbidden }
+        } else if !caps.can_edit { fail Error.Forbidden }
+
+        let now = sanguine.storage.now_ms()
+        let current = active_lease(mut tx, actor, entry_id, now)?
+        match change {
+            .Acquire => {
+                if current.active { fail LeaseBusy { lease: current } }
+            },
+            .Renew(generation) | .Release(generation) => {
+                if change is .Renew(_) {
+                    if current.active && !current.held_by_me { fail LeaseBusy { lease: current } }
+                }
+                if current.lease_generation != .Some(generation.clone()) { fail Error.StaleLease }
+            },
+            .Override => {
+                if !current.active { fail Error.StaleLease }
+                tx.record(actor.space_id, sanguine.storage.Event {
+                    actor_id: actor.principal_id.clone(), action: "entry.lease_override",
+                    target_kind: "entry", target_id: entry_id.clone(), request_id: request_id.clone(),
+                    scope_kind: "entry", scope_id: entry_id.clone(),
+                })?
+            },
+        }
+        if change is .Renew(_) {
+            let _ = tx.execute("UPDATE entry_leases SET expires_at_ms=? WHERE space_id=? AND entry_id=?",
+                [.Integer(now + LEASE_MS), .Text(actor.space_id.clone()), .Text(entry_id.clone())])?
+        } else {
+            clear_lease(mut tx, entry.key)?
+            if caps.can_edit && !(change is .Release(_)) {
+                let generation = new_id(mut tx)?
+                let _ = tx.execute("""
+                    INSERT INTO entry_leases(space_id,entry_id,holder_principal_id,credential_id,
+                        lease_generation,acquired_at_ms,expires_at_ms) VALUES(?,?,?,?,?,?,?)
+                    """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(actor.principal_id.clone()),
+                          .Text(actor.credential_id.clone()), .Text(generation), .Integer(now), .Integer(now + LEASE_MS)])?
+            }
+        }
+        active_lease(mut tx, actor, entry_id, now)?
+    }?
+}
+
+priv fn guard_lease(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str, caps: sanguine.policy.Capabilities, now: i64)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT holder_principal_id=?3 AND credential_id=?4 FROM entry_leases
+        WHERE space_id=?1 AND entry_id=?2 AND expires_at_ms>?5
+        """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(actor.principal_id.clone()),
+              .Text(actor.credential_id.clone()), .Integer(now)])?
+    if !rows.is_empty() { guard_holder(integer(rows[0][0])?, caps)? }
+}
+
+priv fn guard_holder(owned: i64, caps: sanguine.policy.Capabilities) fails { Error } {
+    if owned == 0 { fail .LeaseHeld }
+    if !caps.can_edit { fail .Forbidden }
+}

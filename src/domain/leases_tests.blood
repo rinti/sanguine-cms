@@ -1,0 +1,38 @@
+namespace sanguine.entries
+
+test "leases are credential-bound and renew and expire at the injected clock boundary" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let (space, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let other = admin.clone()
+        admin.credential_id = sanguine.identity.issue(mut db, space, admin.principal_id, "manage", 600)?.credential_id
+        other.credential_id = sanguine.identity.issue(mut db, space, other.principal_id, "manage", 600)?.credential_id
+        let first = change_lease(mut db, admin, root_id, .Acquire)?
+        let generation = first.lease_generation ?? ""
+        assert !generation.is_empty() && first.held_by_me
+        assert first.acquired_at_ms == .Some(0) && first.expires_at_ms == .Some(120000)
+        let seen = lease_status(mut db, other, root_id)?
+        assert seen.active && !seen.held_by_me && seen.lease_generation.is_none()
+        assert seen.holder_name == .Some("Admin")
+        assert (try { let _ = change_lease(mut db, other, root_id, .Acquire)?; false }
+            catch { LeaseBusy { lease } => lease.expires_at_ms == seen.expires_at_ms, _ => ? })
+        assert (try { let _ = change_lease(mut db, other, root_id, .Release(generation.clone()))?; false }
+            catch { Error.StaleLease => true, _ => ? })
+        std.sys.Clock.TestControl.advance(std.time.millis(60000))
+        let renewed = change_lease(mut db, admin, root_id, .Renew(generation.clone()))?
+        assert renewed.acquired_at_ms == .Some(0) && renewed.expires_at_ms == .Some(180000)
+        assert renewed.lease_generation == .Some(generation.clone())
+        std.sys.Clock.TestControl.advance(std.time.millis(119999))
+        assert lease_status(mut db, other, root_id)?.active
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        assert !lease_status(mut db, other, root_id)?.active
+        assert (try { let _ = change_lease(mut db, admin, root_id, .Renew(generation.clone()))?; false }
+            catch { Error.StaleLease => true, _ => ? })
+        let second = change_lease(mut db, admin, root_id, .Acquire)?
+        assert second.lease_generation != .Some(generation.clone())
+        assert (try { let _ = change_lease(mut db, admin, root_id, .Release(generation))?; false }
+            catch { Error.StaleLease => true, _ => ? })
+        assert lease_status(mut db, admin, root_id)?.lease_generation == second.lease_generation
+    }
+}

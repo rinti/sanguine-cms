@@ -646,6 +646,7 @@
     "/v1/manage/entries/{id}/draft": {
       "put": {
         "operationId": "saveEntryDraft",
+        "description": "An active lease on this Entry held by another credential returns 409 lease_held. The holder still needs live permissions and expected_version.",
         "summary": "Append a new schema-validated immutable draft revision guarded by expected_version without altering published pointers",
         "security": [{"bearer": []}],
         "parameters": [
@@ -673,6 +674,7 @@
     "/v1/manage/entries/{id}/move": {
       "post": {
         "operationId": "moveEntry",
+        "description": "An active lease on this Entry or any descendant held by another credential returns 409 lease_held. The holder still needs live permissions and expected_version.",
         "summary": "Move or reorder an Entry under destination_parent_id at target position guarded by expected_version",
         "security": [{"bearer": []}],
         "parameters": [
@@ -699,6 +701,7 @@
     "/v1/manage/entries/{id}/archive": {
       "post": {
         "operationId": "archiveEntry",
+        "description": "An active lease on this Entry held by another credential returns 409 lease_held. The holder still needs live permissions and expected_version.",
         "summary": "Archive an empty, unpublished, unreferenced Entry guarded by expected_version",
         "security": [{"bearer": []}],
         "parameters": [
@@ -710,6 +713,103 @@
             "description": "Archived Entry metadata and current draft revision",
             "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/lease": {
+      "get": {
+        "operationId": "getEntryLease",
+        "summary": "Read edit lease status with view_draft. Only the holding credential sees its generation.",
+        "security": [{"bearer": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "responses": {
+          "200": {
+            "description": "Current lease status",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LeaseStatus"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "post": {
+        "operationId": "acquireEntryLease",
+        "summary": "Acquire for 120 seconds or renew the active generation with the same credential. Requires view_draft and edit.",
+        "security": [{"bearer": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LeaseAcquire"}}}},
+        "responses": {
+          "200": {
+            "description": "Current lease status",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LeaseStatus"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {
+            "description": "Active lease with holder and expiry, stale generation or archived Entry",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"oneOf": [
+              {"$ref": "#/components/schemas/Failure"}, {"$ref": "#/components/schemas/LeaseConflict"}
+            ]}}}
+          },
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "delete": {
+        "operationId": "releaseEntryLease",
+        "summary": "Release the active generation with the same credential. Requires view_draft and edit.",
+        "security": [{"bearer": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LeaseRelease"}}}},
+        "responses": {
+          "200": {
+            "description": "Current lease status",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LeaseStatus"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/lease/override": {
+      "post": {
+        "operationId": "overrideEntryLease",
+        "summary": "Break an active lease with view_draft and admin. Take over when authorized to edit, otherwise clear it. Record an audit event.",
+        "security": [{"bearer": []}],
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}}}},
+        "responses": {
+          "200": {
+            "description": "Current lease status",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LeaseStatus"}}}
           },
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
@@ -804,6 +904,7 @@
     "/v1/manage/entries/{id}/revisions/{rev_id}/restore": {
       "post": {
         "operationId": "restoreEntryRevision",
+        "description": "An active lease on this Entry held by another credential returns 409 lease_held. The holder still needs live permissions and expected_version.",
         "summary": "Restore a historical revision as a new draft using the latest schema",
         "security": [{"bearer": []}],
         "parameters": [
@@ -1439,6 +1540,36 @@
           "content": {"type": "object"}
         }
       },
+      "LeaseGeneration": {
+        "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"
+      },
+      "LeaseAcquire": {
+        "type": "object", "additionalProperties": false,
+        "properties": {"lease_generation": {"$ref": "#/components/schemas/LeaseGeneration"}}
+      },
+      "LeaseRelease": {
+        "type": "object", "additionalProperties": false, "required": ["lease_generation"],
+        "properties": {"lease_generation": {"$ref": "#/components/schemas/LeaseGeneration"}}
+      },
+      "LeaseStatus": {
+        "type": "object", "additionalProperties": false,
+        "required": ["active", "held_by_me", "holder_name", "acquired_at_ms", "expires_at_ms", "lease_generation"],
+        "properties": {
+          "active": {"type": "boolean"},
+          "held_by_me": {"type": "boolean", "description": "True only for the holding credential."},
+          "holder_name": {"type": ["string", "null"]},
+          "acquired_at_ms": {"type": ["integer", "null"], "format": "int64"},
+          "expires_at_ms": {"type": ["integer", "null"], "format": "int64"},
+          "lease_generation": {"type": ["string", "null"], "description": "Opaque generation, null unless held_by_me."}
+        }
+      },
+      "LeaseConflict": {
+        "type": "object", "required": ["error", "lease"], "additionalProperties": false,
+        "properties": {
+          "error": {"$ref": "#/components/schemas/Failure/properties/error"},
+          "lease": {"$ref": "#/components/schemas/LeaseStatus"}
+        }
+      },
       "RevisionRestore": {
         "type": "object",
         "required": ["expected_version"],
@@ -1659,6 +1790,8 @@
                   "request_timeout": 408,
                   "conflict": 409,
                   "version_conflict": 409,
+                  "lease_held": 409,
+                  "stale_lease": 409,
                   "duplicate_slug": 409,
                   "cannot_modify_root": 409,
                   "tree_cycle": 409,

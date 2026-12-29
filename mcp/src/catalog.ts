@@ -116,6 +116,7 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
 };
 
 const ENTRY_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Entry ID in the authenticated Space." };
+const LEASE_GENERATION: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Opaque generation returned to the holding session." };
 const REVISION_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Revision ID of this Entry." };
 
 const PUBLICATION_INPUT: JsonSchema = {
@@ -973,6 +974,70 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
   {
+    name: "sanguine_get_entry_lease",
+    description: "Read edit lease status with view_draft. Only the holding credential sees its generation.",
+    operationId: "getEntryLease",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/lease",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: ENTRY_ID },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_acquire_entry_lease",
+    description: "Acquire for 120 seconds or renew the active generation with the same credential. Requires view_draft and edit.",
+    operationId: "acquireEntryLease",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/lease",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: ENTRY_ID, lease_generation: LEASE_GENERATION },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_release_entry_lease",
+    description: "Release the active generation with the same credential. Requires view_draft and edit.",
+    operationId: "releaseEntryLease",
+    method: "DELETE",
+    path: "/v1/manage/entries/{id}/lease",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "lease_generation"],
+      additionalProperties: false,
+      properties: { id: ENTRY_ID, lease_generation: LEASE_GENERATION },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_override_entry_lease",
+    description: "Break an active lease with view_draft and admin. Take over when authorized to edit, otherwise clear it. Record an audit event.",
+    operationId: "overrideEntryLease",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/lease/override",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: { id: ENTRY_ID },
+    },
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_list_entry_revisions",
     description: "List newest revisions first with draft and publication markers. Pass next_cursor as cursor to continue.",
     operationId: "listEntryRevisions",
@@ -1176,7 +1241,8 @@ export const RESOURCES: readonly ResourceDefinition[] = [
   },
 ];
 
-export const REVISION_TEMPLATES = [
+export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://entries/{id}/lease", name: "Entry edit lease", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions", name: "Entry revision history", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions/{rev_id}", name: "Entry revision detail", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions/diff{?from,to}", name: "Entry revision comparison", mimeType: "application/json" },

@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 34);
+  assert.equal(toolsList.result.tools.length, 38);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -571,7 +571,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 3);
+  assert.equal(templates.result.resourceTemplates.length, 4);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -993,4 +993,60 @@ test("stdio MCP exits with code 2 on invalid config and redacts credentials in s
   assert.match(stderr, /embedded URL credentials/i);
   assert.ok(!stderr.includes(embeddedSecret));
   assert.ok(!stderr.includes("tok_startup_secret_888"));
+});
+
+test("independent MCP sessions race for a lease, renew, override and safely release", async (t) => {
+  const srv = await setupServer(t);
+  const clients = await Promise.all([srv.owner, srv.owner].map(async (principal) => {
+    const { token } = srv.issue(principal);
+    const client = new StdioMcpClient(
+      { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: token }, [token],
+    );
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  }));
+  const created = await clients[0].callTool("sanguine_create_entry", {
+    type_key: "index", slug: "story", title: "Story", content: { title: "Story" },
+  });
+  assert.equal(created.isError, false);
+  const { id, parent_id, draft_revision_id } = created.payload;
+  const acquire = "sanguine_acquire_entry_lease";
+  const release = "sanguine_release_entry_lease";
+  const race = await Promise.all(clients.map((client) => client.callTool(acquire, { id })));
+  assert.equal(race.filter((r) => !r.isError).length, 1);
+  const index = race.findIndex((r) => !r.isError);
+  const holder = clients[index];
+  const other = clients[1 - index];
+  const first = race[index].payload;
+  const conflict = race[1 - index].payload.error;
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.code, "lease_held");
+  assert.deepEqual(conflict.lease, { holder_name: "Owner", expires_at_ms: first.expires_at_ms });
+  assert.equal(first.expires_at_ms - first.acquired_at_ms, 120000);
+  const uri = `sanguine://entries/${id}/lease`;
+  const status = await other.request("resources/read", { uri });
+  const visible = JSON.parse(status.result.contents[0].text);
+  assert.equal(visible.held_by_me, false);
+  assert.equal(visible.lease_generation, null);
+  assert.deepEqual(visible, (await other.callTool("sanguine_get_entry_lease", { id })).payload);
+  const guard = { id, expected_version: 1 };
+  for (const [tool, fields] of [
+    ["sanguine_save_entry_draft", { content: { title: "Edited" } }],
+    ["sanguine_restore_entry_revision", { rev_id: draft_revision_id }],
+    ["sanguine_move_entry", { destination_parent_id: parent_id, position: 0 }],
+    ["sanguine_archive_entry", {}],
+  ]) {
+    const blocked = await other.callTool(tool, { ...guard, ...fields });
+    assert.equal(blocked.payload.error.code, "lease_held");
+  }
+  const old = { id, lease_generation: first.lease_generation };
+  assert.equal((await holder.callTool(acquire, old)).payload.lease_generation, first.lease_generation);
+  assert.equal((await holder.callTool(acquire, { id, ttl: 500 })).payload.error.code, "invalid_arguments");
+  const taken = (await other.callTool("sanguine_override_entry_lease", { id })).payload;
+  assert.equal(taken.held_by_me, true);
+  assert.notEqual(taken.lease_generation, first.lease_generation);
+  assert.equal((await holder.callTool(release, old)).payload.error.code, "stale_lease");
+  const cleared = await other.callTool(release, { id, lease_generation: taken.lease_generation });
+  assert.equal(cleared.payload.active, false);
 });

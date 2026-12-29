@@ -487,6 +487,27 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 13,
+            name: "session edit leases",
+            statements: [
+                """
+                CREATE TABLE entry_leases (
+                    space_id TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    holder_principal_id TEXT NOT NULL,
+                    credential_id TEXT NOT NULL,
+                    lease_generation TEXT NOT NULL UNIQUE,
+                    acquired_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > acquired_at_ms),
+                    PRIMARY KEY (space_id, entry_id),
+                    FOREIGN KEY (space_id, entry_id) REFERENCES entries(space_id, id),
+                    FOREIGN KEY (space_id, holder_principal_id) REFERENCES principals(space_id, id),
+                    FOREIGN KEY (space_id, credential_id) REFERENCES credentials(space_id, id)
+                )
+                """,
+            ],
+        },
     ]
 }
 

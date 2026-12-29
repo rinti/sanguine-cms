@@ -118,6 +118,10 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_save_entry_draft` | `saveEntryDraft` | `PUT /v1/manage/entries/{id}/draft` | `false` | `false` | `false` | Append a schema-validated immutable draft revision guarded by `expected_version` without altering published pointers. |
 | `sanguine_move_entry` | `moveEntry` | `POST /v1/manage/entries/{id}/move` | `false` | `false` | `false` | Move or reorder an Entry under `destination_parent_id` at `position` guarded by `expected_version`. |
 | `sanguine_archive_entry` | `archiveEntry` | `POST /v1/manage/entries/{id}/archive` | `false` | `true` | `false` | Archive an empty, unpublished, unreferenced Entry guarded by `expected_version`. |
+| `sanguine_get_entry_lease` | `getEntryLease` | `GET /v1/manage/entries/{id}/lease` | `true` | `false` | `true` | Read edit lease status with view_draft. Only the holding credential sees its generation. |
+| `sanguine_acquire_entry_lease` | `acquireEntryLease` | `POST /v1/manage/entries/{id}/lease` | `false` | `false` | `false` | Acquire for 120 seconds or renew the active generation with the same credential. Requires view_draft and edit. |
+| `sanguine_release_entry_lease` | `releaseEntryLease` | `DELETE /v1/manage/entries/{id}/lease` | `false` | `false` | `false` | Release the active generation with the same credential. Requires view_draft and edit. |
+| `sanguine_override_entry_lease` | `overrideEntryLease` | `POST /v1/manage/entries/{id}/lease/override` | `false` | `true` | `false` | Break an active lease with view_draft and admin. Take over when authorized to edit, otherwise clear it. Record an audit event. |
 | `sanguine_list_entry_revisions` | `listEntryRevisions` | `GET /v1/manage/entries/{id}/revisions` | `true` | `false` | `true` | List newest revisions with optional `limit` and `cursor`. |
 | `sanguine_get_entry_revision` | `getEntryRevision` | `GET /v1/manage/entries/{id}/revisions/{rev_id}` | `true` | `false` | `true` | Read a permission-filtered snapshot. |
 | `sanguine_diff_entry_revisions` | `diffEntryRevisions` | `GET /v1/manage/entries/{id}/revisions/diff` | `true` | `false` | `true` | Compare `from` and `to` by Part ID and visible paths. |
@@ -126,6 +130,18 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
+
+### Coordinate edits
+
+Use a distinct `SANGUINE_API_TOKEN` for each editing session. Pass the Entry
+`id` to `sanguine_acquire_entry_lease`. Save the returned `lease_generation`
+and include it with `id` on each renewal and on `sanguine_release_entry_lease`.
+The MCP server does not renew automatically. Renew before the 120-second
+expiry. A competing acquisition reports `error.code` of `lease_held` with
+`error.lease.holder_name` and `error.lease.expires_at_ms`. Read status again
+before retrying or deciding on an administrative override. Draft, restore,
+move and archive calls still require `expected_version`. See the
+[lease permissions and recovery steps](entries.md#edit-leases).
 
 ### Inspect and restore revisions
 
@@ -176,10 +192,11 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
-Use `resources/templates/list` to discover three read-only templates for
+Use `resources/templates/list` to discover four read-only templates for
 generated Entry and revision IDs. Each requires `SANGUINE_API_TOKEN` and
 the same access as its corresponding tool.
 
+- `sanguine://entries/{id}/lease` returns the current edit lease status.
 - `sanguine://entries/{id}/revisions` returns the first page. Use the list tool for pagination.
 - `sanguine://entries/{id}/revisions/{rev_id}` returns revision detail.
 - `sanguine://entries/{id}/revisions/diff{?from,to}` expands with `?from={rev_a}&to={rev_b}` in that order.

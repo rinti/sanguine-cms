@@ -4,6 +4,8 @@ namespace sanguine.entries
 pub enum Error {
     Missing,
     Conflict,
+    LeaseHeld,
+    StaleLease,
     InvalidDraft,
     DuplicateSlug,
     InvalidPosition,
@@ -23,6 +25,8 @@ pub fn Error.code(err: Error) -> str {
     match err {
         .Missing => "not_found",
         .Conflict => "version_conflict",
+        .LeaseHeld => "lease_held",
+        .StaleLease => "stale_lease",
         .InvalidDraft => "invalid_draft",
         .DuplicateSlug => "duplicate_slug",
         .InvalidPosition => "invalid_position",

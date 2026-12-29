@@ -130,6 +130,7 @@ pub fn restore_revision(mut db: sanguine.storage.Connection, registry: sanguine.
         let source = revision(mut tx, entry.key, source_id)?
         if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected { fail Error.Conflict }
+        guard_lease(mut tx, actor, entry_id, caps, sanguine.storage.now_ms())?
         let .Some(schema) = registry.latest(entry.type_key) else { fail unknown_schema_error() }
         let old = source.snapshot
         if source.type_key != entry.type_key || old.slug.len() > 128 { fail Error.InvalidDraft }
