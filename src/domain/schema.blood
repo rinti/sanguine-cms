@@ -4,8 +4,14 @@ namespace sanguine.schema
 /// a `record` field at depth 0 holds children at depth 1, up to this bound inclusive.
 pub const MAX_RECORD_DEPTH: u64 = 8
 
-/// Maximum length in bytes for `type_key` and field `key` identifiers.
+/// Maximum length in bytes for `type_key`, field `key`, and Part `kind` identifiers.
 pub const MAX_KEY_LEN: u64 = 64
+
+/// Maximum length in bytes for opaque Composition Part IDs (`[A-Za-z0-9_-]{1,64}`).
+pub const MAX_PART_ID_LEN: u64 = 64
+
+/// Maximum retry attempts when drawing a fresh non-colliding Part ID.
+priv const MAX_PART_ID_ATTEMPTS: u64 = 1024
 
 @derive(Copy, Eq, Show)
 pub enum TextFormat {
@@ -33,12 +39,30 @@ pub struct EnumConstraints {
 }
 
 @derive(Eq, Show)
+pub struct PartKind {
+    pub kind: str,
+    pub label: str,
+    pub help: str = "",
+    pub min_count: Option<i64> = .None,
+    pub max_count: Option<i64> = .None,
+    pub fields: Vec<Field>,
+}
+
+@derive(Eq, Show)
+pub struct CompositionConstraints {
+    pub min_items: Option<i64> = .None,
+    pub max_items: Option<i64> = .None,
+    pub parts: Vec<PartKind>,
+}
+
+@derive(Eq, Show)
 pub enum FieldKind {
     Text(TextConstraints),
     Integer(IntegerConstraints),
     Boolean,
     Enum(EnumConstraints),
     Record(Vec<Field>),
+    Composition(CompositionConstraints),
 }
 
 @derive(Eq, Show)
@@ -88,6 +112,9 @@ pub enum RegisterError {
     EmptyEnum { path: str },
     DuplicateEnumValue { path: str, value: str },
     InvalidEnumValue { path: str, value: str },
+    EmptyComposition { path: str },
+    InvalidPartKind { path: str, kind: str },
+    DuplicatePartKind { path: str, kind: str },
     MaxDepthExceeded { path: str, limit: u64 },
     InvalidDefault { path: str, error: ValidationIssue },
 }
@@ -105,6 +132,9 @@ pub fn RegisterError.code(err: RegisterError) -> str {
         .EmptyEnum { .. } => "empty_enum",
         .DuplicateEnumValue { .. } => "duplicate_enum_value",
         .InvalidEnumValue { .. } => "invalid_enum_value",
+        .EmptyComposition { .. } => "empty_composition",
+        .InvalidPartKind { .. } => "invalid_part_kind",
+        .DuplicatePartKind { .. } => "duplicate_part_kind",
         .MaxDepthExceeded { .. } => "max_depth_exceeded",
         .InvalidDefault { .. } => "invalid_default",
     }
@@ -116,8 +146,35 @@ pub fn RegisterError.path(err: RegisterError) -> str {
         .InvalidLabel { path } | .InvalidHelp { path } | .InvalidFieldKey { path, .. } |
         .DuplicateFieldKey { path } | .InvalidBounds { path, .. } | .EmptyEnum { path } |
         .DuplicateEnumValue { path, .. } | .InvalidEnumValue { path, .. } |
+        .EmptyComposition { path } | .InvalidPartKind { path, .. } | .DuplicatePartKind { path, .. } |
         .MaxDepthExceeded { path, .. } | .InvalidDefault { path, .. } => path.clone(),
     }
+}
+
+/// Deterministic sequential Part ID generator for tests, fixtures, and reproducible normalization.
+@derive(Eq, Show)
+pub struct PartIdGenerator {
+    priv prefix: str,
+    priv next: u64,
+}
+
+/// Generate sequential opaque IDs (`"<prefix>1"`, `"<prefix>2"`, ...).
+pub fn PartIdGenerator.sequential(prefix: str = "part_") -> PartIdGenerator {
+    PartIdGenerator {
+        prefix: prefix.clone(),
+        next: 1,
+    }
+}
+
+/// Draw the next candidate Part ID from a deterministic generator.
+pub fn PartIdGenerator.next_id(mut gen: PartIdGenerator) -> str fails { ValidationError } {
+    let n = gen.next
+    gen.next += 1
+    let candidate = "${gen.prefix}$n"
+    if !valid_part_id(candidate) {
+        fail single_error("invalid_part_id", "", "generated part id does not satisfy [A-Za-z0-9_-]{1,64}")
+    }
+    candidate
 }
 
 @derive(Eq, Show)
@@ -168,6 +225,17 @@ pub fn valid_slug(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
         let ok = is_ascii_lower(b) || is_ascii_digit(b) || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// Tight printable ASCII Part ID validator: `[A-Za-z0-9_-]{1,64}`.
+pub fn valid_part_id(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_PART_ID_LEN { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b) || b == 95 || b == 45
         if !ok { return false }
     }
     true
@@ -317,6 +385,7 @@ priv fn kind_name(kind: FieldKind) -> str {
         .Boolean => "boolean",
         .Enum(_) => "enum",
         .Record(_) => "record",
+        .Composition(_) => "composition",
     }
 }
 
@@ -346,7 +415,15 @@ priv fn is_integer_syntax(text: str) -> bool {
     true
 }
 
-priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_path: str, mut issues: Vec<ValidationIssue>) {
+priv fn find_part_kind(parts: Vec<PartKind>, kind: str) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_path: str,
+    require_part_ids: bool, mut seen_ids: Set<str>, mut issues: Vec<ValidationIssue>) {
     let .Object { keys, values } = value else {
         issues.push(ValidationIssue {
             code: "invalid_type",
@@ -389,7 +466,7 @@ priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_pa
                 }
             },
             .Some(idx) => {
-                validate_field_value(field, values.get(idx), field_path, mut issues)
+                validate_field_value(field, values.get(idx), field_path, require_part_ids, mut seen_ids, mut issues)
             },
         }
     }
@@ -412,7 +489,238 @@ priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_pa
     }
 }
 
-priv fn validate_field_value(field: Field, value: std.json.Value, path: str, mut issues: Vec<ValidationIssue>) {
+priv fn validate_composition_value(constraints: CompositionConstraints, value: std.json.Value, base_path: str,
+    require_part_ids: bool, mut seen_ids: Set<str>, mut issues: Vec<ValidationIssue>) {
+    let .List { items } = value else {
+        issues.push(ValidationIssue {
+            code: "invalid_type",
+            path: base_path.clone(),
+            message: "expected JSON array of parts",
+        })
+        return
+    }
+    let total = items.len().to_i64()
+    if constraints.min_items is .Some(lo) {
+        if total < lo {
+            issues.push(ValidationIssue {
+                code: "too_few_items",
+                path: base_path.clone(),
+                message: "composition has fewer parts than minimum",
+            })
+        }
+    }
+    if constraints.max_items is .Some(hi) {
+        if total > hi {
+            issues.push(ValidationIssue {
+                code: "too_many_items",
+                path: base_path.clone(),
+                message: "composition exceeds maximum number of parts",
+            })
+        }
+    }
+    let kind_counts: Map<str, i64> = Map.new()
+    for i in 0..items.len() {
+        let item_path = pointer_push(base_path, std.text.show(i))
+        let item = items.get(i)
+        if item is .Null {
+            issues.push(ValidationIssue {
+                code: "null_not_allowed",
+                path: item_path,
+                message: "null part is not allowed",
+            })
+            continue
+        }
+        let .Object { keys, values } = item else {
+            issues.push(ValidationIssue {
+                code: "invalid_type",
+                path: item_path,
+                message: "expected Part JSON object",
+            })
+            continue
+        }
+        let present: Map<str, u64> = Map.new()
+        let duplicates: Vec<str> = []
+        let unknowns: Vec<str> = []
+        let count = std.num.min<u64>(keys.len(), values.len())
+        for j in 0..count {
+            let k = keys.get(j)
+            if present.contains(k) {
+                if !duplicates.contains(k) { duplicates.push(k.clone()) }
+            } else {
+                present.insert(k.clone(), j)
+                if k != "id" && k != "kind" && k != "value" {
+                    unknowns.push(k.clone())
+                }
+            }
+        }
+        let id_path = pointer_push(item_path, "id")
+        match present.lookup("id") {
+            .None => {
+                if require_part_ids {
+                    issues.push(ValidationIssue {
+                        code: "missing_required",
+                        path: id_path,
+                        message: "required part id is missing",
+                    })
+                }
+            },
+            .Some(idx) => {
+                let id_val = values.get(idx)
+                if id_val is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: id_path,
+                        message: "null value is not allowed",
+                    })
+                } else if id_val is .Str { value: pid } {
+                    if !valid_part_id(pid) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_part_id",
+                            path: id_path,
+                            message: "part id must match [A-Za-z0-9_-]{1,64}",
+                        })
+                    } else if !seen_ids.insert(pid.clone()) {
+                        issues.push(ValidationIssue {
+                            code: "duplicate_part_id",
+                            path: id_path,
+                            message: "duplicate part id within revision",
+                        })
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: id_path,
+                        message: "expected string part id",
+                    })
+                }
+            },
+        }
+        let kind_path = pointer_push(item_path, "kind")
+        let matched_kind: Option<u64> = .None
+        match present.lookup("kind") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: kind_path,
+                    message: "required part kind is missing",
+                })
+            },
+            .Some(idx) => {
+                let k_val = values.get(idx)
+                if k_val is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: kind_path,
+                        message: "null value is not allowed",
+                    })
+                } else if k_val is .Str { value: k_str } {
+                    match find_part_kind(constraints.parts, k_str) {
+                        .Some(part_idx) => {
+                            matched_kind = .Some(part_idx)
+                            let prev = kind_counts.lookup(k_str) ?? 0
+                            kind_counts.insert(k_str.clone(), prev + 1)
+                        },
+                        .None => {
+                            issues.push(ValidationIssue {
+                                code: "unknown_part_kind",
+                                path: kind_path,
+                                message: "part kind is not allowed in this composition",
+                            })
+                        },
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: kind_path,
+                        message: "expected string part kind",
+                    })
+                }
+            },
+        }
+        let value_path = pointer_push(item_path, "value")
+        match present.lookup("value") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: value_path,
+                    message: "required part value is missing",
+                })
+            },
+            .Some(idx) => {
+                let v_val = values.get(idx)
+                if v_val is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: value_path,
+                        message: "null value is not allowed",
+                    })
+                } else {
+                    match matched_kind {
+                        .Some(part_idx) => {
+                            validate_record_value(
+                                constraints.parts[part_idx].fields,
+                                v_val,
+                                value_path,
+                                require_part_ids,
+                                mut seen_ids,
+                                mut issues,
+                            )
+                        },
+                        .None => {
+                            if !(v_val is .Object { .. }) {
+                                issues.push(ValidationIssue {
+                                    code: "invalid_type",
+                                    path: value_path,
+                                    message: "expected JSON object",
+                                })
+                            }
+                        },
+                    }
+                }
+            },
+        }
+        duplicates.sort()
+        for dup in duplicates {
+            issues.push(ValidationIssue {
+                code: "duplicate_property",
+                path: pointer_push(item_path, dup),
+                message: "duplicate property in Part JSON object",
+            })
+        }
+        unknowns.sort()
+        for extra in unknowns {
+            issues.push(ValidationIssue {
+                code: "unknown_property",
+                path: pointer_push(item_path, extra),
+                message: "unknown property on Part object",
+            })
+        }
+    }
+    for part in constraints.parts {
+        let count = kind_counts.lookup(part.kind) ?? 0
+        if part.min_count is .Some(lo) {
+            if count < lo {
+                issues.push(ValidationIssue {
+                    code: "part_kind_too_few",
+                    path: base_path.clone(),
+                    message: "composition has fewer '${part.kind}' parts than minimum",
+                })
+            }
+        }
+        if part.max_count is .Some(hi) {
+            if count > hi {
+                issues.push(ValidationIssue {
+                    code: "part_kind_too_many",
+                    path: base_path.clone(),
+                    message: "composition exceeds maximum count for '${part.kind}' parts",
+                })
+            }
+        }
+    }
+}
+
+priv fn validate_field_value(field: Field, value: std.json.Value, path: str,
+    require_part_ids: bool, mut seen_ids: Set<str>, mut issues: Vec<ValidationIssue>) {
     if value is .Null {
         issues.push(ValidationIssue {
             code: "null_not_allowed",
@@ -547,7 +855,10 @@ priv fn validate_field_value(field: Field, value: std.json.Value, path: str, mut
             }
         },
         .Record(nested) => {
-            validate_record_value(nested, value, path, mut issues)
+            validate_record_value(nested, value, path, require_part_ids, mut seen_ids, mut issues)
+        },
+        .Composition(constraints) => {
+            validate_composition_value(constraints, value, path, require_part_ids, mut seen_ids, mut issues)
         },
     }
 }
@@ -623,10 +934,96 @@ priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fail
             .Record(nested) => {
                 validate_field_list(nested, path, depth + 1)?
             },
+            .Composition(c) => {
+                if c.min_items is .Some(lo) {
+                    if lo < 0 {
+                        fail .InvalidBounds { path: path.clone(), reason: "negative min_items" }
+                    }
+                }
+                if c.max_items is .Some(hi) {
+                    if hi < 0 {
+                        fail .InvalidBounds { path: path.clone(), reason: "negative max_items" }
+                    }
+                }
+                if c.min_items is .Some(lo) {
+                    if c.max_items is .Some(hi) {
+                        if lo > hi {
+                            fail .InvalidBounds { path: path.clone(), reason: "min_items exceeds max_items" }
+                        }
+                    }
+                }
+                if c.parts.is_empty() {
+                    fail .EmptyComposition { path: path.clone() }
+                }
+                let seen_kinds: Set<str> = Set.new()
+                let sum_min: i64 = 0
+                let sum_min_overflowed = false
+                let all_have_max = true
+                let sum_max: i64 = 0
+                for part in c.parts {
+                    let part_path = pointer_push(path, part.kind)
+                    if !valid_key(part.kind) {
+                        fail .InvalidPartKind { path: part_path, kind: part.kind.clone() }
+                    }
+                    if !seen_kinds.insert(part.kind.clone()) {
+                        fail .DuplicatePartKind { path: part_path, kind: part.kind.clone() }
+                    }
+                    if !valid_label(part.label) {
+                        fail .InvalidLabel { path: part_path }
+                    }
+                    if !valid_help(part.help) {
+                        fail .InvalidHelp { path: part_path }
+                    }
+                    if part.min_count is .Some(lo) {
+                        if lo < 0 {
+                            fail .InvalidBounds { path: part_path, reason: "negative min_count" }
+                        }
+                        if lo > std.i64.MAX - sum_min {
+                            sum_min_overflowed = true
+                            sum_min = std.i64.MAX
+                        } else {
+                            sum_min += lo
+                        }
+                    }
+                    if part.max_count is .Some(hi) {
+                        if hi < 0 {
+                            fail .InvalidBounds { path: part_path, reason: "negative max_count" }
+                        }
+                        if hi > std.i64.MAX - sum_max {
+                            all_have_max = false
+                        } else {
+                            sum_max += hi
+                        }
+                    } else {
+                        all_have_max = false
+                    }
+                    if part.min_count is .Some(lo) {
+                        if part.max_count is .Some(hi) {
+                            if lo > hi {
+                                fail .InvalidBounds { path: part_path, reason: "min_count exceeds max_count" }
+                            }
+                        }
+                    }
+                    validate_field_list(part.fields, part_path, depth + 1)?
+                }
+                if c.max_items is .Some(max_total) {
+                    if sum_min_overflowed || sum_min > max_total {
+                        fail .InvalidBounds { path: path.clone(), reason: "sum of part min_count exceeds max_items" }
+                    }
+                }
+                if all_have_max {
+                    if c.min_items is .Some(min_total) {
+                        if sum_max < min_total {
+                            fail .InvalidBounds { path: path.clone(), reason: "sum of part max_count is below min_items" }
+                        }
+                    }
+                }
+            },
         }
         if field.default is .Some(default_val) {
             let default_issues: Vec<ValidationIssue> = []
-            validate_field_value(field, default_val, path, mut default_issues)
+            let default_seen: Set<str> = Set.new()
+            validate_field_value(field, default_val, path, false, mut default_seen, mut default_issues)
             if !default_issues.is_empty() {
                 fail .InvalidDefault { path, error: default_issues[0].clone() }
             }
@@ -652,7 +1049,16 @@ pub fn Schema.validate_definition(schema: Schema) fails { RegisterError } {
 
 pub fn Schema.validate_value(schema: Schema, value: std.json.Value) fails { ValidationError } {
     let issues: Vec<ValidationIssue> = []
-    validate_record_value(schema.fields, value, "", mut issues)
+    let seen_ids: Set<str> = Set.new()
+    validate_record_value(schema.fields, value, "", false, mut seen_ids, mut issues)
+    finalize_issues(issues)?
+}
+
+/// Strictly validate a persisted revision value, requiring every Composition Part to carry a valid unique `id`.
+pub fn Schema.validate_persisted_value(schema: Schema, value: std.json.Value) fails { ValidationError } {
+    let issues: Vec<ValidationIssue> = []
+    let seen_ids: Set<str> = Set.new()
+    validate_record_value(schema.fields, value, "", true, mut seen_ids, mut issues)
     finalize_issues(issues)?
 }
 
@@ -668,6 +1074,206 @@ priv fn parse_json_strict(raw: str) -> std.json.Value fails { ValidationError } 
 pub fn Schema.validate_json(schema: Schema, raw: str) fails { ValidationError } {
     let value = parse_json_strict(raw)?
     schema.validate_value(value)?
+}
+
+/// Strictly validate persisted revision JSON, requiring every Composition Part to carry a valid unique `id`.
+pub fn Schema.validate_persisted_json(schema: Schema, raw: str) fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.validate_persisted_value(value)?
+}
+
+priv fn lookup_object_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Object { keys, values } = value else { return .None }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        if keys.get(i) == key {
+            return .Some(values.get(i).clone())
+        }
+    }
+    .None
+}
+
+priv fn count_missing_part_ids_record(fields: Vec<Field>, value: std.json.Value) -> u64 {
+    let total: u64 = 0
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .Record(nested) => {
+                total += count_missing_part_ids_record(nested, fv)
+            },
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    if lookup_object_field(item, "id").is_none() {
+                        total += 1
+                    }
+                    if lookup_object_field(item, "kind") is .Some(std.json.Value.Str { value: k_str }) {
+                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
+                            if lookup_object_field(item, "value") is .Some(v_val) {
+                                total += count_missing_part_ids_record(c.parts[part_idx].fields, v_val)
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    total
+}
+
+priv fn write_normalized_field(mut w: std.json.Writer, field: Field, value: std.json.Value,
+    fresh_ids: Vec<str>, mut cursor: u64) {
+    match field.kind {
+        .Record(nested) => {
+            write_normalized_record(mut w, nested, value, fresh_ids, mut cursor)
+        },
+        .Composition(c) => {
+            let .List { items } = value else {
+                write_canonical_value(mut w, value)
+                return
+            }
+            w.begin_array()
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let pid = match lookup_object_field(item, "id") {
+                    .Some(std.json.Value.Str { value: existing }) => existing,
+                    _ => {
+                        let generated = fresh_ids[cursor].clone()
+                        cursor += 1
+                        generated
+                    },
+                }
+                let k_str = match lookup_object_field(item, "kind") {
+                    .Some(std.json.Value.Str { value: ks }) => ks,
+                    _ => "",
+                }
+                w.begin_object()
+                w.field_str("id", pid)
+                w.field_str("kind", k_str)
+                w.key("value")
+                match (find_part_kind(c.parts, k_str), lookup_object_field(item, "value")) {
+                    (.Some(part_idx), .Some(v_val)) => {
+                        write_normalized_record(mut w, c.parts[part_idx].fields, v_val, fresh_ids, mut cursor)
+                    },
+                    (_, .Some(v_val)) => {
+                        write_canonical_value(mut w, v_val)
+                    },
+                    _ => {
+                        w.begin_object()
+                        w.end_object()
+                    },
+                }
+                w.end_object()
+            }
+            w.end_array()
+        },
+        _ => write_canonical_value(mut w, value),
+    }
+}
+
+priv fn write_normalized_record(mut w: std.json.Writer, fields: Vec<Field>, value: std.json.Value,
+    fresh_ids: Vec<str>, mut cursor: u64) {
+    w.begin_object()
+    for field in fields {
+        if lookup_object_field(value, field.key) is .Some(fv) {
+            w.key(field.key)
+            write_normalized_field(mut w, field, fv, fresh_ids, mut cursor)
+        }
+    }
+    w.end_object()
+}
+
+priv fn generate_random_part_ids(needed: u64, mut seen_ids: Set<str>) -> Vec<str>
+    needs { std.sys.Random } fails { ValidationError } {
+    let out: Vec<str> = []
+    for _ in 0..needed {
+        let chosen: Option<str> = .None
+        for _ in 0..MAX_PART_ID_ATTEMPTS {
+            let uuid = std.Uuid.v4() catch {
+                std.os.Errno { .. } => fail single_error("id_generation_failed", "", "failed to generate opaque part id"),
+            }
+            let cand = uuid.text()
+            if valid_part_id(cand) && seen_ids.insert(cand.clone()) {
+                chosen = .Some(cand)
+                break
+            }
+        }
+        let .Some(id) = chosen else {
+            fail single_error("id_generation_failed", "", "could not generate unique opaque part id")
+        }
+        out.push(id)
+    }
+    out
+}
+
+priv fn generate_deterministic_part_ids(needed: u64, mut seen_ids: Set<str>, mut gen: PartIdGenerator) -> Vec<str>
+    fails { ValidationError } {
+    let out: Vec<str> = []
+    for _ in 0..needed {
+        let chosen: Option<str> = .None
+        for _ in 0..MAX_PART_ID_ATTEMPTS {
+            let cand = gen.next_id()?
+            if seen_ids.insert(cand.clone()) {
+                chosen = .Some(cand)
+                break
+            }
+        }
+        let .Some(id) = chosen else {
+            fail single_error("id_generation_failed", "", "could not generate unique deterministic part id")
+        }
+        out.push(id)
+    }
+    out
+}
+
+/// Validate `value`, generate OS-random opaque IDs for Parts omitting `id`, preserve caller-supplied valid IDs,
+/// and return normalized compact JSON.
+pub fn Schema.normalize_value(schema: Schema, value: std.json.Value) -> str
+    needs { std.sys.Random } fails { ValidationError } {
+    let issues: Vec<ValidationIssue> = []
+    let seen_ids: Set<str> = Set.new()
+    validate_record_value(schema.fields, value, "", false, mut seen_ids, mut issues)
+    finalize_issues(issues)?
+    let needed = count_missing_part_ids_record(schema.fields, value)
+    let fresh_ids = generate_random_part_ids(needed, mut seen_ids)?
+    let w = std.json.Writer.new()
+    let cursor: u64 = 0
+    write_normalized_record(mut w, schema.fields, value, fresh_ids, mut cursor)
+    w.finish()
+}
+
+/// Validate raw JSON, generate OS-random opaque IDs for Parts omitting `id`, preserve caller-supplied valid IDs,
+/// and return normalized compact JSON.
+pub fn Schema.normalize_json(schema: Schema, raw: str) -> str
+    needs { std.sys.Random } fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.normalize_value(value)?
+}
+
+/// Validate `value`, generate deterministic IDs via `gen` for Parts omitting `id`, preserve caller-supplied valid IDs,
+/// and return normalized compact JSON.
+pub fn Schema.normalize_value_with(schema: Schema, value: std.json.Value, mut gen: PartIdGenerator) -> str
+    fails { ValidationError } {
+    let issues: Vec<ValidationIssue> = []
+    let seen_ids: Set<str> = Set.new()
+    validate_record_value(schema.fields, value, "", false, mut seen_ids, mut issues)
+    finalize_issues(issues)?
+    let needed = count_missing_part_ids_record(schema.fields, value)
+    let fresh_ids = generate_deterministic_part_ids(needed, mut seen_ids, mut gen)?
+    let w = std.json.Writer.new()
+    let cursor: u64 = 0
+    write_normalized_record(mut w, schema.fields, value, fresh_ids, mut cursor)
+    w.finish()
+}
+
+/// Validate raw JSON, generate deterministic IDs via `gen` for Parts omitting `id`, preserve caller-supplied valid IDs,
+/// and return normalized compact JSON.
+pub fn Schema.normalize_json_with(schema: Schema, raw: str, mut gen: PartIdGenerator) -> str
+    fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.normalize_value_with(value, mut gen)?
 }
 
 // Canonical JSON serialization:
@@ -718,6 +1324,20 @@ priv fn write_canonical_value(mut w: std.json.Writer, value: std.json.Value) {
     }
 }
 
+priv fn write_part_kind(mut w: std.json.Writer, part: PartKind) {
+    w.begin_object()
+    w.key("fields")
+    w.begin_array()
+    for child in part.fields { write_field(mut w, child) }
+    w.end_array()
+    w.field_str("help", part.help)
+    w.field_str("kind", part.kind)
+    w.field_str("label", part.label)
+    if part.max_count is .Some(hi) { w.field_i64("max_count", hi) }
+    if part.min_count is .Some(lo) { w.field_i64("min_count", lo) }
+    w.end_object()
+}
+
 priv fn write_field(mut w: std.json.Writer, field: Field) {
     w.begin_object()
     w.key("constraints")
@@ -743,6 +1363,14 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
             w.key("fields")
             w.begin_array()
             for child in nested { write_field(mut w, child) }
+            w.end_array()
+        },
+        .Composition(c) => {
+            if c.max_items is .Some(hi) { w.field_i64("max_items", hi) }
+            if c.min_items is .Some(lo) { w.field_i64("min_items", lo) }
+            w.key("parts")
+            w.begin_array()
+            for part in c.parts { write_part_kind(mut w, part) }
             w.end_array()
         },
     }
@@ -931,6 +1559,56 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
             nested.push(parse_field_json(items.get(i), pointer_push(f_path, std.text.show(i)), depth + 1)?)
         }
         .Record(nested)
+    } else if kind_str == "composition" {
+        reject_extra_keys(c_obj, ["max_items", "min_items", "parts"], c_path)?
+        let min_items = opt_i64(c_obj, "min_items", c_path)?
+        let max_items = opt_i64(c_obj, "max_items", c_path)?
+        let p_path = pointer_push(c_path, "parts")
+        let .Some(p_val) = c_obj.lookup("parts") else {
+            fail single_error("missing_required", p_path, "required composition parts array is missing")
+        }
+        let .List { items } = p_val else {
+            fail single_error("invalid_type", p_path, "expected array of part definitions")
+        }
+        let parts: Vec<PartKind> = []
+        for i in 0..items.len() {
+            let item_path = pointer_push(p_path, std.text.show(i))
+            let p_obj = object_map(items.get(i), item_path)?
+            reject_extra_keys(p_obj, ["fields", "help", "kind", "label", "max_count", "min_count"], item_path)?
+            let part_kind = req_str(p_obj, "kind", item_path)?
+            let part_label = req_str(p_obj, "label", item_path)?
+            let part_help = match p_obj.lookup("help") {
+                .None => "",
+                .Some(v) => {
+                    let .Str { value: s } = v else {
+                        fail single_error("invalid_type", pointer_push(item_path, "help"), "expected string")
+                    }
+                    s
+                },
+            }
+            let min_count = opt_i64(p_obj, "min_count", item_path)?
+            let max_count = opt_i64(p_obj, "max_count", item_path)?
+            let pf_path = pointer_push(item_path, "fields")
+            let .Some(pf_val) = p_obj.lookup("fields") else {
+                fail single_error("missing_required", pf_path, "required part fields array is missing")
+            }
+            let .List { items: pf_items } = pf_val else {
+                fail single_error("invalid_type", pf_path, "expected array of fields")
+            }
+            let part_fields: Vec<Field> = []
+            for j in 0..pf_items.len() {
+                part_fields.push(parse_field_json(pf_items.get(j), pointer_push(pf_path, std.text.show(j)), depth + 1)?)
+            }
+            parts.push(PartKind {
+                kind: part_kind,
+                label: part_label,
+                help: part_help,
+                min_count,
+                max_count,
+                fields: part_fields,
+            })
+        }
+        .Composition(CompositionConstraints { min_items, max_items, parts })
     } else {
         fail single_error("invalid_enum_value", pointer_push(path, "kind"), "unknown field kind")
     }
@@ -1056,6 +1734,36 @@ pub fn Registry.validate_json(reg: Registry, type_key: str, version: i64, raw: s
         fail single_error("unknown_schema", "", "content type or schema version is not registered")
     }
     schema.validate_json(raw)?
+}
+
+pub fn Registry.validate_persisted_value(reg: Registry, type_key: str, version: i64, value: std.json.Value) fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.validate_persisted_value(value)?
+}
+
+pub fn Registry.validate_persisted_json(reg: Registry, type_key: str, version: i64, raw: str) fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.validate_persisted_json(raw)?
+}
+
+pub fn Registry.normalize_json(reg: Registry, type_key: str, version: i64, raw: str) -> str
+    needs { std.sys.Random } fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.normalize_json(raw)?
+}
+
+pub fn Registry.normalize_json_with(reg: Registry, type_key: str, version: i64, raw: str, mut gen: PartIdGenerator) -> str
+    fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.normalize_json_with(raw, mut gen)?
 }
 
 /// Emit a deterministic, canonically ordered JSON description of all registered schemas.
@@ -1197,6 +1905,98 @@ pub fn article_v1() -> Schema {
                         kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
                     },
                 ]),
+            },
+        ],
+    }
+}
+
+/// Sample `page` schema definition (v1) demonstrating an ordered `composition` of typed Parts.
+pub fn page_v1() -> Schema {
+    Schema {
+        type_key: "page",
+        version: 1,
+        label: "Page",
+        help: "Editorial page composed of ordered typed Parts.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Page title shown to readers.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Ordered sequence of content Parts.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(1),
+                    max_items: .Some(20),
+                    parts: [
+                        PartKind {
+                            kind: "heading",
+                            label: "Heading",
+                            help: "Section heading.",
+                            min_count: .Some(1),
+                            max_count: .Some(3),
+                            fields: [
+                                Field {
+                                    key: "level",
+                                    label: "Level",
+                                    help: "Heading level from 2 to 4.",
+                                    required: true,
+                                    default: default_integer(2),
+                                    kind: .Integer(IntegerConstraints { min: .Some(2), max: .Some(4) }),
+                                },
+                                Field {
+                                    key: "text",
+                                    label: "Text",
+                                    help: "Heading text.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+                                },
+                            ],
+                        },
+                        PartKind {
+                            kind: "paragraph",
+                            label: "Paragraph",
+                            help: "Body copy paragraph.",
+                            fields: [
+                                Field {
+                                    key: "text",
+                                    label: "Text",
+                                    help: "Paragraph body text.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
+                                },
+                            ],
+                        },
+                        PartKind {
+                            kind: "callout",
+                            label: "Callout",
+                            help: "Highlighted editorial callout.",
+                            max_count: .Some(2),
+                            fields: [
+                                Field {
+                                    key: "tone",
+                                    label: "Tone",
+                                    help: "Visual emphasis level.",
+                                    required: true,
+                                    default: default_text("info"),
+                                    kind: .Enum(EnumConstraints { values: ["info", "warning"] }),
+                                },
+                                Field {
+                                    key: "text",
+                                    label: "Text",
+                                    help: "Callout message.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(500), format: .Plain }),
+                                },
+                            ],
+                        },
+                    ],
+                }),
             },
         ],
     }

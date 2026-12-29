@@ -46,6 +46,7 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 | `boolean` | none | Accepts JSON `true` or `false` only. |
 | `enum` | `values` | Non-empty list of unique, non-empty string values without ASCII control characters. |
 | `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_RECORD_DEPTH = 8` (top-level Entry fields are depth `0`; each nested `record` increments depth by `1`). |
+| `composition` | `min_items`, `max_items`, `parts` (per-kind `kind`, `label`, `help`, `min_count`, `max_count`, `fields`) | Ordered JSON array of typed Part objects shaped strictly as `{"id":"<opaque-id>","kind":"<part-kind>","value":{...}}`. See [Ordered Compositions of typed Parts](composition.md) for the wire format, Part ID lifecycle, and fixtures. |
 
 ### Registration rejections
 
@@ -56,8 +57,9 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 - Duplicate field keys within the top-level schema or any nested `record` (`duplicate_field_key`).
 - Impossible bounds: negative `min_length`/`max_length`, `min_length > max_length`, `max_length == 0` with `slug`/`url` format, or integer `min > max` (`invalid_bounds`).
 - Empty `enum` value lists (`empty_enum`), duplicate enum values (`duplicate_enum_value`), or blank/control enum options (`invalid_enum_value`).
-- Nested `record` depth exceeding `MAX_RECORD_DEPTH` (`max_depth_exceeded`).
-- Any `default` value that fails its own field's kind or constraints, including `null` defaults or invalid nested records (`invalid_default`).
+- Empty `composition` `parts` lists (`empty_composition`), invalid Part `kind` keys (`invalid_part_kind`), duplicate Part `kind` keys (`duplicate_part_kind`), or impossible total/per-kind count bounds (`min_items > max_items`, `min_count > max_count`, `sum(min_count) > max_items`, or all-bounded `sum(max_count) < min_items`).
+- Nested `record` or `composition` Part field depth exceeding `MAX_RECORD_DEPTH` (`max_depth_exceeded`).
+- Any `default` value that fails its own field's kind or constraints, including `null` defaults, unknown Part kinds, bad Part IDs, or invalid nested records (`invalid_default`).
 
 ## Canonical schema JSON description
 
@@ -120,6 +122,14 @@ Paths follow RFC 6901 JSON Pointer syntax (`""` for the root document,
 | `invalid_format` | Text does not satisfy `slug` or `url` rules |
 | `out_of_range` | Integer is outside `[min, max]` or signed 64-bit bounds |
 | `invalid_enum_value` | String is not in the enum's allowed `values` |
+| `unknown_part_kind` | Composition Part `kind` is not declared in the field's `parts` |
+| `invalid_part_id` | Composition Part `id` does not match `[A-Za-z0-9_-]{1,64}` |
+| `duplicate_part_id` | Composition Part `id` appears more than once in the same revision |
+| `too_few_items` | Composition has fewer Parts than `min_items` |
+| `too_many_items` | Composition exceeds `max_items` Parts |
+| `part_kind_too_few` | Composition has fewer Parts of a declared kind than `min_count` |
+| `part_kind_too_many` | Composition exceeds `max_count` Parts for a declared kind |
+| `id_generation_failed` | Part ID generator could not produce a fresh unique ID |
 
 ## Persistence and migration 8
 
@@ -136,7 +146,7 @@ the SQLite transaction before appending a revision or writing audit/outbox rows,
 any rejected write leaves the prior revision, Entry version, and all SQLite
 tables unchanged.
 
-## Sample `article` v1 schema
+## Sample schemas
 
 `sanguine.schema.article_v1()` (included in `sanguine.schema.sample_registry()`)
 defines a version 1 `article` schema with `title`, optional `summary`, optional
@@ -146,6 +156,11 @@ defines a version 1 `article` schema with `title`, optional `summary`, optional
 `author` `record` (`name`, optional `bio`, optional `website` URL). See
 [`src/examples/schema.blood`](../src/examples/schema.blood) for a complete
 round-trip example.
+
+`sanguine.schema.page_v1()` defines a version 1 `page` schema with a required
+`body` `composition` field (`heading`, `paragraph`, and `callout` Parts with
+total and per-kind count limits). See [Ordered Compositions of typed Parts](composition.md)
+and [`src/examples/composition.blood`](../src/examples/composition.blood).
 
 ## Verification
 

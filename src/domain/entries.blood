@@ -133,39 +133,88 @@ pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft:
     }?
 }
 
-/// Create a Space and its sole root Entry after validating `draft.content` against the schema registry.
+/// Create a Space and its sole root Entry after validating and normalizing `draft.content`
+/// against the schema registry (generating OS-random opaque IDs for Composition Parts omitting `id`).
 pub fn create_space_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     locale: str, type_key: str, draft: Draft, request_id: str = "") -> Entry
-    needs { sanguine.storage.SQLite, std.sys.Clock }
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
-    registry.validate_json(type_key, draft.schema_version, draft.content)?
-    create_space(mut db, locale, type_key, draft, request_id)?
+    let content = registry.normalize_json(type_key, draft.schema_version, draft.content)?
+    let normalized = Draft { content, ..draft.clone() }
+    create_space(mut db, locale, type_key, normalized, request_id)?
 }
 
-/// Append a child Entry after validating `draft.content` against the schema registry.
+/// Create a Space and its sole root Entry with a deterministic Part ID generator.
+pub fn create_space_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    locale: str, type_key: str, draft: Draft, mut gen: sanguine.schema.PartIdGenerator,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let content = registry.normalize_json_with(type_key, draft.schema_version, draft.content, mut gen)?
+    let normalized = Draft { content, ..draft.clone() }
+    create_space(mut db, locale, type_key, normalized, request_id)?
+}
+
+/// Append a child Entry after validating and normalizing `draft.content` against the schema registry
+/// (generating OS-random opaque IDs for Composition Parts omitting `id`).
 pub fn create_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     parent: Key, locale: str, type_key: str, draft: Draft, request_id: str = "") -> Entry
-    needs { sanguine.storage.SQLite, std.sys.Clock }
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
-    registry.validate_json(type_key, draft.schema_version, draft.content)?
-    create(mut db, parent, locale, type_key, draft, request_id)?
+    let content = registry.normalize_json(type_key, draft.schema_version, draft.content)?
+    let normalized = Draft { content, ..draft.clone() }
+    create(mut db, parent, locale, type_key, normalized, request_id)?
 }
 
-/// Save a new immutable draft revision after validating `draft.content` against the Entry's registered schema.
+/// Append a child Entry with a deterministic Part ID generator.
+pub fn create_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    parent: Key, locale: str, type_key: str, draft: Draft, mut gen: sanguine.schema.PartIdGenerator,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let content = registry.normalize_json_with(type_key, draft.schema_version, draft.content, mut gen)?
+    let normalized = Draft { content, ..draft.clone() }
+    create(mut db, parent, locale, type_key, normalized, request_id)?
+}
+
+/// Save a new immutable draft revision after validating and normalizing `draft.content`
+/// against the Entry's registered schema (generating OS-random opaque IDs for new Parts omitting `id`).
 pub fn save_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     key: Key, expected: i64, draft: Draft, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.version != expected { fail Error.Conflict }
+        let content = registry.normalize_json(current.type_key, draft.schema_version, draft.content)?
+        let normalized = Draft { content, ..draft.clone() }
+        validate(normalized, current.parent_id.is_none())?
+        let id = new_id(mut tx)?
+        append_revision(mut tx, key, id, current.type_key, normalized)?
+        advance_draft(mut tx, current, id, normalized.slug)?
+        let saved = read(mut tx, key)?
+        record(mut tx, saved, "entry.save", normalized.author_id, request_id, .None)?
+        saved
+    }?
+}
+
+/// Save a new immutable draft revision with a deterministic Part ID generator.
+pub fn save_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, expected: i64, draft: Draft, mut gen: sanguine.schema.PartIdGenerator,
+    request_id: str = "") -> Entry
     needs { sanguine.storage.SQLite, std.sys.Clock }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
         if current.version != expected { fail Error.Conflict }
-        registry.validate_json(current.type_key, draft.schema_version, draft.content)?
-        validate(draft, current.parent_id.is_none())?
+        let content = registry.normalize_json_with(current.type_key, draft.schema_version, draft.content, mut gen)?
+        let normalized = Draft { content, ..draft.clone() }
+        validate(normalized, current.parent_id.is_none())?
         let id = new_id(mut tx)?
-        append_revision(mut tx, key, id, current.type_key, draft)?
-        advance_draft(mut tx, current, id, draft.slug)?
+        append_revision(mut tx, key, id, current.type_key, normalized)?
+        advance_draft(mut tx, current, id, normalized.slug)?
         let saved = read(mut tx, key)?
-        record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?
+        record(mut tx, saved, "entry.save", normalized.author_id, request_id, .None)?
         saved
     }?
 }

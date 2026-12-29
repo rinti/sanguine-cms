@@ -3,7 +3,7 @@ namespace sanguine.example.schema
 /// Run with blood run sanguine.example.schema.main. Uses an isolated in-memory store.
 pub fn main() needs { std.sys.Stdio }
     fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error, sanguine.schema.RegisterError, sanguine.schema.ValidationError } {
-    provide { sanguine.storage.SQLite, std.sys.Clock.Test } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
         let registry = sanguine.schema.sample_registry()?
         let catalog_json = registry.to_json()
         let reloaded = sanguine.schema.Registry.from_json(catalog_json)?
@@ -50,6 +50,7 @@ pub fn main() needs { std.sys.Stdio }
             },
         )?
         let rev = sanguine.entries.revision(mut db, updated.key, updated.draft_id)?
+        reloaded.validate_json(rev.type_key, rev.snapshot.schema_version, rev.snapshot.content)?
         std.sys.Stdio.write_out(
             "registered=${listed.len()} article_versions=${article_versions.len()}\nschemas $catalog_json\nrevision ${rev.type_key}@v${rev.snapshot.schema_version} ${rev.snapshot.content}\n",
         )?

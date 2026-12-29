@@ -1,0 +1,61 @@
+namespace sanguine.example.composition
+
+/// Run with blood run sanguine.example.composition.main. Uses an isolated in-memory store.
+pub fn main() needs { std.sys.Stdio }
+    fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error, sanguine.schema.RegisterError, sanguine.schema.ValidationError } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let registry = sanguine.schema.Registry.new()
+        registry.register(sanguine.schema.index_v1())?
+        registry.register(sanguine.schema.page_v1())?
+
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let home = sanguine.entries.create_space_typed(
+            mut db,
+            registry,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "", author_id: "editor", created_ms: 1700000000000,
+                schema_version: 1, content: r#"{"title":"Editorial"}"#,
+            },
+        )?
+
+        let gen = sanguine.schema.PartIdGenerator.sequential("part_")
+        let page = sanguine.entries.create_typed_with(
+            mut db,
+            registry,
+            home.key,
+            "en",
+            "page",
+            sanguine.entries.Draft {
+                slug: "welcome", author_id: "editor", created_ms: 1700000000001,
+                schema_version: 1,
+                content: r#"{"title":"Welcome","body":[{"kind":"heading","value":{"level":2,"text":"Overview"}},{"id":"para_intro","kind":"paragraph","value":{"text":"Ordered typed Parts."}},{"kind":"heading","value":{"level":3,"text":"Next Steps"}}]}"#,
+            },
+            mut gen,
+        )?
+
+        let updated = sanguine.entries.save_typed_with(
+            mut db,
+            registry,
+            page.key,
+            page.version,
+            sanguine.entries.Draft {
+                slug: "welcome", author_id: "editor", created_ms: 1700000000002,
+                schema_version: 1,
+                content: r#"{"title":"Welcome","body":[{"id":"part_2","kind":"heading","value":{"level":3,"text":"Next Steps"}},{"id":"part_1","kind":"heading","value":{"level":2,"text":"Updated Overview"}},{"kind":"callout","value":{"tone":"info","text":"IDs stay stable across edits and reorders."}}]}"#,
+            },
+            mut gen,
+        )?
+
+        let rev1 = sanguine.entries.revision(mut db, page.key, page.draft_id)?
+        let rev2 = sanguine.entries.revision(mut db, updated.key, updated.draft_id)?
+        registry.validate_persisted_json(rev1.type_key, rev1.snapshot.schema_version, rev1.snapshot.content)?
+        registry.validate_persisted_json(rev2.type_key, rev2.snapshot.schema_version, rev2.snapshot.content)?
+        std.sys.Stdio.write_out(
+            "schema ${sanguine.schema.page_v1().to_json()}\nrev1 ${rev1.snapshot.content}\nrev2 ${rev2.snapshot.content}\n",
+        )?
+    }
+}

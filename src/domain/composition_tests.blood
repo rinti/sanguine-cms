@@ -1,0 +1,634 @@
+namespace sanguine.schema
+
+priv fn comp_draft(slug: str, version: i64, content: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft {
+        slug: slug.clone(),
+        author_id: "editor",
+        created_ms: 1700000000100,
+        schema_version: version,
+        content: content.clone(),
+    }
+}
+
+priv fn comp_table_counts(mut db: sanguine.storage.Connection) -> (i64, i64, i64, i64)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let entries_rows = db.query("SELECT count(*) FROM entries", [])?
+    let rev_rows = db.query("SELECT count(*) FROM revisions", [])?
+    let audit_rows = db.query("SELECT count(*) FROM audit_events", [])?
+    let outbox_rows = db.query("SELECT count(*) FROM outbox", [])?
+    let .Integer(e) = entries_rows[0][0] else { fail .InvalidValue }
+    let .Integer(r) = rev_rows[0][0] else { fail .InvalidValue }
+    let .Integer(a) = audit_rows[0][0] else { fail .InvalidValue }
+    let .Integer(o) = outbox_rows[0][0] else { fail .InvalidValue }
+    (e, r, a, o)
+}
+
+priv fn extract_part_ids(raw: str, field_key: str) -> Vec<str> fails { std.json.Bad } {
+    let val = std.json.Value.parse(raw)?
+    let out: Vec<str> = []
+    let .Some(std.json.Value.List { items }) = lookup_object_field(val, field_key) else { return out }
+    for i in 0..items.len() {
+        if lookup_object_field(items.get(i), "id") is .Some(std.json.Value.Str { value: pid }) {
+            out.push(pid)
+        }
+    }
+    out
+}
+
+test "composition schema metadata round-trips canonically and enforces registration constraints" {
+    let reg = Registry.new()
+    reg.register(page_v1())?
+    reg.register(index_v1())?
+
+    let json = reg.to_json()
+    let reloaded = Registry.from_json(json)?
+    assert reloaded == reg
+    assert reloaded.to_json() == json
+
+    let page_json = page_v1().to_json()
+    let parsed_page = Schema.from_json(page_json)?
+    assert parsed_page == page_v1()
+    assert parsed_page.to_json() == page_json
+
+    // Canonical metadata includes total min_items/max_items and per-kind min_count/max_count in ASCII key order.
+    assert page_json.contains(r#""constraints":{"max_items":20,"min_items":1,"parts":["#)
+    assert page_json.contains(r#""help":"Section heading.","kind":"heading","label":"Heading","max_count":3,"min_count":1}"#)
+    assert page_json.contains(r#""help":"Body copy paragraph.","kind":"paragraph","label":"Paragraph"}"#)
+    assert page_json.contains(r#""help":"Highlighted editorial callout.","kind":"callout","label":"Callout","max_count":2}"#)
+
+    // Empty parts list is rejected.
+    let empty_parts = Schema {
+        type_key: "empty_comp",
+        version: 1,
+        label: "Empty",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                kind: .Composition(CompositionConstraints { parts: [] }),
+            },
+        ],
+    }
+    assert (try reg.register(empty_parts)) is .Err(.EmptyComposition { path: "/body" })
+
+    // Invalid Part kind keys are rejected.
+    for bad_kind in ["", "Heading", "my part", "a/b", "a.b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        let s = Schema {
+            type_key: "bad_kind",
+            version: 1,
+            label: "Bad Kind",
+            fields: [
+                Field {
+                    key: "body",
+                    label: "Body",
+                    kind: .Composition(CompositionConstraints {
+                        parts: [PartKind { kind: bad_kind.clone(), label: "Part", fields: [] }],
+                    }),
+                },
+            ],
+        }
+        assert (try reg.register(s)) is .Err(.InvalidPartKind { .. })
+    }
+
+    // Duplicate Part kind keys within the same Composition are rejected.
+    let dup_kind = Schema {
+        type_key: "dup_kind",
+        version: 1,
+        label: "Dup Kind",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                kind: .Composition(CompositionConstraints {
+                    parts: [
+                        PartKind { kind: "heading", label: "Heading 1", fields: [] },
+                        PartKind { kind: "heading", label: "Heading 2", fields: [] },
+                    ],
+                }),
+            },
+        ],
+    }
+    assert (try reg.register(dup_kind)) is .Err(.DuplicatePartKind { path: "/body/heading", kind: "heading" })
+
+    // Duplicate field keys inside a Part record are rejected.
+    let dup_part_field = Schema {
+        type_key: "dup_pf",
+        version: 1,
+        label: "Dup Part Field",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                kind: .Composition(CompositionConstraints {
+                    parts: [
+                        PartKind {
+                            kind: "heading",
+                            label: "Heading",
+                            fields: [
+                                Field { key: "text", label: "Text", kind: .Text(TextConstraints {}) },
+                                Field { key: "text", label: "Text 2", kind: .Text(TextConstraints {}) },
+                            ],
+                        },
+                    ],
+                }),
+            },
+        ],
+    }
+    assert (try reg.register(dup_part_field)) is .Err(.DuplicateFieldKey { path: "/body/heading/text" })
+
+    // Impossible total and per-kind bounds are rejected at registration.
+    let impossible_bounds: Vec<CompositionConstraints> = [
+        CompositionConstraints {
+            min_items: .Some(-1),
+            parts: [PartKind { kind: "p", label: "P", fields: [] }],
+        },
+        CompositionConstraints {
+            max_items: .Some(-2),
+            parts: [PartKind { kind: "p", label: "P", fields: [] }],
+        },
+        CompositionConstraints {
+            min_items: .Some(5),
+            max_items: .Some(3),
+            parts: [PartKind { kind: "p", label: "P", fields: [] }],
+        },
+        CompositionConstraints {
+            parts: [PartKind { kind: "p", label: "P", min_count: .Some(-1), fields: [] }],
+        },
+        CompositionConstraints {
+            parts: [PartKind { kind: "p", label: "P", max_count: .Some(-1), fields: [] }],
+        },
+        CompositionConstraints {
+            parts: [PartKind { kind: "p", label: "P", min_count: .Some(3), max_count: .Some(2), fields: [] }],
+        },
+        CompositionConstraints {
+            max_items: .Some(3),
+            parts: [
+                PartKind { kind: "a", label: "A", min_count: .Some(2), fields: [] },
+                PartKind { kind: "b", label: "B", min_count: .Some(2), fields: [] },
+            ],
+        },
+        CompositionConstraints {
+            max_items: .Some(std.i64.MAX),
+            parts: [
+                PartKind { kind: "a", label: "A", min_count: .Some(std.i64.MAX), fields: [] },
+                PartKind { kind: "b", label: "B", min_count: .Some(1), fields: [] },
+            ],
+        },
+        CompositionConstraints {
+            min_items: .Some(5),
+            parts: [
+                PartKind { kind: "a", label: "A", max_count: .Some(2), fields: [] },
+                PartKind { kind: "b", label: "B", max_count: .Some(2), fields: [] },
+            ],
+        },
+    ]
+    for c in impossible_bounds {
+        let s = Schema {
+            type_key: "bad_bounds",
+            version: 1,
+            label: "Bad Bounds",
+            fields: [Field { key: "body", label: "Body", kind: .Composition(c.clone()) }],
+        }
+        assert (try reg.register(s)) is .Err(.InvalidBounds { .. })
+    }
+
+    // Satisfiable when one part has unbounded max_count even if another part has max_count < min_items.
+    let satisfiable = Schema {
+        type_key: "satisfiable_comp",
+        version: 1,
+        label: "Satisfiable",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(5),
+                    parts: [
+                        PartKind { kind: "heading", label: "Heading", max_count: .Some(1), fields: [] },
+                        PartKind { kind: "paragraph", label: "Paragraph", fields: [] },
+                    ],
+                }),
+            },
+        ],
+    }
+    reg.register(satisfiable)?
+
+    // Default referencing an unknown Part kind or duplicate/bad Part ID fails registration.
+    let bad_default_unknown_kind = Schema {
+        type_key: "bad_def_kind",
+        version: 1,
+        label: "Bad Default Kind",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                default: .Some(std.json.Value.parse(r#"[{"kind":"unknown_block","value":{}}]"#)?),
+                kind: .Composition(CompositionConstraints {
+                    parts: [PartKind { kind: "heading", label: "Heading", fields: [] }],
+                }),
+            },
+        ],
+    }
+    let def_err = try reg.register(bad_default_unknown_kind)
+    let .Err(.InvalidDefault { path, error }) = def_err else { assert false; return }
+    assert path == "/body"
+    assert error.code == "unknown_part_kind"
+    assert error.path == "/body/0/kind"
+
+    let bad_default_dup_id = Schema {
+        type_key: "bad_def_dup",
+        version: 1,
+        label: "Bad Default Dup",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                default: .Some(std.json.Value.parse(r#"[{"id":"same","kind":"heading","value":{}},{"id":"same","kind":"heading","value":{}}]"#)?),
+                kind: .Composition(CompositionConstraints {
+                    parts: [PartKind { kind: "heading", label: "Heading", fields: [] }],
+                }),
+            },
+        ],
+    }
+    let dup_def_err = try reg.register(bad_default_dup_id)
+    let .Err(.InvalidDefault { error: dup_issue, .. }) = dup_def_err else { assert false; return }
+    assert dup_issue.code == "duplicate_part_id"
+    assert dup_issue.path == "/body/1/id"
+}
+
+test "composition SQLite lifecycle: save, reload, edit, reorder, remove, add without ID, stable IDs, immutable revisions" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("composition.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(page_v1())?
+        let reloaded_reg = Registry.from_json(reg.to_json())?
+
+        // Exact input fixture (unsorted keys, omitted IDs on first & third parts, caller-supplied ID on second part).
+        let input_rev1 = """
+        {
+          "body": [
+            { "value": { "text": "Introduction", "level": 2 }, "kind": "heading" },
+            { "id": "para_intro-01", "kind": "paragraph", "value": { "text": "Sanguine stores ordered typed Parts." } },
+            { "kind": "heading", "value": { "level": 3, "text": "Details" } }
+          ],
+          "title": "Composition Guide"
+        }
+        """
+        let expected_rev1 = r#"{"title":"Composition Guide","body":[{"id":"part_1","kind":"heading","value":{"level":2,"text":"Introduction"}},{"id":"para_intro-01","kind":"paragraph","value":{"text":"Sanguine stores ordered typed Parts."}},{"id":"part_2","kind":"heading","value":{"level":3,"text":"Details"}}]}"#
+
+        let (entry_v1, entry_v2, expected_rev2) = {
+            let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            let home = sanguine.entries.create_space_typed(
+                mut db, reloaded_reg, "en", "index", comp_draft("", 1, r#"{"title":"Home"}"#),
+            )?
+            let gen1 = PartIdGenerator.sequential("part_")
+            let e1 = sanguine.entries.create_typed_with(
+                mut db, reloaded_reg, home.key, "en", "page", comp_draft("guide", 1, input_rev1), mut gen1,
+            )?
+
+            // Reload rev1 from SQLite and verify exact normalized fixture match.
+            let loaded1 = sanguine.entries.revision(mut db, e1.key, e1.draft_id)?
+            assert loaded1.type_key == "page"
+            assert loaded1.snapshot.schema_version == 1
+            assert loaded1.snapshot.content == expected_rev1
+            reloaded_reg.validate_persisted_json(loaded1.type_key, loaded1.snapshot.schema_version, loaded1.snapshot.content)?
+
+            // Revision 2:
+            // - reorder heading part_2 before heading part_1 (preserving both IDs)
+            // - edit part_1's text value
+            // - remove paragraph para_intro-01
+            // - add a new callout Part without an ID
+            // Use a fresh sequential generator starting at part_1 to prove it skips already-present part_1 and part_2!
+            let input_rev2 = """
+            {
+              "title": "Composition Guide",
+              "body": [
+                { "id": "part_2", "kind": "heading", "value": { "level": 3, "text": "Details" } },
+                { "id": "part_1", "kind": "heading", "value": { "level": 2, "text": "Updated Introduction" } },
+                { "kind": "callout", "value": { "tone": "info", "text": "Part IDs survive edits and reorders." } }
+              ]
+            }
+            """
+            let exp2 = r#"{"title":"Composition Guide","body":[{"id":"part_2","kind":"heading","value":{"level":3,"text":"Details"}},{"id":"part_1","kind":"heading","value":{"level":2,"text":"Updated Introduction"}},{"id":"part_3","kind":"callout","value":{"tone":"info","text":"Part IDs survive edits and reorders."}}]}"#
+            let gen2 = PartIdGenerator.sequential("part_")
+            let e2 = sanguine.entries.save_typed_with(
+                mut db, reloaded_reg, e1.key, e1.version, comp_draft("guide", 1, input_rev2), mut gen2,
+            )?
+            (e1, e2, exp2)
+        }
+
+        // Reopen read-only and verify both revisions, stable IDs, and immutable prior revision bytes.
+        let reader = sanguine.storage.Connection.open(path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move reader)
+
+        let rev1 = sanguine.entries.revision(mut reader, entry_v1.key, entry_v1.draft_id)?
+        let rev2 = sanguine.entries.revision(mut reader, entry_v2.key, entry_v2.draft_id)?
+        assert rev1.snapshot.content == expected_rev1
+        assert rev2.snapshot.content == expected_rev2
+        assert extract_part_ids(rev1.snapshot.content, "body")? == ["part_1", "para_intro-01", "part_2"]
+        assert extract_part_ids(rev2.snapshot.content, "body")? == ["part_2", "part_1", "part_3"]
+        reloaded_reg.validate_persisted_json("page", 1, rev1.snapshot.content)?
+        reloaded_reg.validate_persisted_json("page", 1, rev2.snapshot.content)?
+
+        // Verify SQLite immutability trigger protects prior revision bytes.
+        let rw = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move rw)
+        assert (try rw.execute("UPDATE revisions SET content = '{}' WHERE space_id = ? AND id = ?", [
+            .Text(entry_v1.key.space_id.clone()), .Text(entry_v1.draft_id.clone()),
+        ])) is .Err(.Constraint)
+        assert sanguine.entries.revision(mut reader, entry_v1.key, entry_v1.draft_id)?.snapshot.content == expected_rev1
+    }
+}
+
+test "OS-random opaque Part IDs are collision-resistant, valid, and preserved across edits" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("random_parts.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(page_v1())?
+        let home = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index", comp_draft("", 1, "{}"),
+        )?
+
+        let initial_input = r#"{"title":"OS Random","body":[{"kind":"heading","value":{"level":2,"text":"First"}},{"kind":"paragraph","value":{"text":"Middle"}},{"kind":"heading","value":{"level":3,"text":"Second"}}]}"#
+        let e1 = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "page", comp_draft("os-rand", 1, initial_input),
+        )?
+        let rev1 = sanguine.entries.revision(mut db, e1.key, e1.draft_id)?
+        reg.validate_persisted_json("page", 1, rev1.snapshot.content)?
+
+        let ids1 = extract_part_ids(rev1.snapshot.content, "body")?
+        assert ids1.len() == 3
+        for id in ids1 {
+            assert valid_part_id(id)
+            assert id.len() == 36
+        }
+        assert ids1[0] != ids1[1] && ids1[1] != ids1[2] && ids1[0] != ids1[2]
+
+        // Reorder first & third, remove second, and append a new Part without an ID.
+        let edit_input = "{\"title\":\"OS Random\",\"body\":[{\"id\":\"${ids1[2]}\",\"kind\":\"heading\",\"value\":{\"level\":3,\"text\":\"Second Edited\"}},{\"id\":\"${ids1[0]}\",\"kind\":\"heading\",\"value\":{\"level\":2,\"text\":\"First\"}},{\"kind\":\"paragraph\",\"value\":{\"text\":\"Fresh\"}}]}"
+        let e2 = sanguine.entries.save_typed(
+            mut db, reg, e1.key, e1.version, comp_draft("os-rand", 1, edit_input),
+        )?
+        let rev2 = sanguine.entries.revision(mut db, e2.key, e2.draft_id)?
+        reg.validate_persisted_json("page", 1, rev2.snapshot.content)?
+
+        let ids2 = extract_part_ids(rev2.snapshot.content, "body")?
+        assert ids2.len() == 3
+        assert ids2[0] == ids1[2]
+        assert ids2[1] == ids1[0]
+        assert valid_part_id(ids2[2])
+        assert ids2[2] != ids1[0] && ids2[2] != ids1[1] && ids2[2] != ids1[2]
+        assert sanguine.entries.revision(mut db, e1.key, e1.draft_id)?.snapshot.content == rev1.snapshot.content
+    }
+}
+
+test "exact JSON Pointer errors for disallowed kinds, extra keys, bad payloads, malformed/duplicate IDs, and count violations" {
+    let page = page_v1()
+
+    // 1. Disallowed Part kind at /body/1/kind.
+    let bad_kind = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p1","kind":"heading","value":{"level":2,"text":"Hi"}},{"id":"p2","kind":"video","value":{"url":"https://example.com"}}]}"#,
+    )
+    let .Err(e_kind) = bad_kind else { assert false; return }
+    assert e_kind.code == "unknown_part_kind"
+    assert e_kind.path == "/body/1/kind"
+
+    // 2. Extra top-level keys on a Part object (including RFC 6901 ~ and / escaping).
+    let extra_keys = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p1","kind":"heading","value":{"level":2,"text":"Hi"}},{"id":"p2","kind":"paragraph","value":{"text":"Ok"},"extra":true,"meta/tag~1":"x"}]}"#,
+    )
+    let .Err(e_extra) = extra_keys else { assert false; return }
+    assert e_extra.issues.len() == 2
+    assert e_extra.issues[0].code == "unknown_property" && e_extra.issues[0].path == "/body/1/extra"
+    assert e_extra.issues[1].code == "unknown_property" && e_extra.issues[1].path == "/body/1/meta~1tag~01"
+
+    // 3. Invalid Part payload at /body/2/value/text and /body/0/value/level and extra key inside value.
+    let bad_payload = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p0","kind":"heading","value":{"level":9,"text":"Ok"}},{"id":"p1","kind":"paragraph","value":{"text":"Ok","extra_inner":1}},{"id":"p2","kind":"paragraph","value":{"text":""}}]}"#,
+    )
+    let .Err(e_pay) = bad_payload else { assert false; return }
+    assert e_pay.issues.len() == 3
+    assert e_pay.issues[0].code == "out_of_range" && e_pay.issues[0].path == "/body/0/value/level"
+    assert e_pay.issues[1].code == "unknown_property" && e_pay.issues[1].path == "/body/1/value/extra_inner"
+    assert e_pay.issues[2].code == "too_short" && e_pay.issues[2].path == "/body/2/value/text"
+
+    // 4. Malformed Part IDs at /body/1/id (empty, whitespace, overly long, non-ASCII, symbols).
+    let max_valid_id = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdefghijklmnopqrstuvwxyz"
+    assert max_valid_id.len() == 64
+    assert valid_part_id(max_valid_id)
+    page.validate_json("{\"title\":\"T\",\"body\":[{\"id\":\"$max_valid_id\",\"kind\":\"heading\",\"value\":{\"level\":2,\"text\":\"Ok\"}}]}")?
+
+    let too_long_id = "${max_valid_id}x"
+    assert too_long_id.len() == 65
+    let bad_ids = ["", " ", "  ", " p1", "p1 ", "a b", "a\\tb", "a/b", "a.b", "a:b", "a~b", "雪", too_long_id]
+    for bad_id in bad_ids {
+        let payload = "{\"title\":\"T\",\"body\":[{\"id\":\"p0\",\"kind\":\"heading\",\"value\":{\"level\":2,\"text\":\"Ok\"}},{\"id\":\"$bad_id\",\"kind\":\"paragraph\",\"value\":{\"text\":\"Ok\"}}]}"
+        let res = try page.validate_json(payload)
+        let .Err(err) = res else { assert false; return }
+        assert err.code == "invalid_part_id"
+        assert err.path == "/body/1/id"
+    }
+
+    // Null and non-string Part IDs.
+    let null_id = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p0","kind":"heading","value":{"level":2,"text":"Ok"}},{"id":null,"kind":"paragraph","value":{"text":"Ok"}}]}"#,
+    )
+    let .Err(e_null_id) = null_id else { assert false; return }
+    assert e_null_id.code == "null_not_allowed" && e_null_id.path == "/body/1/id"
+
+    let int_id = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p0","kind":"heading","value":{"level":2,"text":"Ok"}},{"id":42,"kind":"paragraph","value":{"text":"Ok"}}]}"#,
+    )
+    let .Err(e_int_id) = int_id else { assert false; return }
+    assert e_int_id.code == "invalid_type" && e_int_id.path == "/body/1/id"
+
+    // Missing Part ID rejected by validate_persisted_json at /body/1/id.
+    let missing_persisted_id = try page.validate_persisted_json(
+        r#"{"title":"T","body":[{"id":"p0","kind":"heading","value":{"level":2,"text":"Ok"}},{"kind":"paragraph","value":{"text":"Ok"}}]}"#,
+    )
+    let .Err(e_mpid) = missing_persisted_id else { assert false; return }
+    assert e_mpid.code == "missing_required" && e_mpid.path == "/body/1/id"
+
+    // 5. Duplicate Part ID within the same Composition at /body/2/id.
+    let dup_id = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"dup-1","kind":"heading","value":{"level":2,"text":"One"}},{"id":"p2","kind":"paragraph","value":{"text":"Two"}},{"id":"dup-1","kind":"heading","value":{"level":3,"text":"Three"}}]}"#,
+    )
+    let .Err(e_dup) = dup_id else { assert false; return }
+    assert e_dup.code == "duplicate_part_id"
+    assert e_dup.path == "/body/2/id"
+
+    // 6. Duplicate Part ID across two different Composition fields in the same revision at /body/1/id.
+    let two_comp_schema = Schema {
+        type_key: "landing",
+        version: 1,
+        label: "Landing",
+        fields: [
+            Field {
+                key: "hero",
+                label: "Hero",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(1),
+                    max_items: .Some(2),
+                    parts: [PartKind { kind: "heading", label: "Heading", fields: [] }],
+                }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(1),
+                    max_items: .Some(3),
+                    parts: [PartKind { kind: "heading", label: "Heading", fields: [] }],
+                }),
+            },
+        ],
+    }
+    let cross_dup = try two_comp_schema.validate_json(
+        r#"{"hero":[{"id":"shared_1","kind":"heading","value":{}}],"body":[{"id":"unique_1","kind":"heading","value":{}},{"id":"shared_1","kind":"heading","value":{}}]}"#,
+    )
+    let .Err(e_cross) = cross_dup else { assert false; return }
+    assert e_cross.code == "duplicate_part_id"
+    assert e_cross.path == "/body/1/id"
+
+    // 7. Total count violations: too_few_items and too_many_items at /body.
+    let too_few = try page.validate_json(r#"{"title":"T","body":[]}"#)
+    let .Err(e_few) = too_few else { assert false; return }
+    assert e_few.issues[0].code == "too_few_items" && e_few.issues[0].path == "/body"
+    assert e_few.issues[1].code == "part_kind_too_few" && e_few.issues[1].path == "/body"
+
+    let bounded_schema = Schema {
+        type_key: "short_page",
+        version: 1,
+        label: "Short Page",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(1),
+                    max_items: .Some(2),
+                    parts: [
+                        PartKind { kind: "heading", label: "Heading", min_count: .Some(1), max_count: .Some(1), fields: [] },
+                        PartKind { kind: "paragraph", label: "Paragraph", fields: [] },
+                    ],
+                }),
+            },
+        ],
+    }
+    let too_many = try bounded_schema.validate_json(
+        r#"{"body":[{"id":"p1","kind":"heading","value":{}},{"id":"p2","kind":"paragraph","value":{}},{"id":"p3","kind":"paragraph","value":{}}]}"#,
+    )
+    let .Err(e_many) = too_many else { assert false; return }
+    assert e_many.code == "too_many_items" && e_many.path == "/body"
+
+    // 8. Per-kind count violations: part_kind_too_few and part_kind_too_many at /body.
+    let kind_too_few = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p1","kind":"paragraph","value":{"text":"No heading"}}]}"#,
+    )
+    let .Err(e_ktf) = kind_too_few else { assert false; return }
+    assert e_ktf.code == "part_kind_too_few" && e_ktf.path == "/body"
+
+    let kind_too_many = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"h1","kind":"heading","value":{"level":2,"text":"1"}},{"id":"h2","kind":"heading","value":{"level":2,"text":"2"}},{"id":"h3","kind":"heading","value":{"level":2,"text":"3"}},{"id":"h4","kind":"heading","value":{"level":2,"text":"4"}}]}"#,
+    )
+    let .Err(e_ktm) = kind_too_many else { assert false; return }
+    assert e_ktm.code == "part_kind_too_many" && e_ktm.path == "/body"
+
+    // 9. Missing kind/value, null Part, non-object Part, non-array Composition, duplicate Part keys.
+    let bad_struct = try page.validate_json(
+        r#"{"title":"T","body":[null,123,{"id":"p2"}]}"#,
+    )
+    let .Err(e_bs) = bad_struct else { assert false; return }
+    assert e_bs.issues[0].code == "null_not_allowed" && e_bs.issues[0].path == "/body/0"
+    assert e_bs.issues[1].code == "invalid_type" && e_bs.issues[1].path == "/body/1"
+    assert e_bs.issues[2].code == "missing_required" && e_bs.issues[2].path == "/body/2/kind"
+    assert e_bs.issues[3].code == "missing_required" && e_bs.issues[3].path == "/body/2/value"
+
+    let not_arr = try page.validate_json(r#"{"title":"T","body":{}}"#)
+    let .Err(e_na) = not_arr else { assert false; return }
+    assert e_na.code == "invalid_type" && e_na.path == "/body"
+
+    let dup_part_key = try page.validate_json(
+        r#"{"title":"T","body":[{"id":"p1","kind":"heading","kind":"paragraph","value":{"level":2,"text":"Hi"}}]}"#,
+    )
+    let .Err(e_dpk) = dup_part_key else { assert false; return }
+    assert e_dpk.code == "duplicate_property" && e_dpk.path == "/body/0/kind"
+}
+
+test "rejected composition writes leave SQLite tables and prior revision unchanged, and deterministic generator avoids collisions" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("comp_atomic.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(page_v1())?
+
+        let home = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index", comp_draft("", 1, "{}"),
+        )?
+
+        // Deterministic collision avoidance: sequential generator starts at "part_1" while
+        // a later Part in the same input already claims "part_1".
+        let gen = PartIdGenerator.sequential("part_")
+        let input = r#"{"title":"Collision Check","body":[{"kind":"heading","value":{"level":2,"text":"Auto First"}},{"id":"part_1","kind":"paragraph","value":{"text":"Explicit Second"}},{"kind":"heading","value":{"level":3,"text":"Auto Third"}}]}"#
+        let expected = r#"{"title":"Collision Check","body":[{"id":"part_2","kind":"heading","value":{"level":2,"text":"Auto First"}},{"id":"part_1","kind":"paragraph","value":{"text":"Explicit Second"}},{"id":"part_3","kind":"heading","value":{"level":3,"text":"Auto Third"}}]}"#
+        let page_entry = sanguine.entries.create_typed_with(
+            mut db, reg, home.key, "en", "page", comp_draft("collision", 1, input), mut gen,
+        )?
+        let before_rev = sanguine.entries.revision(mut db, page_entry.key, page_entry.draft_id)?
+        assert before_rev.snapshot.content == expected
+        let before_counts = comp_table_counts(mut db)?
+
+        // Rejected save with duplicate ID leaves DB untouched.
+        assert try {
+            let _ = sanguine.entries.save_typed(
+                mut db, reg, page_entry.key, page_entry.version,
+                comp_draft("collision", 1, r#"{"title":"Collision Check","body":[{"id":"part_2","kind":"heading","value":{"level":2,"text":"A"}},{"id":"part_2","kind":"paragraph","value":{"text":"B"}}]}"#),
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "duplicate_part_id" && path == "/body/1/id",
+            _ => ?,
+        }
+
+        // Rejected save with invalid deterministic generator prefix leaves DB untouched.
+        let bad_gen = PartIdGenerator.sequential("bad prefix!")
+        assert try {
+            let _ = sanguine.entries.save_typed_with(
+                mut db, reg, page_entry.key, page_entry.version,
+                comp_draft("collision", 1, r#"{"title":"Collision Check","body":[{"kind":"heading","value":{"level":2,"text":"Needs ID"}}]}"#),
+                mut bad_gen,
+            )?
+            false
+        } catch {
+            ValidationError { code, .. } => code == "invalid_part_id",
+            _ => ?,
+        }
+
+        assert comp_table_counts(mut db)? == before_counts
+        assert sanguine.entries.read(mut db, page_entry.key)? == page_entry
+        assert sanguine.entries.revision(mut db, page_entry.key, page_entry.draft_id)? == before_rev
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
