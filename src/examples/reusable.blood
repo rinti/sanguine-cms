@@ -1,0 +1,148 @@
+namespace sanguine.example.reusable
+
+/// Run with `blood run sanguine.example.reusable.main`. Uses an isolated in-memory store.
+pub fn main()
+    needs { std.sys.Stdio }
+    fails {
+        sanguine.entries.Error,
+        sanguine.schema.RegisterError,
+        sanguine.schema.ValidationError,
+        sanguine.storage.Error,
+        std.sys.IoError,
+    } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+    let reg = sanguine.schema.Registry.new()
+    reg.register(sanguine.schema.index_v1())?
+    reg.register(sanguine.schema.callout_v1())?
+    reg.register(sanguine.schema.reusable_article_v1())?
+
+    let db = sanguine.storage.Connection.memory()?
+    defer sanguine.storage.Connection.close(move db)
+
+    let root = sanguine.entries.create_space_typed(
+        mut db,
+        reg,
+        "en",
+        "index",
+        sanguine.entries.Draft {
+            slug: "",
+            author_id: "editor",
+            created_ms: 100,
+            schema_version: 1,
+            content: r#"{"title":"Home"}"#,
+        },
+    )?
+    let root = sanguine.entries.publish_typed(mut db, reg, root.key, root.version, root.draft_id, "publisher", "ex-1")?
+
+    let folder = sanguine.entries.create_typed(
+        mut db,
+        reg,
+        root.key,
+        "en",
+        "index",
+        sanguine.entries.Draft {
+            slug: "reusables",
+            author_id: "editor",
+            created_ms: 110,
+            schema_version: 1,
+            content: r#"{"title":"Reusable Snippets"}"#,
+        },
+    )?
+
+    let callout = sanguine.entries.create_typed(
+        mut db,
+        reg,
+        folder.key,
+        "en",
+        "callout",
+        sanguine.entries.Draft {
+            slug: "promo",
+            author_id: "editor",
+            created_ms: 120,
+            schema_version: 1,
+            content: r#"{"tone":"promo","heading":"Launch","body":"Version 1 copy"}"#,
+        },
+    )?
+    let callout = sanguine.entries.publish_typed(mut db, reg, callout.key, callout.version, callout.draft_id, "publisher", "ex-2")?
+
+    let body_json = "{\"title\":\"Article\",\"body\":[{\"id\":\"p1\",\"kind\":\"paragraph\",\"value\":{\"text\":\"Welcome.\"}},{\"id\":\"p2\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${callout.key.id}\"}}]}"
+    let art = sanguine.entries.create_typed(
+        mut db,
+        reg,
+        root.key,
+        "en",
+        "reusable_article",
+        sanguine.entries.Draft {
+            slug: "welcome",
+            author_id: "editor",
+            created_ms: 130,
+            schema_version: 1,
+            content: body_json.clone(),
+        },
+    )?
+    let art = sanguine.entries.publish_typed(mut db, reg, art.key, art.version, art.draft_id, "publisher", "ex-3")?
+
+    let default_doc = sanguine.entries.resolve(mut db, reg, art.key, sanguine.entries.ResolveOptions {
+        context: .Public,
+    })?
+    let expanded_v1 = sanguine.entries.resolve(mut db, reg, art.key, sanguine.entries.ResolveOptions {
+        context: .Public,
+        expand_depth: 1,
+    })?
+
+    // Edit draft without publishing — public resolution remains on Version 1.
+    let callout = sanguine.entries.save_typed(
+        mut db,
+        reg,
+        callout.key,
+        callout.version,
+        sanguine.entries.Draft {
+            slug: "promo",
+            author_id: "editor",
+            created_ms: 200,
+            schema_version: 1,
+            content: r#"{"tone":"warning","heading":"Launch","body":"Version 2 copy"}"#,
+        },
+    )?
+    let expanded_still_v1 = sanguine.entries.resolve(mut db, reg, art.key, sanguine.entries.ResolveOptions {
+        context: .Public,
+        expand_depth: 1,
+    })?
+
+    // Publish Version 2 — public resolution updates immediately; then restrict & withdraw -> identical omission.
+    let callout = sanguine.entries.publish_typed(mut db, reg, callout.key, callout.version, callout.draft_id, "publisher", "ex-4")?
+    let expanded_v2 = sanguine.entries.resolve(mut db, reg, art.key, sanguine.entries.ResolveOptions {
+        context: .Public,
+        expand_depth: 1,
+    })?
+    let pub_rev = callout.published_id ?? ""
+    let pure_refs = reg.extract_reusable_ref_ids("reusable_article", 1, body_json)?
+    let deps = sanguine.entries.reusable_dependencies(mut db, reg, art.key, art.published_id ?? "")?
+    let dependents = sanguine.entries.published_dependents(mut db, callout.key)?
+    let callout = sanguine.entries.set_restricted(mut db, callout.key, callout.version, true, "publisher", "ex-5")?
+    let after_restrict = sanguine.entries.resolve(mut db, reg, art.key, sanguine.entries.ResolveOptions {
+        context: .Public,
+        expand_depth: 1,
+    })?
+    let callout = sanguine.entries.set_restricted(mut db, callout.key, callout.version, false, "publisher", "ex-6")?
+    let _ = sanguine.entries.withdraw(mut db, callout.key, callout.version, pub_rev, "publisher", "ex-7")?
+    let after_withdraw = sanguine.entries.resolve(mut db, reg, art.key, sanguine.entries.ResolveOptions {
+        context: .Public,
+        expand_depth: 1,
+    })?
+
+    let is_reusable_flag = reg.is_reusable("callout", 1) == .Some(true)
+    let has_path = callout.published_path.is_some()
+    let v1_unchanged = expanded_v1 == expanded_still_v1
+    let v2_live = match expanded_v2.find_included(callout.key.id) {
+        .Some(c) => c.content.contains("Version 2 copy"),
+        .None => false,
+    }
+    let identical_omission = after_restrict == after_withdraw &&
+        after_withdraw.included.is_empty() &&
+        !after_withdraw.root.content.contains("reusable_ref")
+    std.sys.Stdio.write_out(
+        "reusable=${is_reusable_flag} reusable_path=${has_path} default_included=${default_doc.included.len()} v1_unchanged=${v1_unchanged} v2_live=${v2_live}\npure_refs=${pure_refs.len()} deps=${deps.len()} dependents=${dependents.len()} identical_omission=${identical_omission}\n",
+    )?
+    }
+}

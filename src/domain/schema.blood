@@ -102,6 +102,7 @@ pub struct EntryRefConstraints {
     pub multiple: bool = false,
     pub min_items: Option<i64> = .None,
     pub max_items: Option<i64> = .None,
+    pub reusable_only: bool = false,
 }
 
 @derive(Eq, Show)
@@ -143,13 +144,15 @@ pub fn RichTextConstraints.with_entry_links(allowed_types: Vec<str> = []) -> Ric
 
 /// A single typed Entry reference extracted from a revision payload along with its exact
 /// RFC 6901 JSON Pointer `field_path`, `usage_kind` (`"entry_ref"` or `"entry_link"`),
-/// and schema-configured `allowed_types` (empty when any Entry type is permitted).
+/// schema-configured `allowed_types` (empty when any Entry type is permitted), and
+/// whether the field requires a reusable Entry target (`reusable_only`).
 @derive(Eq, Show)
 pub struct ExtractedReference {
     pub target_entry_id: str,
     pub field_path: str,
     pub usage_kind: str,
     pub allowed_types: Vec<str>,
+    pub reusable_only: bool = false,
 }
 
 @derive(Eq, Show)
@@ -180,7 +183,13 @@ pub struct Schema {
     pub version: i64,
     pub label: str,
     pub help: str = "",
+    pub reusable: bool = false,
     pub fields: Vec<Field>,
+}
+
+/// True when Entries of this schema reserve a public URL path upon publication (`!schema.reusable`).
+pub fn Schema.routable(schema: Schema) -> bool {
+    !schema.reusable
 }
 
 @derive(Eq, Show, std.Json)
@@ -206,6 +215,7 @@ pub enum RegisterError {
     InvalidHelp { path: str },
     InvalidFieldKey { path: str, key: str },
     DuplicateSchema { type_key: str, version: i64 },
+    InconsistentReusable { type_key: str, version: i64 },
     DuplicateFieldKey { path: str },
     InvalidBounds { path: str, reason: str },
     EmptyEnum { path: str },
@@ -231,6 +241,7 @@ pub fn RegisterError.code(err: RegisterError) -> str {
         .InvalidHelp { .. } => "invalid_help",
         .InvalidFieldKey { .. } => "invalid_field_key",
         .DuplicateSchema { .. } => "duplicate_schema",
+        .InconsistentReusable { .. } => "inconsistent_reusable",
         .DuplicateFieldKey { .. } => "duplicate_field_key",
         .InvalidBounds { .. } => "invalid_bounds",
         .EmptyEnum { .. } => "empty_enum",
@@ -251,7 +262,7 @@ pub fn RegisterError.code(err: RegisterError) -> str {
 
 pub fn RegisterError.path(err: RegisterError) -> str {
     match err {
-        .InvalidTypeKey { .. } | .InvalidVersion { .. } | .DuplicateSchema { .. } => "",
+        .InvalidTypeKey { .. } | .InvalidVersion { .. } | .DuplicateSchema { .. } | .InconsistentReusable { .. } => "",
         .InvalidLabel { path } | .InvalidHelp { path } | .InvalidFieldKey { path, .. } |
         .DuplicateFieldKey { path } | .InvalidBounds { path, .. } | .EmptyEnum { path } |
         .DuplicateEnumValue { path, .. } | .InvalidEnumValue { path, .. } |
@@ -1747,6 +1758,7 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
             if c.max_items is .Some(hi) { w.field_i64("max_items", hi) }
             if c.min_items is .Some(lo) { w.field_i64("min_items", lo) }
             w.field_bool("multiple", c.multiple)
+            if c.reusable_only { w.field_bool("reusable_only", true) }
         },
     }
     w.end_object()
@@ -1770,6 +1782,7 @@ priv fn write_schema(mut w: std.json.Writer, schema: Schema) {
     w.end_array()
     w.field_str("help", schema.help)
     w.field_str("label", schema.label)
+    w.field_bool("reusable", schema.reusable)
     w.field_str("type_key", schema.type_key)
     w.field_i64("version", schema.version)
     w.end_object()
@@ -2048,7 +2061,7 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
         let max_chars = opt_i64(c_obj, "max_chars", c_path)? ?? DEFAULT_RICH_TEXT_MAX_CHARS
         .RichText(RichTextConstraints { blocks, marks, links, entry_links, allowed_types, max_depth, max_chars })
     } else if kind_str == "entry_ref" {
-        reject_extra_keys(c_obj, ["allowed_types", "max_items", "min_items", "multiple"], c_path)?
+        reject_extra_keys(c_obj, ["allowed_types", "max_items", "min_items", "multiple", "reusable_only"], c_path)?
         let allowed_types: Vec<str> = []
         if c_obj.lookup("allowed_types") is .Some(at_val) {
             let at_path = pointer_push(c_path, "allowed_types")
@@ -2071,9 +2084,18 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
                 b
             },
         }
+        let reusable_only = match c_obj.lookup("reusable_only") {
+            .None => false,
+            .Some(v) => {
+                let .Bool { value: b } = v else {
+                    fail single_error("invalid_type", pointer_push(c_path, "reusable_only"), "expected boolean")
+                }
+                b
+            },
+        }
         let min_items = opt_i64(c_obj, "min_items", c_path)?
         let max_items = opt_i64(c_obj, "max_items", c_path)?
-        .EntryRef(EntryRefConstraints { allowed_types, multiple, min_items, max_items })
+        .EntryRef(EntryRefConstraints { allowed_types, multiple, min_items, max_items, reusable_only })
     } else {
         fail single_error("invalid_enum_value", pointer_push(path, "kind"), "unknown field kind")
     }
@@ -2082,7 +2104,7 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
 
 priv fn parse_schema_value(value: std.json.Value, path: str) -> Schema fails { ValidationError, RegisterError } {
     let obj = object_map(value, path)?
-    reject_extra_keys(obj, ["fields", "help", "label", "type_key", "version"], path)?
+    reject_extra_keys(obj, ["fields", "help", "label", "reusable", "type_key", "version"], path)?
     let type_key = req_str(obj, "type_key", path)?
     let version = req_i64(obj, "version", path)?
     let label = req_str(obj, "label", path)?
@@ -2093,6 +2115,15 @@ priv fn parse_schema_value(value: std.json.Value, path: str) -> Schema fails { V
                 fail single_error("invalid_type", pointer_push(path, "help"), "expected string")
             }
             s
+        },
+    }
+    let reusable = match obj.lookup("reusable") {
+        .None => false,
+        .Some(v) => {
+            let .Bool { value: b } = v else {
+                fail single_error("invalid_type", pointer_push(path, "reusable"), "expected boolean")
+            }
+            b
         },
     }
     let f_path = pointer_push(path, "fields")
@@ -2106,7 +2137,7 @@ priv fn parse_schema_value(value: std.json.Value, path: str) -> Schema fails { V
     for i in 0..items.len() {
         fields.push(parse_field_json(items.get(i), pointer_push(f_path, std.text.show(i)), 0)?)
     }
-    let schema = Schema { type_key, version, label, help, fields }
+    let schema = Schema { type_key, version, label, help, reusable, fields }
     schema.validate_definition()?
     schema
 }
@@ -2142,20 +2173,43 @@ priv fn compare_schema(a: Schema, b: Schema) -> Ordering {
     }
 }
 
-/// Register an immutable `(type_key, version)` definition. Rejects invalid definitions and
-/// any duplicate registration claiming the same `(type_key, version)`.
+/// Register an immutable `(type_key, version)` definition. Rejects invalid definitions,
+/// duplicate `(type_key, version)` registrations, and conflicting `reusable` flags across
+/// versions of the same `type_key`.
 pub fn Registry.register(mut reg: Registry, schema: Schema) fails { RegisterError } {
     schema.validate_definition()?
     for existing in reg.schemas {
-        if existing.type_key == schema.type_key && existing.version == schema.version {
-            fail .DuplicateSchema {
-                type_key: schema.type_key.clone(),
-                version: schema.version,
+        if existing.type_key == schema.type_key {
+            if existing.version == schema.version {
+                fail .DuplicateSchema {
+                    type_key: schema.type_key.clone(),
+                    version: schema.version,
+                }
+            }
+            if existing.reusable != schema.reusable {
+                fail .InconsistentReusable {
+                    type_key: schema.type_key.clone(),
+                    version: schema.version,
+                }
             }
         }
     }
     reg.schemas.push(schema.clone())
     reg.schemas.sort_by { a, b => compare_schema(a, b) }
+}
+
+/// Return whether the exact registered `(type_key, version)` schema is reusable.
+pub fn Registry.is_reusable(reg: Registry, type_key: str, version: i64) -> Option<bool> {
+    let .Some(schema) = reg.get(type_key, version) else { return .None }
+    .Some(schema.reusable)
+}
+
+/// Return `true` when `type_key` is registered as a reusable Entry type (`reusable: true`).
+/// Because `Registry.register` requires all versions of `type_key` to agree on `reusable`,
+/// this is consistent across all versions of `type_key`.
+pub fn Registry.is_type_reusable(reg: Registry, type_key: str) -> bool {
+    let .Some(schema) = reg.latest(type_key) else { return false }
+    schema.reusable
 }
 
 pub fn Registry.get(reg: Registry, type_key: str, version: i64) -> Option<Schema> {
@@ -2777,6 +2831,7 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
                             field_path,
                             usage_kind: "entry_ref",
                             allowed_types: c.allowed_types.clone(),
+                            reusable_only: c.reusable_only,
                         })
                     }
                 } else if fv is .List { items } {
@@ -2787,6 +2842,7 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
                                 field_path: pointer_push(field_path, std.text.show(i)),
                                 usage_kind: "entry_ref",
                                 allowed_types: c.allowed_types.clone(),
+                                reusable_only: c.reusable_only,
                             })
                         }
                     }
@@ -2856,6 +2912,431 @@ pub fn Registry.extract_references(reg: Registry, type_key: str, version: i64, r
         fail single_error("unknown_schema", "", "content type or schema version is not registered")
     }
     schema.extract_references(raw)?
+}
+
+/// Pure helper returning sorted, deduplicated target Entry IDs referenced through fields
+/// constrained to reusable Entry types (`reusable_only: true` or non-empty `allowed_types`
+/// where every allowed type is registered as `reusable: true`). For authoritative Space-scoped
+/// transitive reusable dependencies (including unconstrained `entry_ref` / `entry_link` fields),
+/// use `sanguine.entries.reusable_dependencies`.
+pub fn Registry.extract_reusable_ref_ids(reg: Registry, type_key: str, version: i64, raw: str) -> Vec<str>
+    fails { ValidationError } {
+    let refs = reg.extract_references(type_key, version, raw)?
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for r in refs {
+        let is_reusable_ref = r.reusable_only
+        if !is_reusable_ref && !r.allowed_types.is_empty() {
+            is_reusable_ref = for t in r.allowed_types {
+                if !reg.is_type_reusable(t) { break false }
+            } else {
+                true
+            }
+        }
+        if is_reusable_ref && seen.insert(r.target_entry_id.clone()) {
+            out.push(r.target_entry_id.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn record_has_missing_required_ref(fields: Vec<Field>, value: std.json.Value, visible_ids: Set<str>, depth: u64) -> bool {
+    if depth > MAX_NESTING_DEPTH { return false }
+    for field in fields {
+        if !field.required { continue }
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .EntryRef(c) => {
+                if !c.multiple {
+                    if fv is .Str { value: tid } {
+                        if !visible_ids.contains(tid) { return true }
+                    }
+                }
+            },
+            .Record(nested) => {
+                if record_has_missing_required_ref(nested, fv, visible_ids, depth + 1) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn write_redacted_rich_text_inlines(mut w: std.json.Writer, v: std.json.Value, visible_ids: Set<str>) {
+    let .List { items } = v else {
+        write_canonical_value(mut w, v)
+        return
+    }
+    w.begin_array()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if lookup_object_field(item, "type") is .Some(std.json.Value.Str { value: node_type }) {
+            if node_type == "entry_link" {
+                let keep = match lookup_object_field(item, "target_id") {
+                    .Some(std.json.Value.Str { value: tid }) => visible_ids.contains(tid),
+                    _ => false,
+                }
+                if keep {
+                    write_canonical_value(mut w, item)
+                } else if lookup_object_field(item, "children") is .Some(std.json.Value.List { items: child_items }) {
+                    for j in 0..child_items.len() {
+                        write_canonical_value(mut w, child_items.get(j))
+                    }
+                }
+                continue
+            }
+        }
+        write_canonical_value(mut w, item)
+    }
+    w.end_array()
+}
+
+priv fn write_redacted_rich_text_block(mut w: std.json.Writer, node: std.json.Value, visible_ids: Set<str>, depth: u64) {
+    if depth > MAX_JSON_DEPTH {
+        write_canonical_value(mut w, node)
+        return
+    }
+    let .Object { keys, values } = node else {
+        write_canonical_value(mut w, node)
+        return
+    }
+    let node_type = match lookup_object_field(node, "type") {
+        .Some(std.json.Value.Str { value: s }) => s,
+        _ => "",
+    }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let ka = keys.get(a)
+        let kb = keys.get(b)
+        if ka < kb {
+            Ordering.Less
+        } else if ka > kb {
+            Ordering.Greater
+        } else if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    w.begin_object()
+    for idx in order {
+        let k = keys.get(idx)
+        let v = values.get(idx)
+        w.key(k)
+        if k == "children" {
+            if node_type == "paragraph" || node_type == "heading" {
+                write_redacted_rich_text_inlines(mut w, v, visible_ids)
+            } else if v is .List { items } {
+                if node_type == "bullet_list" || node_type == "ordered_list" || node_type == "list_item" {
+                    w.begin_array()
+                    for j in 0..items.len() {
+                        write_redacted_rich_text_block(mut w, items.get(j), visible_ids, depth + 1)
+                    }
+                    w.end_array()
+                } else {
+                    write_canonical_value(mut w, v)
+                }
+            } else {
+                write_canonical_value(mut w, v)
+            }
+        } else {
+            write_canonical_value(mut w, v)
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_redacted_rich_text(mut w: std.json.Writer, value: std.json.Value, visible_ids: Set<str>) {
+    let .Object { keys, values } = value else {
+        write_canonical_value(mut w, value)
+        return
+    }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let ka = keys.get(a)
+        let kb = keys.get(b)
+        if ka < kb {
+            Ordering.Less
+        } else if ka > kb {
+            Ordering.Greater
+        } else if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    w.begin_object()
+    for idx in order {
+        let k = keys.get(idx)
+        let v = values.get(idx)
+        w.key(k)
+        if k == "blocks" {
+            if v is .List { items } {
+                w.begin_array()
+                for j in 0..items.len() {
+                    write_redacted_rich_text_block(mut w, items.get(j), visible_ids, 1)
+                }
+                w.end_array()
+            } else {
+                write_canonical_value(mut w, v)
+            }
+        } else {
+            write_canonical_value(mut w, v)
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value: std.json.Value,
+    visible_ids: Set<str>, depth: u64) {
+    w.begin_object()
+    if depth > MAX_NESTING_DEPTH {
+        w.end_object()
+        return
+    }
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .EntryRef(c) => {
+                if !c.multiple {
+                    if fv is .Str { value: tid } {
+                        if visible_ids.contains(tid) {
+                            w.field_str(field.key, tid)
+                        }
+                    }
+                } else if fv is .List { items } {
+                    w.key(field.key)
+                    w.begin_array()
+                    for i in 0..items.len() {
+                        if items.get(i) is .Str { value: tid } {
+                            if visible_ids.contains(tid) {
+                                w.str(tid)
+                            }
+                        }
+                    }
+                    w.end_array()
+                }
+            },
+            .Record(nested) => {
+                w.key(field.key)
+                write_redacted_record(mut w, nested, fv, visible_ids, depth + 1)
+            },
+            .Composition(c) => {
+                w.key(field.key)
+                let .List { items } = fv else {
+                    write_canonical_value(mut w, fv)
+                    continue
+                }
+                w.begin_array()
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let pid = match lookup_object_field(item, "id") {
+                        .Some(std.json.Value.Str { value: existing }) => existing,
+                        _ => "",
+                    }
+                    let k_str = match lookup_object_field(item, "kind") {
+                        .Some(std.json.Value.Str { value: ks }) => ks,
+                        _ => "",
+                    }
+                    match (find_part_kind(c.parts, k_str), lookup_object_field(item, "value")) {
+                        (.Some(part_idx), .Some(v_val)) => {
+                            let part_fields = c.parts[part_idx].fields
+                            if record_has_missing_required_ref(part_fields, v_val, visible_ids, depth + 1) {
+                                continue
+                            }
+                            w.begin_object()
+                            w.field_str("id", pid)
+                            w.field_str("kind", k_str)
+                            w.key("value")
+                            write_redacted_record(mut w, part_fields, v_val, visible_ids, depth + 1)
+                            w.end_object()
+                        },
+                        (_, .Some(v_val)) => {
+                            w.begin_object()
+                            w.field_str("id", pid)
+                            w.field_str("kind", k_str)
+                            w.key("value")
+                            write_canonical_value(mut w, v_val)
+                            w.end_object()
+                        },
+                        _ => (),
+                    }
+                }
+                w.end_array()
+            },
+            .RichText(_) => {
+                w.key(field.key)
+                write_redacted_rich_text(mut w, fv, visible_ids)
+            },
+            _ => {
+                w.key(field.key)
+                write_canonical_value(mut w, fv)
+            },
+        }
+    }
+    w.end_object()
+}
+
+/// Rewrite a revision JSON value, keeping only references whose target IDs appear in `visible_ids`
+/// and identically omitting every invisible reference with zero target ID or metadata disclosure:
+/// - Invisible single `entry_ref` fields are omitted from their enclosing object.
+/// - Invisible elements in list `entry_ref` fields are stripped from the array.
+/// - Composition Parts whose required single `entry_ref` target (such as a `reusable_ref` Part)
+///   is invisible are omitted entirely from the Composition array.
+/// - Invisible `rich_text` `entry_link` nodes are unwrapped into their plain inline `children`.
+pub fn Schema.redact_references_value(schema: Schema, value: std.json.Value, visible_ids: Set<str>) -> str {
+    let w = std.json.Writer.new()
+    write_redacted_record(mut w, schema.fields, value, visible_ids, 0)
+    w.finish()
+}
+
+/// Strictly parse `raw` and redact all references whose target IDs are absent from `visible_ids`.
+pub fn Schema.redact_references(schema: Schema, raw: str, visible_ids: Set<str>) -> str fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.redact_references_value(value, visible_ids)
+}
+
+/// Build a typed Composition `PartKind` that embeds a reusable Entry strictly by storing its
+/// stable `target_id` inside the referencing revision's JSON (`{"target_id":"<entry-id>"}`).
+pub fn reusable_ref_part(allowed_types: Vec<str> = [], kind: str = "reusable_ref",
+    label: str = "Reusable Entry", help: str = "Embedded reference to a reusable Entry.",
+    min_count: Option<i64> = .None, max_count: Option<i64> = .None) -> PartKind {
+    PartKind {
+        kind: kind.clone(),
+        label: label.clone(),
+        help: help.clone(),
+        min_count,
+        max_count,
+        fields: [
+            Field {
+                key: "target_id",
+                label: "Reusable Entry",
+                help: "Stable ID of the reusable Entry to embed.",
+                required: true,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: allowed_types.clone(),
+                    multiple: false,
+                    reusable_only: true,
+                }),
+            },
+        ],
+    }
+}
+
+/// Sample reusable `callout` schema (`reusable: true`, v1). Skips public URL path reservation
+/// while reusing full Space scoping, Entry permissions, immutable revisions, and publication
+/// lifecycle. Supports optional nested reusable callout embeds for multi-hop composition.
+pub fn callout_v1() -> Schema {
+    Schema {
+        type_key: "callout",
+        version: 1,
+        label: "Reusable Callout",
+        help: "Independently revisioned reusable callout embedded across Entries.",
+        reusable: true,
+        fields: [
+            Field {
+                key: "tone",
+                label: "Tone",
+                help: "Visual emphasis level.",
+                required: true,
+                default: default_text("info"),
+                kind: .Enum(EnumConstraints { values: ["info", "warning", "promo"] }),
+            },
+            Field {
+                key: "heading",
+                label: "Heading",
+                help: "Callout heading.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Callout copy.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(2000), format: .Plain }),
+            },
+            Field {
+                key: "related_callouts",
+                label: "Related Callouts",
+                help: "Optional nested reusable callouts.",
+                required: false,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(10),
+                    parts: [reusable_ref_part(["callout"])],
+                }),
+            },
+        ],
+    }
+}
+
+/// Sample routable `reusable_article` schema (`reusable: false`, v1) embedding reusable
+/// callouts via `reusable_ref` Composition Parts alongside body paragraphs.
+pub fn reusable_article_v1() -> Schema {
+    Schema {
+        type_key: "reusable_article",
+        version: 1,
+        label: "Article with Reusable Callouts",
+        help: "Routable article embedding independently revisioned reusable Entries.",
+        reusable: false,
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Article headline.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "featured_callout",
+                label: "Featured Callout",
+                help: "Optional top-level reference to a reusable callout.",
+                required: false,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["callout"],
+                    multiple: false,
+                    reusable_only: true,
+                }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Ordered paragraphs and embedded reusable callouts.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(50),
+                    parts: [
+                        PartKind {
+                            kind: "paragraph",
+                            label: "Paragraph",
+                            help: "Body copy paragraph.",
+                            fields: [
+                                Field {
+                                    key: "text",
+                                    label: "Text",
+                                    help: "Paragraph text.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
+                                },
+                            ],
+                        },
+                        reusable_ref_part(["callout"]),
+                    ],
+                }),
+            },
+        ],
+    }
 }
 
 /// Sample `linked_article` schema definition (v1) demonstrating single and bounded-list

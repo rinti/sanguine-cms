@@ -72,9 +72,10 @@ priv fn finalize_ref_issues(issues: Vec<sanguine.schema.ValidationIssue>) fails 
 ///   `view_draft` permission on the target Entry.
 /// - Missing, cross-Space, archived, and unauthorized targets ALL produce the exact same
 ///   `invalid_entry_ref` issue so callers cannot enumerate hidden Entry IDs or their types.
-/// - Only after confirming visibility/availability is `allowed_types` checked (`disallowed_target_type`).
-priv fn validate_extracted_references(mut db: sanguine.storage.Connection, space_id: str,
-    refs: Vec<sanguine.schema.ExtractedReference>, actor: Option<sanguine.identity.Identity>)
+/// - Only after confirming visibility/availability are `allowed_types` (`disallowed_target_type`)
+///   and `reusable_only` (`non_reusable_target`) checked.
+priv fn validate_extracted_references(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space_id: str, refs: Vec<sanguine.schema.ExtractedReference>, actor: Option<sanguine.identity.Identity>)
     needs { sanguine.storage.SQLite } fails { sanguine.schema.ValidationError, sanguine.storage.Error } {
     if refs.is_empty() { return }
     let issues: Vec<sanguine.schema.ValidationIssue> = []
@@ -117,20 +118,28 @@ priv fn validate_extracted_references(mut db: sanguine.storage.Connection, space
                 path: r.field_path.clone(),
                 message: "referenced entry type is not allowed for this field",
             })
+            continue
+        }
+        if r.reusable_only && !registry.is_type_reusable(target_type) {
+            issues.push(sanguine.schema.ValidationIssue {
+                code: "non_reusable_target",
+                path: r.field_path.clone(),
+                message: "referenced entry type is not reusable",
+            })
         }
     }
     finalize_ref_issues(issues)?
 }
 
 /// Extract and validate all typed Entry references in `content` against `registry`, live
-/// Space-scoped `entries` rows, archive state, optional actor `view_draft` permissions, and
-/// schema `allowed_types`.
+/// Space-scoped `entries` rows, archive state, optional actor `view_draft` permissions,
+/// schema `allowed_types`, and `reusable_only` constraints.
 pub fn validate_references(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     space_id: str, type_key: str, schema_version: i64, content: str,
     actor: Option<sanguine.identity.Identity> = .None) -> Vec<sanguine.schema.ExtractedReference>
     needs { sanguine.storage.SQLite } fails { sanguine.schema.ValidationError, sanguine.storage.Error } {
     let refs = registry.extract_references(type_key, schema_version, content)?
-    validate_extracted_references(mut db, space_id, refs, actor)?
+    validate_extracted_references(mut db, registry, space_id, refs, actor)?
     refs
 }
 

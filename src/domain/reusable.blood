@@ -1,0 +1,482 @@
+namespace sanguine.entries
+
+/// Default maximum reference expansion depth when opting into expansion.
+pub const DEFAULT_MAX_EXPAND_DEPTH: u64 = 3
+
+/// Hard upper bound on reference expansion depth per resolver call.
+pub const HARD_MAX_EXPAND_DEPTH: u64 = 8
+
+/// Default maximum total unique expanded target nodes per resolver call.
+pub const DEFAULT_MAX_EXPANDED_NODES: u64 = 50
+
+/// Hard upper bound on total unique expanded target nodes per resolver call.
+pub const HARD_MAX_EXPANDED_NODES: u64 = 200
+
+/// Explicit visibility context for resolving Entry references and reusable embeds.
+pub enum ResolveContext {
+    /// Public delivery context: resolves ONLY currently published, non-archived,
+    /// non-restricted Entries (with no archived/restricted ancestors) in the same Space,
+    /// bound strictly to `published_id`. Never substitutes a draft revision.
+    Public,
+    /// Authorized editorial preview context: requires `actor.scope == "manage"` in the
+    /// exact same Space and verifies live `view_draft` permission on the root Entry and
+    /// on EVERY expanded hop. Never silently crosses Spaces.
+    AuthorizedPreview {
+        actor: sanguine.identity.Identity,
+    },
+}
+
+/// Explicit revision binding for the root Entry of a resolution call.
+@derive(Eq, Show)
+pub enum RevisionBinding {
+    /// Bind the root Entry to its current `published_id`.
+    Published,
+    /// Bind the root Entry to its current `draft_id` (strictly forbidden under `Public`).
+    Draft,
+    /// Bind the root Entry to an exact saved `revision_id`. Under `Public`, accepted only
+    /// when `revision_id` equals the Entry's current eligible `published_id`.
+    Pinned {
+        revision_id: str,
+    },
+}
+
+/// Explicit revision binding for expanded referenced target Entries.
+@derive(Copy, Eq, Show)
+pub enum TargetBinding {
+    /// Bind expanded targets to their current `published_id`.
+    Published,
+    /// Bind expanded targets to their current `draft_id` (strictly forbidden under `Public`).
+    Draft,
+}
+
+/// Configuration for `resolve`. Defaults to no expansion (`expand_depth: 0`), returning
+/// stored visible target IDs only with an empty `included` list.
+pub struct ResolveOptions {
+    pub context: ResolveContext,
+    pub root_revision: RevisionBinding = .Published,
+    pub expand_depth: u64 = 0,
+    pub max_nodes: u64 = DEFAULT_MAX_EXPANDED_NODES,
+    pub target_binding: TargetBinding = .Published,
+    pub reusable_only: bool = false,
+}
+
+/// Resolved Entry projection containing no editorial/private fields (`author_id`, `draft_id`,
+/// `version`, `archived_at`, or `restricted` are intentionally omitted).
+@derive(Eq, Show, std.Json)
+pub struct ResolvedEntry {
+    pub space_id: str,
+    pub entry_id: str,
+    pub revision_id: str,
+    pub slug: str,
+    pub locale: str,
+    pub type_key: str,
+    pub reusable: bool,
+    pub published_path: Option<str>,
+    pub schema_version: i64,
+    pub content: str,
+}
+
+/// Output of `resolve`: the resolved root Entry, deduplicated expanded targets (canonically
+/// sorted by `entry_id`), and traversal limit indicators computed strictly from visible targets.
+@derive(Eq, Show, std.Json)
+pub struct ResolvedDocument {
+    pub root: ResolvedEntry,
+    pub included: Vec<ResolvedEntry>,
+    pub truncated_by_depth: bool,
+    pub truncated_by_budget: bool,
+    pub cycles_detected: bool,
+}
+
+/// Look up an expanded Entry by ID inside `doc.included`.
+pub fn ResolvedDocument.find_included(doc: ResolvedDocument, entry_id: str) -> Option<ResolvedEntry> {
+    for item in doc.included {
+        if item.entry_id == entry_id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv struct LoadedNode {
+    priv entry: Entry,
+    priv rev: Revision,
+    priv schema: sanguine.schema.Schema,
+}
+
+priv struct QueueItem {
+    priv entry_id: str,
+    priv depth: u64,
+}
+
+priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, context: ResolveContext, binding: RevisionBinding) -> Option<LoadedNode>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if !sanguine.schema.valid_entry_id(key.id) { return .None }
+    let entry = read(mut tx, key) catch {
+        Error.Missing => return .None,
+        _ => ?,
+    }
+    if entry.archived_at.is_some() { return .None }
+    let chosen_rev: str = match context {
+        .Public => {
+            if !is_publicly_visible(mut tx, key)? { return .None }
+            let .Some(pub_id) = entry.published_id else { return .None }
+            match binding {
+                .Published => pub_id.clone(),
+                .Pinned { revision_id } => {
+                    if revision_id != pub_id { return .None }
+                    pub_id.clone()
+                },
+                .Draft => return .None,
+            }
+        },
+        .AuthorizedPreview { actor } => {
+            if actor.scope != "manage" || actor.space_id != key.space_id { return .None }
+            let caps = sanguine.policy.effective(
+                mut tx,
+                key.space_id,
+                actor.principal_id,
+                sanguine.policy.Scope { kind: "entry", id: key.id.clone() },
+            )?
+            if !caps.actions.contains("view_draft") { return .None }
+            match binding {
+                .Draft => entry.draft_id.clone(),
+                .Published => {
+                    let .Some(pub_id) = entry.published_id else { return .None }
+                    pub_id.clone()
+                },
+                .Pinned { revision_id } => revision_id.clone(),
+            }
+        },
+    }
+    let rev = revision(mut tx, key, chosen_rev) catch {
+        Error.Missing => return .None,
+        _ => ?,
+    }
+    let .Some(schema) = registry.get(entry.type_key, rev.snapshot.schema_version) else {
+        return .None
+    }
+    .Some(LoadedNode { entry, rev, schema })
+}
+
+priv fn can_reach(edges: Map<str, Vec<str>>, start: str, goal: str) -> bool {
+    if start == goal { return true }
+    let seen: Set<str> = Set.new()
+    let stack: Vec<str> = [start.clone()]
+    let _ = seen.insert(start.clone())
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        if edges.lookup(cur) is .Some(neighbors) {
+            for next in neighbors {
+                if next == goal { return true }
+                if seen.insert(next.clone()) {
+                    stack.push(next.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn add_edge(mut edges: Map<str, Vec<str>>, from_id: str, to_id: str) {
+    let list = edges.lookup(from_id) ?? []
+    if !list.contains(to_id) {
+        list.push(to_id.clone())
+        edges.insert(from_id.clone(), list)
+    }
+}
+
+priv fn to_resolved_entry(node: LoadedNode, redacted_content: str) -> ResolvedEntry {
+    let pub_path: Option<str> = if node.schema.reusable { .None } else { node.entry.published_path.clone() }
+    ResolvedEntry {
+        space_id: node.entry.key.space_id.clone(),
+        entry_id: node.entry.key.id.clone(),
+        revision_id: node.rev.id.clone(),
+        slug: node.entry.slug.clone(),
+        locale: node.entry.locale.clone(),
+        type_key: node.entry.type_key.clone(),
+        reusable: node.schema.reusable,
+        published_path: pub_path,
+        schema_version: node.rev.snapshot.schema_version,
+        content: redacted_content.clone(),
+    }
+}
+
+priv fn compare_resolved_entry(a: ResolvedEntry, b: ResolvedEntry) -> Ordering {
+    if a.entry_id < b.entry_id {
+        Ordering.Less
+    } else if a.entry_id > b.entry_id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Resolve an Entry and its typed references (reusable-Entry Parts, `entry_ref` fields, and
+/// `rich_text` `entry_link` nodes) inside a single consistent read-only SQLite snapshot.
+///
+/// - Default mode (`expand_depth: 0`): preserves visible target IDs only (`included: []`) and
+///   identically omits missing, withdrawn, restricted, archived, cross-Space, or unauthorized
+///   targets with zero ID or metadata disclosure.
+/// - Opt-in expansion (`expand_depth > 0`): expands visible targets breadth-first up to
+///   `expand_depth` (`<= HARD_MAX_EXPAND_DEPTH`) and `max_nodes` (`<= HARD_MAX_EXPANDED_NODES`),
+///   checking visibility / live `view_draft` permission on every hop and enforcing cycle detection
+///   (self-links and multi-hop cycles).
+pub fn resolve(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, options: ResolveOptions) -> ResolvedDocument
+    needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if options.expand_depth > HARD_MAX_EXPAND_DEPTH || options.max_nodes > HARD_MAX_EXPANDED_NODES {
+        fail .InvalidQuery
+    }
+    match options.context {
+        .Public => {
+            if options.root_revision is .Draft || options.target_binding is .Draft {
+                fail .Forbidden
+            }
+        },
+        .AuthorizedPreview { actor } => {
+            if actor.scope != "manage" { fail .Forbidden }
+            if actor.space_id != key.space_id { fail .Missing }
+        },
+    }
+
+    let target_rev_binding: RevisionBinding = match options.target_binding {
+        .Published => .Published,
+        .Draft => .Draft,
+    }
+
+    db.snapshot { mut tx =>
+        let .Some(root_node) = load_visible_node(mut tx, registry, key, options.context, options.root_revision)? else {
+            fail Error.Missing
+        }
+
+        // Cache per-target visibility checks within this single consistent snapshot so each
+        // referenced target is evaluated once per call (still checked live in this snapshot).
+        let target_cache: Map<str, Option<LoadedNode>> = Map.new()
+        target_cache.insert(root_node.entry.key.id.clone(), .Some(root_node.clone()))
+
+        let visited: Set<str> = Set.new()
+        let _ = visited.insert(root_node.entry.key.id.clone())
+        let edges: Map<str, Vec<str>> = Map.new()
+        let queue: Vec<QueueItem> = [QueueItem { entry_id: root_node.entry.key.id.clone(), depth: 0 }]
+        let head: u64 = 0
+        let expanded_count: u64 = 0
+        let truncated_by_depth = false
+        let truncated_by_budget = false
+        let cycles_detected = false
+
+        let resolved_root: Option<ResolvedEntry> = .None
+        let included: Vec<ResolvedEntry> = []
+
+        while head < queue.len() {
+            let item = queue[head].clone()
+            head += 1
+
+            let .Some(node_opt) = target_cache.lookup(item.entry_id) else { continue }
+            let .Some(node) = node_opt else { continue }
+
+            let refs = node.schema.extract_references(node.rev.snapshot.content)?
+            let visible_ids: Set<str> = Set.new()
+            let ordered_targets: Vec<str> = []
+            let seen_in_node: Set<str> = Set.new()
+
+            for r in refs {
+                let tid = r.target_entry_id
+                if !seen_in_node.insert(tid.clone()) { continue }
+                ordered_targets.push(tid.clone())
+                let loaded = match target_cache.lookup(tid) {
+                    .Some(cached) => cached,
+                    .None => {
+                        let tkey = Key { space_id: key.space_id.clone(), id: tid.clone() }
+                        let fresh = load_visible_node(mut tx, registry, tkey, options.context, target_rev_binding)?
+                        target_cache.insert(tid.clone(), fresh.clone())
+                        fresh
+                    },
+                }
+                if loaded.is_some() {
+                    let _ = visible_ids.insert(tid.clone())
+                }
+            }
+
+            let redacted = node.schema.redact_references(node.rev.snapshot.content, visible_ids)?
+            let projected = to_resolved_entry(node, redacted)
+            if item.depth == 0 {
+                resolved_root = .Some(projected)
+            } else {
+                included.push(projected)
+            }
+
+            // Default mode (`expand_depth == 0`): return visible stored target IDs only.
+            if options.expand_depth == 0 { continue }
+
+            for tid in ordered_targets {
+                if !visible_ids.contains(tid) { continue }
+                if options.reusable_only {
+                    let is_reusable = match target_cache.lookup(tid) {
+                        .Some(.Some(t_node)) => t_node.schema.reusable,
+                        _ => false,
+                    }
+                    if !is_reusable { continue }
+                }
+
+                // Exact directed cycle detection (self-links, direct and indirect cycles).
+                if tid == item.entry_id || can_reach(edges, tid, item.entry_id) {
+                    cycles_detected = true
+                    continue
+                }
+                add_edge(mut edges, item.entry_id, tid)
+
+                // Shared/diamond target already queued or expanded.
+                if visited.contains(tid) { continue }
+
+                if item.depth >= options.expand_depth {
+                    truncated_by_depth = true
+                    continue
+                }
+                if expanded_count >= options.max_nodes {
+                    truncated_by_budget = true
+                    continue
+                }
+                let _ = visited.insert(tid.clone())
+                expanded_count += 1
+                queue.push(QueueItem { entry_id: tid.clone(), depth: item.depth + 1 })
+            }
+        }
+
+        let .Some(root) = resolved_root else { fail Error.Missing }
+        included.sort_by { a, b => compare_resolved_entry(a, b) }
+        ResolvedDocument {
+            root,
+            included,
+            truncated_by_depth,
+            truncated_by_budget,
+            cycles_detected,
+        }
+    }?
+}
+
+/// Forward cache-invalidation dependency helper: return the sorted, deduplicated list of
+/// Space-scoped reusable Entry IDs (`schema.reusable == true`) referenced directly or
+/// transitively by `(key, revision_id)`.
+///
+/// Includes currently unpublished or restricted reusable targets referenced by the revision
+/// because publishing or unrestricting them will change future resolved output and must
+/// invalidate cached representations (for example delivery `ETag`s in ticket `37`).
+/// Cycle-safe and bounded by `max_depth` and `max_nodes`.
+pub fn reusable_dependencies(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, revision_id: str, max_depth: u64 = DEFAULT_MAX_EXPAND_DEPTH,
+    max_nodes: u64 = DEFAULT_MAX_EXPANDED_NODES) -> Vec<str>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if max_depth > HARD_MAX_EXPAND_DEPTH || max_nodes > HARD_MAX_EXPANDED_NODES {
+        fail .InvalidQuery
+    }
+    db.snapshot { mut tx =>
+        let _ = revision(mut tx, key, revision_id)?
+        let deps: Vec<str> = []
+        if max_depth == 0 || max_nodes == 0 { return deps }
+
+        let visited: Set<str> = Set.new()
+        let _ = visited.insert(key.id.clone())
+        let seen_deps: Set<str> = Set.new()
+        let frontier_entries: Vec<str> = [key.id.clone()]
+        let frontier_revs: Vec<str> = [revision_id.clone()]
+        let frontier_depths: Vec<u64> = [0]
+        let head: u64 = 0
+
+        while head < frontier_entries.len() {
+            let src_id = frontier_entries[head].clone()
+            let src_rev = frontier_revs[head].clone()
+            let depth = frontier_depths[head]
+            head += 1
+
+            let rows = tx.query("""
+                SELECT DISTINCT r.target_entry_id, t.type_key, t.published_id
+                FROM entry_references r
+                JOIN entries t ON t.space_id = r.space_id AND t.id = r.target_entry_id
+                WHERE r.space_id = ?1
+                  AND r.source_entry_id = ?2
+                  AND r.source_revision_id = ?3
+                  AND t.archived_at IS NULL
+                ORDER BY r.target_entry_id ASC
+                """, [.Text(key.space_id.clone()), .Text(src_id), .Text(src_rev)])?
+
+            for row in rows {
+                let tid = text(row[0])?
+                let target_type = text(row[1])?
+                let target_pub = optional(row[2])?
+                if !registry.is_type_reusable(target_type) { continue }
+                if tid == key.id { continue }
+                if seen_deps.insert(tid.clone()) {
+                    if deps.len() >= max_nodes { break }
+                    deps.push(tid.clone())
+                }
+                if depth + 1 < max_depth && visited.insert(tid.clone()) {
+                    if target_pub is .Some(pub_rev) {
+                        frontier_entries.push(tid)
+                        frontier_revs.push(pub_rev)
+                        frontier_depths.push(depth + 1)
+                    }
+                }
+            }
+            if deps.len() >= max_nodes { break }
+        }
+        deps.sort()
+        deps
+    }?
+}
+
+/// Reverse cache-invalidation helper for downstream webhooks and ETag invalidation (`37`):
+/// return the sorted, deduplicated list of currently publicly visible Entries in the same
+/// Space whose active published revision references `key` directly or transitively.
+/// Never returns draft-only, withdrawn, archived, or restricted Entries.
+pub fn published_dependents(mut db: sanguine.storage.Connection, key: Key,
+    max_depth: u64 = DEFAULT_MAX_EXPAND_DEPTH, max_nodes: u64 = DEFAULT_MAX_EXPANDED_NODES) -> Vec<str>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if max_depth > HARD_MAX_EXPAND_DEPTH || max_nodes > HARD_MAX_EXPANDED_NODES {
+        fail .InvalidQuery
+    }
+    db.snapshot { mut tx =>
+        let _ = read(mut tx, key)?
+        let out: Vec<str> = []
+        if max_depth == 0 || max_nodes == 0 { return out }
+
+        let visited: Set<str> = Set.new()
+        let _ = visited.insert(key.id.clone())
+        let queue: Vec<QueueItem> = [QueueItem { entry_id: key.id.clone(), depth: 0 }]
+        let head: u64 = 0
+
+        while head < queue.len() {
+            let item = queue[head].clone()
+            head += 1
+
+            let rows = tx.query("""
+                SELECT DISTINCT r.source_entry_id
+                FROM entry_references r
+                JOIN entries s ON s.space_id = r.space_id AND s.id = r.source_entry_id
+                WHERE r.space_id = ?1
+                  AND r.target_entry_id = ?2
+                  AND r.source_entry_id <> ?2
+                  AND s.archived_at IS NULL
+                  AND s.published_id IS NOT NULL
+                  AND r.source_revision_id = s.published_id
+                ORDER BY r.source_entry_id ASC
+                """, [.Text(key.space_id.clone()), .Text(item.entry_id)])?
+
+            for row in rows {
+                let sid = text(row[0])?
+                if !visited.insert(sid.clone()) { continue }
+                let skey = Key { space_id: key.space_id.clone(), id: sid.clone() }
+                if !is_publicly_visible(mut tx, skey)? { continue }
+                out.push(sid.clone())
+                if out.len() >= max_nodes { break }
+                if item.depth + 1 < max_depth {
+                    queue.push(QueueItem { entry_id: sid, depth: item.depth + 1 })
+                }
+            }
+            if out.len() >= max_nodes { break }
+        }
+        out.sort()
+        out
+    }?
+}

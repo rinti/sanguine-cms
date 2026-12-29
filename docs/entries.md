@@ -3,9 +3,10 @@
 Follow the [build instructions](../README.md#build-from-a-clean-checkout)
 from the repository root. Migration 2 adds `spaces`, `entries` and `revisions`,
 migration 8 persists `type_key` on every revision row alongside
-`schema_version`, and migration 9 adds `entries.archived_at` plus the
+`schema_version`, migration 9 adds `entries.archived_at` plus the
 Space-scoped immutable `entry_references` reverse-usage table and archive guard
-trigger. Run `./sanguine migrate` on an older store before opening it.
+trigger, and migration 10 adds `entries.restricted` for public visibility
+control. Run `./sanguine migrate` on an older store before opening it.
 Try the [Blood example](../src/examples/entries.blood) in a fresh in-memory
 store. It ignores `SANGUINE_DB_PATH`.
 
@@ -42,6 +43,11 @@ errors with `?` to roll back the entire operation.
 | `revision(key, revision_id)` | Returns that Entry’s exact historical snapshot, including its persisted `type_key`, slug, author ID, Unix timestamp in milliseconds, positive schema version and original JSON text. |
 | `reorder(key, expected, position)`, `move_to(key, expected, parent_key, position)` | Places a subtree at its final zero-based sibling index. Shifted siblings also advance their versions. Descendants keep their links. |
 | `reserve(key, expected, revision_id)` | Pins the current draft ID and reserves its public path using the parent’s published path. The root reserves `/`. |
+| `publish_typed(registry, key, expected, revision_id, actor, request_id)` | Schema-aware publication of the current draft revision. Reserves a public path for routable schemas and leaves `published_path = NULL` for reusable schemas (`reusable: true`). |
+| `withdraw(key, expected, revision_id, actor, request_id)` | Clears `published_id` and `published_path` without discarding drafts or history, rejecting published descendants. |
+| `set_restricted(key, expected, restricted, actor, request_id)` | Toggles public visibility restriction (`entries.restricted`) with optimistic concurrency and an `"entry.visibility_changed"` audit/outbox event. |
+| `resolve(registry, key, options)` | Visibility-aware (`Public` vs `AuthorizedPreview`), cycle-safe, bounded reference resolver with default no-expansion mode and identical safe omission of invisible targets. See [Reusable Entries and bounded reference resolution](reusable-entries.md). |
+| `reusable_dependencies(registry, key, revision_id, ...)`, `published_dependents(key, ...)` | Bounded forward and reverse reusable-Entry dependency helpers for downstream cache invalidation and webhooks. |
 | `reservation(space_id, locale, path)` | Returns only the reserved Entry key and published revision ID, or none. |
 
 ## Edits and reservations
@@ -63,10 +69,14 @@ storage for a future publication service. For schema-validated Entry writes
 (`create_space_typed`, `create_typed`, `save_typed`) see the
 [versioned content schemas guide](schemas.md), for nested Composition
 structural operations (`edit_composition`, `edit_composition_with`) see
-[Ordered Compositions of typed Parts](composition.md), and for typed Entry
+[Ordered Compositions of typed Parts](composition.md), for typed Entry
 references, reverse-usage tracking, and archive guards see
-[Typed Entry references and reverse usage](references.md). Keep these operations
-behind permission and visibility checks when adding HTTP handlers.
+[Typed Entry references and reverse usage](references.md), and for reusable
+Entries, public visibility restrictions, bounded reference resolution, and
+cache-invalidation helpers see
+[Reusable Entries and bounded reference resolution](reusable-entries.md). Keep
+these operations behind permission and visibility checks when adding HTTP
+handlers.
 
 ## Verification
 

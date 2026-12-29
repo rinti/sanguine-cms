@@ -58,6 +58,7 @@ pub struct Entry {
     pub published_id: Option<str>,
     pub published_path: Option<str>,
     pub archived_at: Option<i64> = .None,
+    pub restricted: bool = false,
 }
 
 @derive(Eq, Show)
@@ -98,11 +99,18 @@ priv fn validate(draft: Draft, root: bool) fails { Error } {
     if !cursor.at_end() { fail .InvalidDraft }
 }
 
-priv fn record(mut db: sanguine.storage.Connection, entry: Entry, action: str, actor: str, request_id: str,
-    destination: Option<str>) needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+priv struct AuditMeta {
+    priv revision_id: str,
+    priv action: str,
+    priv actor: str,
+    priv request_id: str,
+}
+
+priv fn record_revision(mut db: sanguine.storage.Connection, entry: Entry, meta: AuditMeta, destination: Option<str>)
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
     let event = sanguine.storage.Event {
-        actor_id: actor.clone(), action: action.clone(), request_id: request_id.clone(),
-        target_kind: "entry", target_id: entry.key.id.clone(), revision_id: entry.draft_id.clone(),
+        actor_id: meta.actor.clone(), action: meta.action.clone(), request_id: meta.request_id.clone(),
+        target_kind: "entry", target_id: entry.key.id.clone(), revision_id: meta.revision_id.clone(),
         scope_kind: "entry", scope_id: entry.key.id.clone(),
     }
     if destination is .Some(id) {
@@ -111,6 +119,17 @@ priv fn record(mut db: sanguine.storage.Connection, entry: Entry, action: str, a
         event.destination_parent_id = id.clone()
     }
     db.record(entry.key.space_id, event)?
+}
+
+priv fn record(mut db: sanguine.storage.Connection, entry: Entry, action: str, actor: str, request_id: str,
+    destination: Option<str>) needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    let meta = AuditMeta {
+        revision_id: entry.draft_id.clone(),
+        action: action.clone(),
+        actor: actor.clone(),
+        request_id: request_id.clone(),
+    }
+    record_revision(mut db, entry, meta, destination)?
 }
 
 /// Create a Space and its sole root Entry atomically. The root has an empty slug.
@@ -167,10 +186,11 @@ priv fn persist_space_typed(mut db: sanguine.storage.Connection, registry: sangu
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     validate(normalized, true)?
     if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
+    if registry.is_type_reusable(type_key) { fail .InvalidDraft }
     let refs = registry.extract_references(type_key, normalized.schema_version, normalized.content)?
     db.transaction { mut tx =>
         let key = insert_space(mut tx)?
-        validate_extracted_references(mut tx, key.space_id, refs, .None)?
+        validate_extracted_references(mut tx, registry, key.space_id, refs, .None)?
         let entry = insert_entry(mut tx, key, .None, 0, locale, type_key, normalized)?
         insert_entry_references(mut tx, key, entry.draft_id, refs)?
         record(mut tx, entry, "space.create", normalized.author_id, request_id, .None)?
@@ -193,7 +213,7 @@ priv fn persist_create_typed(mut db: sanguine.storage.Connection, registry: sang
     db.transaction { mut tx =>
         let parent_entry = read(mut tx, parent)?
         if parent_entry.archived_at.is_some() { fail Error.Archived }
-        validate_extracted_references(mut tx, parent.space_id, refs, actor)?
+        validate_extracted_references(mut tx, registry, parent.space_id, refs, actor)?
         let pos = child_count(mut tx, parent)?
         let key = Key { space_id: parent.space_id.clone(), id: new_id(mut tx)? }
         let entry = insert_entry(mut tx, key, .Some(parent.id.clone()), pos, locale, type_key, normalized)?
@@ -209,7 +229,7 @@ priv fn persist_revision_typed(mut tx: sanguine.storage.Connection, registry: sa
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     validate(normalized, current.parent_id.is_none())?
     let refs = registry.extract_references(current.type_key, normalized.schema_version, normalized.content)?
-    validate_extracted_references(mut tx, current.key.space_id, refs, actor)?
+    validate_extracted_references(mut tx, registry, current.key.space_id, refs, actor)?
     let id = new_id(mut tx)?
     append_revision(mut tx, current.key, id, current.type_key, normalized)?
     insert_entry_references(mut tx, current.key, id, refs)?
@@ -578,6 +598,101 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
         pin(mut tx, entry, path)?
         record(mut tx, entry, "entry.reserve", actor, request_id, .None)?
         read(mut tx, key)?
+    }?
+}
+
+/// Schema-aware publication of the Entry's exact current draft revision.
+/// - Re-validates the persisted revision JSON against `registry`.
+/// - When the schema has `reusable: true`, skips public URL path reservation (`published_path = NULL`)
+///   and does not require an ancestor to hold a public path reservation.
+/// - When the schema is routable (`reusable: false`), reserves the derived public path from the
+///   published parent just like `reserve`.
+pub fn publish_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, expected: i64, revision_id: str, actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let entry = read(mut tx, key)?
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
+        let rev = revision(mut tx, key, revision_id)?
+        let .Some(schema) = registry.get(entry.type_key, rev.snapshot.schema_version) else {
+            let issue = sanguine.schema.ValidationIssue {
+                code: "unknown_schema",
+                path: "",
+                message: "content type or schema version is not registered",
+            }
+            fail sanguine.schema.ValidationError {
+                code: issue.code.clone(),
+                path: issue.path.clone(),
+                message: issue.message.clone(),
+                issues: [issue],
+            }
+        }
+        schema.validate_persisted_json(rev.snapshot.content)?
+        if !schema.routable() {
+            pin_unroutable(mut tx, entry)?
+        } else {
+            let path = "/"
+            if entry.parent_id is .Some(id) {
+                let parent = read(mut tx, Key { space_id: key.space_id.clone(), id: id.clone() })?
+                let .Some(base) = parent.published_path else { fail Error.UnpublishedParent }
+                if base != "/" { path = "$base/" }
+                path.push(entry.slug)
+            }
+            if entry.published_path is .Some(previous) {
+                if previous != path && has_published_children(mut tx, key)? { fail Error.PublishedBranch }
+            }
+            pin(mut tx, entry, path)?
+        }
+        let published = read(mut tx, key)?
+        let meta = AuditMeta {
+            revision_id: revision_id.clone(),
+            action: "entry.publish",
+            actor: actor.clone(),
+            request_id: request_id.clone(),
+        }
+        record_revision(mut tx, published, meta, .None)?
+        published
+    }?
+}
+
+/// Withdraw the Entry's currently published revision without discarding drafts or historical revisions.
+pub fn withdraw(mut db: sanguine.storage.Connection, key: Key, expected: i64, revision_id: str,
+    actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let entry = read(mut tx, key)?
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != expected { fail Error.Conflict }
+        if entry.published_id != .Some(revision_id.clone()) { fail Error.Conflict }
+        if has_published_children(mut tx, key)? { fail Error.PublishedBranch }
+        clear_published(mut tx, entry, revision_id)?
+        let withdrawn = read(mut tx, key)?
+        let meta = AuditMeta {
+            revision_id: revision_id.clone(),
+            action: "entry.withdraw",
+            actor: actor.clone(),
+            request_id: request_id.clone(),
+        }
+        record_revision(mut tx, withdrawn, meta, .None)?
+        withdrawn
+    }?
+}
+
+/// Toggle an Entry's public visibility restriction (`restricted = true` hides the Entry and its
+/// subtree from public delivery and public reference expansion while keeping drafts intact).
+pub fn set_restricted(mut db: sanguine.storage.Connection, key: Key, expected: i64, restricted: bool,
+    actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let entry = read(mut tx, key)?
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != expected { fail Error.Conflict }
+        update_restricted(mut tx, entry, restricted)?
+        let updated = read(mut tx, key)?
+        record(mut tx, updated, "entry.visibility_changed", actor, request_id, .None)?
+        updated
     }?
 }
 

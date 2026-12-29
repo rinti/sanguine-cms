@@ -423,6 +423,23 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 10,
+            name: "entry public visibility",
+            statements: [
+                "ALTER TABLE entries ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0",
+                """
+                CREATE TRIGGER check_entry_restricted_insert BEFORE INSERT ON entries
+                WHEN typeof(NEW.restricted) <> 'integer' OR NEW.restricted NOT IN (0, 1)
+                BEGIN SELECT RAISE(ABORT, 'invalid restricted flag'); END
+                """,
+                """
+                CREATE TRIGGER check_entry_restricted_update BEFORE UPDATE OF restricted ON entries
+                WHEN typeof(NEW.restricted) <> 'integer' OR NEW.restricted NOT IN (0, 1)
+                BEGIN SELECT RAISE(ABORT, 'invalid restricted flag'); END
+                """,
+            ],
+        },
     ]
 }
 

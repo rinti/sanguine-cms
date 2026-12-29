@@ -36,7 +36,7 @@ pub fn root(mut db: sanguine.storage.Connection, space_id: str) -> Key
 pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT parent_id, position, slug, locale, type_key, version, draft_id, published_id, published_path, archived_at
+        SELECT parent_id, position, slug, locale, type_key, version, draft_id, published_id, published_path, archived_at, restricted
         FROM entries WHERE space_id = ? AND id = ?
         """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
     if rows.is_empty() { fail .Missing }
@@ -46,7 +46,7 @@ pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
         slug: text(row[2])?, locale: text(row[3])?, type_key: text(row[4])?,
         version: integer(row[5])?, draft_id: text(row[6])?,
         published_id: optional(row[7])?, published_path: optional(row[8])?,
-        archived_at: opt_integer(row[9])?,
+        archived_at: opt_integer(row[9])?, restricted: integer(row[10])? != 0,
     }
 }
 
@@ -272,6 +272,69 @@ priv fn pin(mut db: sanguine.storage.Connection, entry: Entry, path: str)
         _ => ?,
     }
     if changed != 1 { fail .Conflict }
+}
+
+priv fn pin_unroutable(mut db: sanguine.storage.Connection, entry: Entry)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let changed = db.execute("""
+        UPDATE entries SET published_id = draft_id, published_path = NULL, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ? AND draft_id = ?
+        """, [
+        .Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()),
+        .Integer(entry.version), .Text(entry.draft_id.clone()),
+    ])?
+    if changed != 1 { fail .Conflict }
+}
+
+priv fn clear_published(mut db: sanguine.storage.Connection, entry: Entry, revision_id: str)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let changed = db.execute("""
+        UPDATE entries SET published_id = NULL, published_path = NULL, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ? AND published_id = ?
+        """, [
+        .Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()),
+        .Integer(entry.version), .Text(revision_id.clone()),
+    ])?
+    if changed != 1 { fail .Conflict }
+}
+
+priv fn update_restricted(mut db: sanguine.storage.Connection, entry: Entry, restricted: bool)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let flag: i64 = if restricted { 1 } else { 0 }
+    let changed = db.execute("""
+        UPDATE entries SET restricted = ?, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ? AND archived_at IS NULL
+        """, [
+        .Integer(flag),
+        .Text(entry.key.space_id.clone()),
+        .Text(entry.key.id.clone()),
+        .Integer(entry.version),
+    ])?
+    if changed != 1 { fail .Conflict }
+}
+
+/// Return `true` iff `key` exists in its Space, is published (`published_id IS NOT NULL`),
+/// is non-archived and unrestricted (`restricted = 0`), and has no archived or restricted
+/// ancestor in the same Space. Reusable Entries may live beneath unpublished non-restricted
+/// container Entries without losing public visibility once published.
+pub fn is_publicly_visible(mut db: sanguine.storage.Connection, key: Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        WITH RECURSIVE chain(id, parent_id, archived_at, restricted) AS (
+            SELECT id, parent_id, archived_at, restricted FROM entries
+            WHERE space_id = ?1 AND id = ?2 AND published_id IS NOT NULL
+            UNION ALL
+            SELECT e.id, e.parent_id, e.archived_at, e.restricted
+            FROM entries e JOIN chain c ON e.space_id = ?1 AND e.id = c.parent_id
+        )
+        SELECT count(*), sum(CASE WHEN archived_at IS NOT NULL OR restricted <> 0 THEN 1 ELSE 0 END)
+        FROM chain
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    if rows.is_empty() { return false }
+    let total = integer(rows[0][0])?
+    if total == 0 { return false }
+    let blocked = opt_integer(rows[0][1])? ?? 0
+    blocked == 0
 }
 
 /// Look up the reserved identifiers only. Delivery still has to check visibility.

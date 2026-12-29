@@ -1,0 +1,896 @@
+namespace sanguine.entries
+
+priv fn reusable_registry() -> sanguine.schema.Registry fails { sanguine.schema.RegisterError } {
+    let reg = sanguine.schema.Registry.new()
+    reg.register(sanguine.schema.index_v1())?
+    reg.register(sanguine.schema.article_v1())?
+    reg.register(sanguine.schema.callout_v1())?
+    reg.register(sanguine.schema.reusable_article_v1())?
+    reg.register(sanguine.schema.linked_article_v1())?
+    reg
+}
+
+priv fn callout_json(tone: str, heading: str, body: str) -> str {
+    "{\"tone\":\"${tone}\",\"heading\":\"${heading}\",\"body\":\"${body}\"}"
+}
+
+priv fn callout_with_nested_json(tone: str, heading: str, body: str, target_ids: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("tone", tone)
+    w.field_str("heading", heading)
+    w.field_str("body", body)
+    w.key("related_callouts")
+    w.begin_array()
+    for i in 0..target_ids.len() {
+        w.begin_object()
+        w.field_str("id", "rc_${i}")
+        w.field_str("kind", "reusable_ref")
+        w.key("value")
+        w.begin_object()
+        w.field_str("target_id", target_ids[i])
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn article_with_callout_json(title: str, intro: str, callout_id: str, outro: str) -> str {
+    "{\"title\":\"${title}\",\"body\":[{\"id\":\"p_intro\",\"kind\":\"paragraph\",\"value\":{\"text\":\"${intro}\"}},{\"id\":\"p_callout\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${callout_id}\"}},{\"id\":\"p_outro\",\"kind\":\"paragraph\",\"value\":{\"text\":\"${outro}\"}}]}"
+}
+
+priv fn reusable_draft(slug: str, author: str, content: str, created_ms: i64 = 100) -> Draft {
+    Draft {
+        slug: slug.clone(),
+        author_id: author.clone(),
+        created_ms,
+        schema_version: 1,
+        content: content.clone(),
+    }
+}
+
+priv fn create_principal(mut db: sanguine.storage.Connection, space_id: str, id: str, name: str)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("""
+        INSERT INTO principals(space_id, id, kind, name, disabled)
+        VALUES (?, ?, 'user', ?, 0)
+        """, [.Text(space_id.clone()), .Text(id.clone()), .Text(name.clone())])?
+}
+
+priv fn grant_space_admin(mut db: sanguine.storage.Connection, space_id: str, principal_id: str)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("""
+        INSERT INTO policy_grants(space_id, kind, target, principal_id, group_id, action)
+        VALUES (?, 'space', ?, ?, NULL, 'admin')
+        """, [.Text(space_id.clone()), .Text(space_id.clone()), .Text(principal_id.clone())])?
+}
+
+priv fn preview_identity(space_id: str, principal_id: str, scope: str = "manage") -> sanguine.identity.Identity {
+    sanguine.identity.Identity {
+        space_id: space_id.clone(),
+        principal_id: principal_id.clone(),
+        kind: "user",
+        name: principal_id.clone(),
+        credential_id: "cred_${principal_id}",
+        scope: scope.clone(),
+        expires_ms: 999999999999,
+    }
+}
+
+priv fn expect_resolve_err(mut db: sanguine.storage.Connection, reg: sanguine.schema.Registry,
+    key: Key, opts: ResolveOptions) -> Error
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let _ = resolve(mut db, reg, key, opts) catch {
+        Error.Missing => return Error.Missing,
+        Error.Forbidden => return Error.Forbidden,
+        Error.InvalidQuery => return Error.InvalidQuery,
+        Error.Conflict => return Error.Conflict,
+        Error.InvalidDraft => return Error.InvalidDraft,
+        Error.Archived => return Error.Archived,
+        Error.Referenced => return Error.Referenced,
+        _ => ?,
+    }
+    assert false
+    Error.Conflict
+}
+
+priv fn capture_reusable_reg_err(reg: sanguine.schema.Registry, schema: sanguine.schema.Schema) -> sanguine.schema.RegisterError {
+    let copy = reg.clone()
+    match (try copy.register(schema)) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            sanguine.schema.RegisterError.InvalidVersion { version: 0 }
+        },
+    }
+}
+
+test "reusable schema flag, canonical JSON round-trip, reusable_only write checks, and pure extraction" {
+    let reg = reusable_registry()?
+    let callout = sanguine.schema.callout_v1()
+    let article = sanguine.schema.reusable_article_v1()
+
+    assert callout.reusable
+    assert !callout.routable()
+    assert !article.reusable
+    assert article.routable()
+    assert reg.is_reusable("callout", 1) == .Some(true)
+    assert reg.is_reusable("reusable_article", 1) == .Some(false)
+    assert reg.is_reusable("missing", 1).is_none()
+    assert reg.is_type_reusable("callout")
+    assert !reg.is_type_reusable("reusable_article")
+
+    // Canonical JSON emits `reusable` in ASCII order and `reusable_only: true` when set.
+    let callout_schema_json = callout.to_json()
+    let article_schema_json = article.to_json()
+    assert callout_schema_json.contains(r#""reusable":true,"type_key":"callout","version":1"#)
+    assert article_schema_json.contains(r#""reusable":false,"type_key":"reusable_article","version":1"#)
+    assert article_schema_json.contains(r#""constraints":{"allowed_types":["callout"],"multiple":false,"reusable_only":true}"#)
+
+    // Round-trip through Schema.from_json and Registry.from_json.
+    assert sanguine.schema.Schema.from_json(callout_schema_json)? == callout
+    assert sanguine.schema.Schema.from_json(article_schema_json)? == article
+    let reloaded_reg = sanguine.schema.Registry.from_json(reg.to_json())?
+    assert reloaded_reg.to_json() == reg.to_json()
+
+    // Backward compatibility: omitting "reusable" in JSON defaults to false.
+    let legacy_json = r#"{"fields":[{"constraints":{"format":"plain"},"help":"","key":"title","kind":"text","label":"Title","required":true}],"help":"","label":"Legacy","type_key":"legacy","version":1}"#
+    let legacy = sanguine.schema.Schema.from_json(legacy_json)?
+    assert !legacy.reusable
+    assert legacy.routable()
+
+    // Reject flipping `reusable` across versions of the same type_key.
+    let conflicting_v2 = sanguine.schema.Schema {
+        type_key: "callout",
+        version: 2,
+        label: "Conflicting Callout",
+        reusable: false,
+        fields: callout.fields.clone(),
+    }
+    let reg_err = capture_reusable_reg_err(reg, conflicting_v2)
+    assert reg_err.code() == "inconsistent_reusable"
+    assert reg_err.path() == ""
+
+    // Pure extraction returns sorted deduplicated reusable target IDs only.
+    let sample_payload = r#"{"title":"T","featured_callout":"c_b","body":[{"id":"p1","kind":"reusable_ref","value":{"target_id":"c_a"}},{"id":"p2","kind":"reusable_ref","value":{"target_id":"c_b"}}]}"#
+    assert reg.extract_reusable_ref_ids("reusable_article", 1, sample_payload)? == ["c_a", "c_b"]
+
+    // Enforce reusable_only at write time and forbid reusable Space roots.
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        // Cannot create a Space root with a reusable schema.
+        let bad_root_err = create_space_typed(
+            mut db,
+            reg,
+            "en",
+            "callout",
+            reusable_draft("", "editor", callout_json("info", "Root", "Nope")),
+        ) catch {
+            Error.InvalidDraft => {
+                Entry {
+                    key: Key { space_id: "", id: "rejected" },
+                    parent_id: .None,
+                    position: 0,
+                    slug: "",
+                    locale: "en",
+                    type_key: "callout",
+                    version: 0,
+                    draft_id: "",
+                    published_id: .None,
+                    published_path: .None,
+                }
+            },
+            _ => ?,
+        }
+        assert bad_root_err.key.id == "rejected"
+
+        let root_entry = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Home"}"#))?
+        let space_id = root_entry.key.space_id.clone()
+        create_principal(mut db, space_id, "admin1", "Admin")?
+        grant_space_admin(mut db, space_id, "admin1")?
+        let admin = preview_identity(space_id, "admin1")
+
+        // Create a routable article and a schema with an unconstrained reusable_only field.
+        let routable_art = create_typed(
+            mut db,
+            reg,
+            root_entry.key,
+            "en",
+            "article",
+            reusable_draft("regular", "admin1", r#"{"title":"Regular","reading_minutes":2,"featured":false,"category":"news","author":{"name":"Ada"}}"#),
+        )?
+        let any_reusable_schema = sanguine.schema.Schema {
+            type_key: "holder",
+            version: 1,
+            label: "Holder",
+            fields: [
+                sanguine.schema.Field {
+                    key: "embed",
+                    label: "Embed",
+                    required: true,
+                    kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                        allowed_types: [],
+                        multiple: false,
+                        reusable_only: true,
+                    }),
+                },
+            ],
+        }
+        let reg2 = reg.clone()
+        reg2.register(any_reusable_schema)?
+
+        // Referencing a routable Entry in a reusable_only field fails with `non_reusable_target`.
+        let holder_err = create_typed_for(
+            mut db,
+            reg2,
+            admin,
+            root_entry.key,
+            "en",
+            "holder",
+            reusable_draft("bad-holder", "admin1", "{\"embed\":\"${routable_art.key.id}\"}"),
+        ) catch {
+            sanguine.schema.ValidationError { code, path, .. } => {
+                assert code == "non_reusable_target"
+                assert path == "/embed"
+                routable_art.clone()
+            },
+            _ => {
+                assert false
+                routable_art.clone()
+            },
+        }
+        assert holder_err.key == routable_art.key
+
+        // Unauthorized principal referencing the same routable Entry gets generic `invalid_entry_ref`
+        // (never discloses that the target exists or is non-reusable).
+        create_principal(mut db, space_id, "viewer_none", "No Access")?
+        let no_access = preview_identity(space_id, "viewer_none")
+        let hidden_err = create_typed_for(
+            mut db,
+            reg2,
+            no_access,
+            root_entry.key,
+            "en",
+            "holder",
+            reusable_draft("bad-holder-2", "viewer_none", "{\"embed\":\"${routable_art.key.id}\"}"),
+        ) catch {
+            sanguine.schema.ValidationError { code, path, .. } => {
+                assert code == "invalid_entry_ref"
+                assert path == "/embed"
+                routable_art.clone()
+            },
+            _ => {
+                assert false
+                routable_art.clone()
+            },
+        }
+        assert hidden_err.key == routable_art.key
+    }
+}
+
+test "shared reusable callout across two articles: skip path reservation, draft isolation, live publish propagation" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.with_prefix("sanguine-reusable-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("cms.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+        let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = reusable_registry()?
+        let root_entry = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Root"}"#))?
+        let space_id = root_entry.key.space_id.clone()
+
+        // Unpublished container folder for reusable Entries — reusable callouts do NOT need a
+        // published parent path reservation.
+        let reusables_dir = create_typed(mut db, reg, root_entry.key, "en", "index", reusable_draft("reusables", "editor", r#"{"title":"Reusables"}"#))?
+        let callout = create_typed(
+            mut db,
+            reg,
+            reusables_dir.key,
+            "en",
+            "callout",
+            reusable_draft("promo-banner", "editor", callout_json("promo", "Spring Sale", "Save 20% today.")),
+        )?
+        let callout_r1 = callout.draft_id.clone()
+
+        // Publish reusable callout beneath unpublished container: skips public URL path reservation.
+        let callout = publish_typed(mut db, reg, callout.key, callout.version, callout_r1, "publisher", "req-pub-c1")?
+        assert callout.published_id == .Some(callout_r1.clone())
+        assert callout.published_path.is_none()
+        assert reservation(mut db, space_id, "en", "/reusables/promo-banner")?.is_none()
+        assert reservation(mut db, space_id, "en", "/promo-banner")?.is_none()
+
+        // Create two routable articles sharing the exact same reusable callout via reusable_ref Part.
+        let art_a = create_typed(
+            mut db,
+            reg,
+            root_entry.key,
+            "en",
+            "reusable_article",
+            reusable_draft("article-a", "editor", article_with_callout_json("Article A", "Intro A", callout.key.id, "Outro A")),
+        )?
+        let art_b = create_typed(
+            mut db,
+            reg,
+            root_entry.key,
+            "en",
+            "reusable_article",
+            reusable_draft("article-b", "editor", article_with_callout_json("Article B", "Intro B", callout.key.id, "Outro B")),
+        )?
+
+        // Stored revision JSON holds only the stable target Entry ID, never copied callout text.
+        let rev_a = revision(mut db, art_a.key, art_a.draft_id)?
+        assert rev_a.snapshot.content.contains(callout.key.id)
+        assert !rev_a.snapshot.content.contains("Spring Sale")
+        assert !rev_a.snapshot.content.contains(callout_r1)
+
+        // Publish root and both articles (routable types reserve public paths).
+        let root_pub = publish_typed(mut db, reg, root_entry.key, root_entry.version, root_entry.draft_id, "publisher", "req-pub-root")?
+        assert root_pub.published_path == .Some("/")
+        let art_a = publish_typed(mut db, reg, art_a.key, art_a.version, art_a.draft_id, "publisher", "req-pub-a")?
+        let art_b = publish_typed(mut db, reg, art_b.key, art_b.version, art_b.draft_id, "publisher", "req-pub-b")?
+        assert art_a.published_path == .Some("/article-a")
+        assert art_b.published_path == .Some("/article-b")
+
+        // Default mode (expand_depth = 0): returns stored target ID only, no expansion.
+        let default_a = resolve(mut db, reg, art_a.key, ResolveOptions { context: .Public })?
+        assert default_a.included.is_empty()
+        assert default_a.root.content.contains(callout.key.id)
+        assert !default_a.root.content.contains("Spring Sale")
+        assert !default_a.truncated_by_depth
+        assert !default_a.truncated_by_budget
+        assert !default_a.cycles_detected
+
+        // Opt-in expansion (expand_depth = 1): both articles expand callout v1.
+        let exp_opts = ResolveOptions { context: .Public, expand_depth: 1 }
+        let pub_a_v1 = resolve(mut db, reg, art_a.key, exp_opts)?
+        let pub_b_v1 = resolve(mut db, reg, art_b.key, exp_opts)?
+        assert pub_a_v1.included.len() == 1
+        assert pub_b_v1.included.len() == 1
+        let .Some(inc_a_v1) = pub_a_v1.find_included(callout.key.id) else { assert false; return }
+        let .Some(inc_b_v1) = pub_b_v1.find_included(callout.key.id) else { assert false; return }
+        assert inc_a_v1.revision_id == callout_r1
+        assert inc_a_v1.reusable
+        assert inc_a_v1.published_path.is_none()
+        assert inc_a_v1.content.contains("Spring Sale")
+        assert inc_b_v1 == inc_a_v1
+
+        // Edit a NEW callout draft without publishing: public resolution of BOTH articles is unchanged!
+        let callout = save_typed(
+            mut db,
+            reg,
+            callout.key,
+            callout.version,
+            reusable_draft("promo-banner", "editor", callout_json("warning", "Summer Flash Draft", "UNRELEASED_DRAFT_TEXT"), 200),
+        )?
+        let callout_r2 = callout.draft_id.clone()
+        assert callout_r2 != callout_r1
+        assert callout.published_id == .Some(callout_r1.clone())
+
+        let pub_a_after_draft = resolve(mut db, reg, art_a.key, exp_opts)?
+        let pub_b_after_draft = resolve(mut db, reg, art_b.key, exp_opts)?
+        assert pub_a_after_draft == pub_a_v1
+        assert pub_b_after_draft == pub_b_v1
+        assert !std.json.encode(pub_a_after_draft).contains("UNRELEASED_DRAFT_TEXT")
+        assert !std.json.encode(pub_a_after_draft).contains(callout_r2)
+
+        // Public context strictly forbids Draft root/target binding and rejects un-published pinned revisions.
+        assert expect_resolve_err(mut db, reg, art_a.key, ResolveOptions {
+            context: .Public,
+            root_revision: .Draft,
+        })? == Error.Forbidden
+        assert expect_resolve_err(mut db, reg, art_a.key, ResolveOptions {
+            context: .Public,
+            target_binding: .Draft,
+            expand_depth: 1,
+        })? == Error.Forbidden
+        assert expect_resolve_err(mut db, reg, callout.key, ResolveOptions {
+            context: .Public,
+            root_revision: .Pinned { revision_id: callout_r2.clone() },
+        })? == Error.Missing
+
+        // Publish the new callout draft: BOTH articles immediately resolve callout v2 with zero article edits!
+        let callout = publish_typed(mut db, reg, callout.key, callout.version, callout_r2, "publisher", "req-pub-c2")?
+        assert callout.published_id == .Some(callout_r2.clone())
+        assert callout.published_path.is_none()
+
+        let pub_a_v2 = resolve(mut db, reg, art_a.key, exp_opts)?
+        let pub_b_v2 = resolve(mut db, reg, art_b.key, exp_opts)?
+        let .Some(inc_a_v2) = pub_a_v2.find_included(callout.key.id) else { assert false; return }
+        let .Some(inc_b_v2) = pub_b_v2.find_included(callout.key.id) else { assert false; return }
+        assert inc_a_v2.revision_id == callout_r2
+        assert inc_a_v2.content.contains("Summer Flash Draft")
+        assert inc_a_v2.content.contains("UNRELEASED_DRAFT_TEXT")
+        assert inc_b_v2 == inc_a_v2
+    }
+}
+
+test "withdrawing, restricting, ancestor-restricting, missing, and cross-Space targets cause identical safe omission" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = reusable_registry()?
+
+        let root_a = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Alpha"}"#))?
+        let root_a = publish_typed(mut db, reg, root_a.key, root_a.version, root_a.draft_id)?
+        let folder = create_typed(mut db, reg, root_a.key, "en", "index", reusable_draft("snippets", "editor", r#"{"title":"Snippets"}"#))?
+        let callout = create_typed(
+            mut db,
+            reg,
+            folder.key,
+            "en",
+            "callout",
+            reusable_draft("disclaimer", "editor", callout_json("info", "Legal", "Terms apply.")),
+        )?
+        let callout = publish_typed(mut db, reg, callout.key, callout.version, callout.draft_id)?
+
+        // Article with both top-level featured_callout AND Composition reusable_ref Part.
+        let art_payload = "{\"title\":\"Guide\",\"featured_callout\":\"${callout.key.id}\",\"body\":[{\"id\":\"p1\",\"kind\":\"paragraph\",\"value\":{\"text\":\"Before\"}},{\"id\":\"p2\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${callout.key.id}\"}},{\"id\":\"p3\",\"kind\":\"paragraph\",\"value\":{\"text\":\"After\"}}]}"
+        let art = create_typed(mut db, reg, root_a.key, "en", "reusable_article", reusable_draft("guide", "editor", art_payload))?
+        let art = publish_typed(mut db, reg, art.key, art.version, art.draft_id)?
+
+        // Second article using rich_text entry_link to the same callout.
+        let rt_schema = sanguine.schema.Schema {
+            type_key: "rich_callout_article",
+            version: 1,
+            label: "Rich Callout Article",
+            fields: [
+                sanguine.schema.Field {
+                    key: "title",
+                    label: "Title",
+                    required: true,
+                    kind: .Text(sanguine.schema.TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+                },
+                sanguine.schema.Field {
+                    key: "body",
+                    label: "Body",
+                    required: true,
+                    kind: .RichText(sanguine.schema.RichTextConstraints.with_entry_links(["callout"])),
+                },
+            ],
+        }
+        let reg = reg.clone()
+        reg.register(rt_schema)?
+        let rt_payload = "{\"title\":\"Rich Guide\",\"body\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"text\",\"text\":\"See \"},{\"type\":\"entry_link\",\"target_id\":\"${callout.key.id}\",\"children\":[{\"type\":\"text\",\"text\":\"disclaimer\",\"marks\":[\"strong\"]}]},{\"type\":\"text\",\"text\":\".\"}]}]}}"
+        let rt_art = create_typed(mut db, reg, root_a.key, "en", "rich_callout_article", reusable_draft("rich-guide", "editor", rt_payload))?
+        let rt_art = publish_typed(mut db, reg, rt_art.key, rt_art.version, rt_art.draft_id)?
+
+        // Verify active reference still blocks archiving the callout once withdrawn.
+        let pub_rev = callout.published_id ?? ""
+        let callout = withdraw(mut db, callout.key, callout.version, pub_rev, "publisher", "req-withdraw")?
+        assert callout.published_id.is_none()
+        assert callout.published_path.is_none()
+        let archived_blocked = archive(mut db, callout.key, callout.version) catch {
+            Error.Referenced => callout.clone(),
+            _ => ?,
+        }
+        assert archived_blocked.archived_at.is_none()
+
+        // Case 1: Withdrawn callout — both expand_depth=0 and expand_depth=1 omit it completely.
+        let withdrawn_d0 = resolve(mut db, reg, art.key, ResolveOptions { context: .Public, expand_depth: 0 })?
+        let withdrawn_d1 = resolve(mut db, reg, art.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert withdrawn_d0 == withdrawn_d1
+        assert withdrawn_d1.included.is_empty()
+        assert !withdrawn_d1.root.content.contains(callout.key.id)
+        assert !withdrawn_d1.root.content.contains("featured_callout")
+        assert !withdrawn_d1.root.content.contains("reusable_ref")
+        assert !withdrawn_d1.root.content.contains("p2")
+        assert withdrawn_d1.root.content.contains("Before")
+        assert withdrawn_d1.root.content.contains("After")
+        assert !withdrawn_d1.truncated_by_depth
+        assert !withdrawn_d1.truncated_by_budget
+        assert !withdrawn_d1.cycles_detected
+
+        // Rich text entry_link to withdrawn target unwraps to plain text children with zero target_id disclosure.
+        let rt_withdrawn = resolve(mut db, reg, rt_art.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert rt_withdrawn.included.is_empty()
+        assert !rt_withdrawn.root.content.contains(callout.key.id)
+        assert !rt_withdrawn.root.content.contains("entry_link")
+        assert rt_withdrawn.root.content.contains("disclaimer")
+
+        // Case 2: Re-publish callout, then restrict it directly.
+        let callout = publish_typed(mut db, reg, callout.key, callout.version, callout.draft_id)?
+        let callout = set_restricted(mut db, callout.key, callout.version, true, "publisher", "req-restrict")?
+        assert callout.restricted
+
+        let restricted_d0 = resolve(mut db, reg, art.key, ResolveOptions { context: .Public, expand_depth: 0 })?
+        let restricted_d1 = resolve(mut db, reg, art.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert restricted_d0 == withdrawn_d0
+        assert restricted_d1 == withdrawn_d1
+        assert std.json.encode(restricted_d1) == std.json.encode(withdrawn_d1)
+        let rt_restricted = resolve(mut db, reg, rt_art.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert rt_restricted == rt_withdrawn
+
+        // Case 3: Unrestrict callout, then restrict its ancestor folder.
+        let _ = set_restricted(mut db, callout.key, callout.version, false, "publisher", "req-unrestrict")?
+        let folder = set_restricted(mut db, folder.key, folder.version, true, "publisher", "req-restrict-folder")?
+        let ancestor_restricted_d1 = resolve(mut db, reg, art.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert ancestor_restricted_d1 == withdrawn_d1
+        let _ = set_restricted(mut db, folder.key, folder.version, false)?
+
+        // Case 4: Compare with an article containing a nonexistent target ID and a cross-Space published callout ID.
+        let root_b = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Beta"}"#))?
+        let foreign_callout = create_typed(
+            mut db,
+            reg,
+            root_b.key,
+            "en",
+            "callout",
+            reusable_draft("foreign-promo", "editor", callout_json("promo", "Beta Secret", "Never cross spaces")),
+        )?
+        let foreign_callout = publish_typed(mut db, reg, foreign_callout.key, foreign_callout.version, foreign_callout.draft_id)?
+
+        // Use untyped create + reserve to simulate a revision carrying a missing or cross-Space ID.
+        let missing_payload = "{\"title\":\"Guide\",\"featured_callout\":\"nonexistent-id-000\",\"body\":[{\"id\":\"p1\",\"kind\":\"paragraph\",\"value\":{\"text\":\"Before\"}},{\"id\":\"p2\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"nonexistent-id-000\"}},{\"id\":\"p3\",\"kind\":\"paragraph\",\"value\":{\"text\":\"After\"}}]}"
+        let art_missing = create(mut db, root_a.key, "en", "reusable_article", reusable_draft("guide-missing", "editor", missing_payload))?
+        let art_missing = reserve(mut db, art_missing.key, art_missing.version, art_missing.draft_id)?
+        let resolved_missing = resolve(mut db, reg, art_missing.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert resolved_missing.root.content == withdrawn_d1.root.content
+        assert resolved_missing.included.is_empty()
+
+        let foreign_payload = "{\"title\":\"Guide\",\"featured_callout\":\"${foreign_callout.key.id}\",\"body\":[{\"id\":\"p1\",\"kind\":\"paragraph\",\"value\":{\"text\":\"Before\"}},{\"id\":\"p2\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${foreign_callout.key.id}\"}},{\"id\":\"p3\",\"kind\":\"paragraph\",\"value\":{\"text\":\"After\"}}]}"
+        let art_foreign = create(mut db, root_a.key, "en", "reusable_article", reusable_draft("guide-foreign", "editor", foreign_payload))?
+        let art_foreign = reserve(mut db, art_foreign.key, art_foreign.version, art_foreign.draft_id)?
+        let resolved_foreign = resolve(mut db, reg, art_foreign.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert resolved_foreign.root.content == withdrawn_d1.root.content
+        assert resolved_foreign.included.is_empty()
+        assert !std.json.encode(resolved_foreign).contains("Beta Secret")
+        assert !std.json.encode(resolved_foreign).contains(foreign_callout.key.id)
+    }
+}
+
+test "self-links, multi-hop cycles, shared diamonds, max-depth and total-node budget cutoffs" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = reusable_registry()?
+
+        let root = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Root"}"#))?
+        let root = publish_typed(mut db, reg, root.key, root.version, root.draft_id)?
+
+        // 1. Self-link: S -> S.
+        let self_c = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("self-c", "editor", callout_json("info", "Self", "Loop")))?
+        let self_c = save_typed(
+            mut db,
+            reg,
+            self_c.key,
+            self_c.version,
+            reusable_draft("self-c", "editor", callout_with_nested_json("info", "Self", "Loop", [self_c.key.id.clone()])),
+        )?
+        let self_c = publish_typed(mut db, reg, self_c.key, self_c.version, self_c.draft_id)?
+        let self_doc = resolve(mut db, reg, self_c.key, ResolveOptions { context: .Public, expand_depth: 3 })?
+        assert self_doc.included.is_empty()
+        assert self_doc.cycles_detected
+        assert !self_doc.truncated_by_depth
+        assert !self_doc.truncated_by_budget
+
+        // 2. Indirect multi-hop cycle: Art -> C1 -> C2 -> C3 -> C1.
+        let c1 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("c1", "editor", callout_json("info", "C1", "One")))?
+        let c2 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("c2", "editor", callout_json("info", "C2", "Two")))?
+        let c3 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("c3", "editor", callout_json("info", "C3", "Three")))?
+        let c1 = save_typed(mut db, reg, c1.key, c1.version, reusable_draft("c1", "editor", callout_with_nested_json("info", "C1", "One", [c2.key.id.clone()])))?
+        let c2 = save_typed(mut db, reg, c2.key, c2.version, reusable_draft("c2", "editor", callout_with_nested_json("info", "C2", "Two", [c3.key.id.clone()])))?
+        let c3 = save_typed(mut db, reg, c3.key, c3.version, reusable_draft("c3", "editor", callout_with_nested_json("info", "C3", "Three", [c1.key.id.clone()])))?
+        let c1 = publish_typed(mut db, reg, c1.key, c1.version, c1.draft_id)?
+        let c2 = publish_typed(mut db, reg, c2.key, c2.version, c2.draft_id)?
+        let c3 = publish_typed(mut db, reg, c3.key, c3.version, c3.draft_id)?
+
+        let cycle_art = create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "reusable_article",
+            reusable_draft("cycle-art", "editor", article_with_callout_json("Cycle Art", "Hi", c1.key.id, "Bye")),
+        )?
+        let cycle_art = publish_typed(mut db, reg, cycle_art.key, cycle_art.version, cycle_art.draft_id)?
+
+        let cycle_doc = resolve(mut db, reg, cycle_art.key, ResolveOptions { context: .Public, expand_depth: 6 })?
+        assert cycle_doc.included.len() == 3
+        assert cycle_doc.find_included(c1.key.id).is_some()
+        assert cycle_doc.find_included(c2.key.id).is_some()
+        assert cycle_doc.find_included(c3.key.id).is_some()
+        assert cycle_doc.cycles_detected
+        assert !cycle_doc.truncated_by_depth
+        assert !cycle_doc.truncated_by_budget
+
+        // 3. Shared diamond (NOT a cycle): Art -> Left, Art -> Right, Left -> Shared, Right -> Shared.
+        let shared = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("shared", "editor", callout_json("info", "Shared", "Leaf")))?
+        let shared = publish_typed(mut db, reg, shared.key, shared.version, shared.draft_id)?
+        let left = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("left", "editor", callout_with_nested_json("info", "Left", "L", [shared.key.id.clone()])))?
+        let left = publish_typed(mut db, reg, left.key, left.version, left.draft_id)?
+        let right = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("right", "editor", callout_with_nested_json("info", "Right", "R", [shared.key.id.clone()])))?
+        let right = publish_typed(mut db, reg, right.key, right.version, right.draft_id)?
+
+        let diamond_payload = "{\"title\":\"Diamond\",\"body\":[{\"id\":\"d1\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${left.key.id}\"}},{\"id\":\"d2\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${right.key.id}\"}}]}"
+        let diamond_art = create_typed(mut db, reg, root.key, "en", "reusable_article", reusable_draft("diamond", "editor", diamond_payload))?
+        let diamond_art = publish_typed(mut db, reg, diamond_art.key, diamond_art.version, diamond_art.draft_id)?
+        let diamond_doc = resolve(mut db, reg, diamond_art.key, ResolveOptions { context: .Public, expand_depth: 3 })?
+        assert diamond_doc.included.len() == 3
+        assert !diamond_doc.cycles_detected
+        assert !diamond_doc.truncated_by_depth
+        assert !diamond_doc.truncated_by_budget
+
+        // 4. Max-depth cutoff on chain: ChainArt -> N1 -> N2 -> N3 -> N4 (with N4 later restricted).
+        let n4 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("n4", "editor", callout_json("info", "N4", "Four")))?
+        let n4 = publish_typed(mut db, reg, n4.key, n4.version, n4.draft_id)?
+        let n3 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("n3", "editor", callout_with_nested_json("info", "N3", "Three", [n4.key.id.clone()])))?
+        let n3 = publish_typed(mut db, reg, n3.key, n3.version, n3.draft_id)?
+        let n2 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("n2", "editor", callout_with_nested_json("info", "N2", "Two", [n3.key.id.clone()])))?
+        let n2 = publish_typed(mut db, reg, n2.key, n2.version, n2.draft_id)?
+        let n1 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("n1", "editor", callout_with_nested_json("info", "N1", "One", [n2.key.id.clone()])))?
+        let n1 = publish_typed(mut db, reg, n1.key, n1.version, n1.draft_id)?
+        let chain_art = create_typed(mut db, reg, root.key, "en", "reusable_article", reusable_draft("chain", "editor", article_with_callout_json("Chain", "In", n1.key.id, "Out")))?
+        let chain_art = publish_typed(mut db, reg, chain_art.key, chain_art.version, chain_art.draft_id)?
+
+        let d1_res = resolve(mut db, reg, chain_art.key, ResolveOptions { context: .Public, expand_depth: 1 })?
+        assert d1_res.included.len() == 1
+        assert d1_res.find_included(n1.key.id).is_some()
+        assert d1_res.truncated_by_depth
+        assert !d1_res.truncated_by_budget
+
+        let d2_res = resolve(mut db, reg, chain_art.key, ResolveOptions { context: .Public, expand_depth: 2 })?
+        assert d2_res.included.len() == 2
+        assert d2_res.find_included(n1.key.id).is_some()
+        assert d2_res.find_included(n2.key.id).is_some()
+        assert d2_res.truncated_by_depth
+
+        let d4_res = resolve(mut db, reg, chain_art.key, ResolveOptions { context: .Public, expand_depth: 4 })?
+        assert d4_res.included.len() == 4
+        assert !d4_res.truncated_by_depth
+
+        // Restricting N4 makes depth 3 no longer see any visible child beyond depth 3 (no side-channel!).
+        let _ = set_restricted(mut db, n4.key, n4.version, true)?
+        let d3_hidden_leaf = resolve(mut db, reg, chain_art.key, ResolveOptions { context: .Public, expand_depth: 3 })?
+        assert d3_hidden_leaf.included.len() == 3
+        assert !d3_hidden_leaf.truncated_by_depth
+
+        // 5. Total expanded node budget cutoff.
+        let budget_2 = resolve(mut db, reg, chain_art.key, ResolveOptions { context: .Public, expand_depth: 4, max_nodes: 2 })?
+        assert budget_2.included.len() == 2
+        assert budget_2.truncated_by_budget
+        assert !budget_2.truncated_by_depth
+
+        let budget_0 = resolve(mut db, reg, chain_art.key, ResolveOptions { context: .Public, expand_depth: 2, max_nodes: 0 })?
+        assert budget_0.included.is_empty()
+        assert budget_0.truncated_by_budget
+
+        // 6. Hard cap rejections.
+        assert expect_resolve_err(mut db, reg, chain_art.key, ResolveOptions {
+            context: .Public,
+            expand_depth: HARD_MAX_EXPAND_DEPTH + 1,
+        })? == Error.InvalidQuery
+        assert expect_resolve_err(mut db, reg, chain_art.key, ResolveOptions {
+            context: .Public,
+            expand_depth: 1,
+            max_nodes: HARD_MAX_EXPANDED_NODES + 1,
+        })? == Error.InvalidQuery
+    }
+}
+
+test "AuthorizedPreview live per-hop view_draft enforcement, explicit revision binding, and cross-Space denial" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = reusable_registry()?
+
+        let root_a = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Alpha"}"#))?
+        let space_a = root_a.key.space_id.clone()
+        let root_b = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Beta"}"#))?
+        let space_b = root_b.key.space_id.clone()
+
+        create_principal(mut db, space_a, "admin_a", "Admin A")?
+        grant_space_admin(mut db, space_a, "admin_a")?
+        create_principal(mut db, space_a, "editor_part", "Partial Editor")?
+        create_principal(mut db, space_b, "admin_b", "Admin B")?
+        grant_space_admin(mut db, space_b, "admin_b")?
+
+        let admin_a = preview_identity(space_a, "admin_a")
+        let editor_part = preview_identity(space_a, "editor_part")
+        let admin_b = preview_identity(space_b, "admin_b")
+        let id_scope_only = preview_identity(space_a, "admin_a", "identity")
+
+        // Create two separate branches: public_branch (editor_part has view_draft) and secret_branch (no grant).
+        let pub_branch = create_typed(mut db, reg, root_a.key, "en", "index", reusable_draft("open", "admin_a", r#"{"title":"Open"}"#))?
+        let secret_branch = create_typed(mut db, reg, root_a.key, "en", "index", reusable_draft("secret", "admin_a", r#"{"title":"Secret"}"#))?
+        grant_entry_action(mut db, space_a, "editor_part", pub_branch.key.id, "view_draft")?
+
+        let callout_secret = create_typed(
+            mut db,
+            reg,
+            secret_branch.key,
+            "en",
+            "callout",
+            reusable_draft("secret-callout", "admin_a", callout_json("warning", "Classified", "TOP_SECRET_PAYLOAD")),
+        )?
+        let callout_open = create_typed(
+            mut db,
+            reg,
+            pub_branch.key,
+            "en",
+            "callout",
+            reusable_draft("open-callout", "admin_a", callout_with_nested_json("info", "Open v1", "Public note", [callout_secret.key.id.clone()])),
+        )?
+        let callout_open_pub = publish_typed(mut db, reg, callout_open.key, callout_open.version, callout_open.draft_id)?
+        let callout_open = save_typed(
+            mut db,
+            reg,
+            callout_open_pub.key,
+            callout_open_pub.version,
+            reusable_draft("open-callout", "admin_a", callout_with_nested_json("promo", "Open v2 Draft", "Draft note", [callout_secret.key.id.clone()]), 200),
+        )?
+
+        let art = create_typed(
+            mut db,
+            reg,
+            pub_branch.key,
+            "en",
+            "reusable_article",
+            reusable_draft("preview-art", "admin_a", article_with_callout_json("Draft Art v1", "In", callout_open.key.id, "Out")),
+        )?
+        let art_rev1 = art.draft_id.clone()
+        let art = save_typed(
+            mut db,
+            reg,
+            art.key,
+            art.version,
+            reusable_draft("preview-art", "admin_a", article_with_callout_json("Draft Art v2", "In2", callout_open.key.id, "Out2"), 300),
+        )?
+
+        // Admin in Space A sees full 2-hop draft preview including callout_secret.
+        let admin_preview = resolve(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: admin_a.clone() },
+            root_revision: .Draft,
+            target_binding: .Draft,
+            expand_depth: 2,
+        })?
+        assert admin_preview.root.content.contains("Draft Art v2")
+        assert admin_preview.included.len() == 2
+        let .Some(inc_open) = admin_preview.find_included(callout_open.key.id) else { assert false; return }
+        assert inc_open.content.contains("Open v2 Draft")
+        let .Some(inc_secret) = admin_preview.find_included(callout_secret.key.id) else { assert false; return }
+        assert inc_secret.content.contains("TOP_SECRET_PAYLOAD")
+
+        // Explicit pinned revision binding resolves art_rev1 with published target binding.
+        let pinned_preview = resolve(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: admin_a.clone() },
+            root_revision: .Pinned { revision_id: art_rev1.clone() },
+            target_binding: .Published,
+            expand_depth: 2,
+        })?
+        assert pinned_preview.root.revision_id == art_rev1
+        assert pinned_preview.root.content.contains("Draft Art v1")
+        assert pinned_preview.included.len() == 1
+        let .Some(inc_open_pub) = pinned_preview.find_included(callout_open.key.id) else { assert false; return }
+        assert inc_open_pub.content.contains("Open v1")
+
+        // Partial editor holds view_draft on art and callout_open, NOT on callout_secret:
+        // Hop 1 (callout_open) resolves, hop 2 (callout_secret) is omitted identically with zero leakage!
+        let part_preview = resolve(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: editor_part.clone() },
+            root_revision: .Draft,
+            target_binding: .Draft,
+            expand_depth: 2,
+        })?
+        assert part_preview.included.len() == 1
+        assert part_preview.find_included(callout_open.key.id).is_some()
+        assert part_preview.find_included(callout_secret.key.id).is_none()
+        let part_json = std.json.encode(part_preview)
+        assert !part_json.contains("TOP_SECRET_PAYLOAD")
+        assert !part_json.contains("Classified")
+        assert !part_json.contains(callout_secret.key.id)
+        assert !part_preview.truncated_by_depth
+        assert !part_preview.truncated_by_budget
+        assert !part_preview.cycles_detected
+
+        // Live permission revocation: remove view_draft on pub_branch, grant only on art.
+        let _ = db.execute(
+            "DELETE FROM policy_grants WHERE space_id = ? AND principal_id = 'editor_part'",
+            [.Text(space_a.clone())],
+        )?
+        grant_entry_action(mut db, space_a, "editor_part", art.key.id, "view_draft")?
+        let after_revoke = resolve(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: editor_part.clone() },
+            root_revision: .Draft,
+            target_binding: .Draft,
+            expand_depth: 2,
+        })?
+        assert after_revoke.included.is_empty()
+        assert !after_revoke.root.content.contains(callout_open.key.id)
+        assert !after_revoke.root.content.contains("reusable_ref")
+
+        // Disabling principal revokes root preview immediately.
+        let _ = db.execute(
+            "UPDATE principals SET disabled = 1 WHERE space_id = ? AND id = 'editor_part'",
+            [.Text(space_a.clone())],
+        )?
+        assert expect_resolve_err(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: editor_part },
+            root_revision: .Draft,
+        })? == Error.Missing
+
+        // Cross-Space actor denied with Missing; wrong scope denied with Forbidden.
+        assert expect_resolve_err(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: admin_b },
+            root_revision: .Draft,
+        })? == Error.Missing
+        assert expect_resolve_err(mut db, reg, art.key, ResolveOptions {
+            context: .AuthorizedPreview { actor: id_scope_only },
+            root_revision: .Draft,
+        })? == Error.Forbidden
+    }
+}
+
+test "cache invalidation dependency helpers: reusable_dependencies and published_dependents" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = reusable_registry()?
+
+        let root = create_space_typed(mut db, reg, "en", "index", reusable_draft("", "editor", r#"{"title":"Root"}"#))?
+        let root = publish_typed(mut db, reg, root.key, root.version, root.draft_id)?
+
+        // Chain: ArtA -> Callout1 -> Callout2 (all published), ArtA -> CalloutUnpub (unpublished),
+        // and ArtDraft -> Callout2 (draft-only).
+        let c2 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("c2", "editor", callout_json("info", "C2", "Leaf")))?
+        let c2 = publish_typed(mut db, reg, c2.key, c2.version, c2.draft_id)?
+        let c1 = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("c1", "editor", callout_with_nested_json("info", "C1", "Mid", [c2.key.id.clone()])))?
+        let c1 = publish_typed(mut db, reg, c1.key, c1.version, c1.draft_id)?
+        let c_unpub = create_typed(mut db, reg, root.key, "en", "callout", reusable_draft("c-unpub", "editor", callout_json("promo", "Soon", "Not live")))?
+
+        let art_a_payload = "{\"title\":\"Art A\",\"featured_callout\":\"${c_unpub.key.id}\",\"body\":[{\"id\":\"p1\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${c1.key.id}\"}}]}"
+        let art_a = create_typed(mut db, reg, root.key, "en", "reusable_article", reusable_draft("art-a", "editor", art_a_payload))?
+        let art_a = publish_typed(mut db, reg, art_a.key, art_a.version, art_a.draft_id)?
+
+        let art_draft = create_typed(mut db, reg, root.key, "en", "reusable_article", reusable_draft("art-draft", "editor", article_with_callout_json("Draft Only", "Hi", c2.key.id, "Bye")))?
+
+        // Forward reusable_dependencies returns sorted unique reusable Entry IDs (including
+        // unpublished reusable targets because publishing them invalidates ArtA's cache).
+        let .Some(art_a_pub) = art_a.published_id else { assert false; return }
+        let deps = reusable_dependencies(mut db, reg, art_a.key, art_a_pub)?
+        let expected_deps: Vec<str> = [c1.key.id.clone(), c2.key.id.clone(), c_unpub.key.id.clone()]
+        expected_deps.sort()
+        assert deps == expected_deps
+
+        // Depth 1 returns only direct reusable dependencies (c1 and c_unpub, not transitive c2).
+        let direct_deps = reusable_dependencies(mut db, reg, art_a.key, art_a_pub, 1)?
+        let expected_direct: Vec<str> = [c1.key.id.clone(), c_unpub.key.id.clone()]
+        expected_direct.sort()
+        assert direct_deps == expected_direct
+
+        // Reverse published_dependents for c2 returns published ArtA and C1, never draft-only art_draft!
+        let pub_deps = published_dependents(mut db, c2.key)?
+        let expected_pub_deps: Vec<str> = [art_a.key.id.clone(), c1.key.id.clone()]
+        expected_pub_deps.sort()
+        assert pub_deps == expected_pub_deps
+        assert !pub_deps.contains(art_draft.key.id)
+
+        // Restricting ArtA immediately excludes it from published_dependents.
+        let art_a = set_restricted(mut db, art_a.key, art_a.version, true)?
+        assert published_dependents(mut db, c2.key)? == [c1.key.id.clone()]
+
+        // Unrestricting restores it; withdrawing removes it.
+        let art_a = set_restricted(mut db, art_a.key, art_a.version, false)?
+        assert published_dependents(mut db, c2.key)? == expected_pub_deps
+        let _ = withdraw(mut db, art_a.key, art_a.version, art_a_pub)?
+        assert published_dependents(mut db, c2.key)? == [c1.key.id.clone()]
+
+        // Hard caps enforced on dependency helpers too.
+        let marker: Vec<str> = ["invalid_query"]
+        let bad_deps = reusable_dependencies(mut db, reg, art_a.key, art_a_pub, HARD_MAX_EXPAND_DEPTH + 1) catch {
+            Error.InvalidQuery => marker.clone(),
+            _ => ?,
+        }
+        assert bad_deps == marker
+        let bad_pub_deps = published_dependents(mut db, c2.key, HARD_MAX_EXPAND_DEPTH + 1) catch {
+            Error.InvalidQuery => marker.clone(),
+            _ => ?,
+        }
+        assert bad_pub_deps == marker
+    }
+}

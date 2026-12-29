@@ -31,6 +31,7 @@ Declare typed Entry references with `FieldKind.EntryRef(EntryRefConstraints)` in
 | `multiple` | `bool` | `false` (default) for a single target Entry ID string; `true` for a bounded JSON array of target Entry ID strings. |
 | `min_items` | `Option<i64>` | Valid only when `multiple` is `true` (`0..=max_items`). Rejected at registration when `multiple` is `false`. |
 | `max_items` | `Option<i64>` | Required when `multiple` is `true` (`1..=MAX_ENTRY_REF_ITEMS`, where `MAX_ENTRY_REF_ITEMS = 100`). Rejected at registration when `multiple` is `false`. |
+| `reusable_only` | `bool` | `false` (default); when `true`, restricts targets to schemas registered with `reusable: true` (emitted in canonical JSON only when `true`). See [Reusable Entries and bounded reference resolution](reusable-entries.md). |
 
 Wire values in revision JSON:
 
@@ -109,7 +110,8 @@ inside the SQLite write transaction:
 3. Target must **not be archived** (`archived_at IS NULL`).
 4. For actor-authorized writes (`*_for*`), the actor must hold `manage` scope in
    the Space and live `view_draft` permission on the target Entry.
-5. Only after steps 1–4 succeed is `allowed_types` checked (when non-empty).
+5. Only after steps 1–4 succeed are `allowed_types` (`disallowed_target_type`)
+   and `reusable_only` (`non_reusable_target`) checked.
 
 Missing, cross-Space, archived, syntactically invalid, and unauthorized targets
 (even when an unauthorized target also has a disallowed `type_key`) all return

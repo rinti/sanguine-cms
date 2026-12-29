@@ -25,6 +25,12 @@ Schemas are keyed by `(type_key, version)`:
 - `label`: required non-empty trimmed display label without ASCII control
   characters.
 - `help`: optional descriptive text without ASCII control characters.
+- `reusable`: boolean flag (`false` by default). Reusable types (`reusable: true`)
+  skip public URL path reservation on publication while keeping Space scoping,
+  Entry permissions, immutable revisions, and publication lifecycle. All
+  registered versions of a `type_key` must agree on `reusable`
+  (`inconsistent_reusable` otherwise). See
+  [Reusable Entries and bounded reference resolution](reusable-entries.md).
 - `fields`: ordered list of field definitions.
 
 Once registered in a `Registry`, a `(type_key, version)` definition is
@@ -48,14 +54,14 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 | `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_NESTING_DEPTH = 8` (`MAX_RECORD_DEPTH = 8`; top-level Entry fields are depth `0`; each nested `record` or `composition` Part record increments depth by `1`). |
 | `composition` | `min_items`, `max_items`, `parts` (per-kind `kind`, `label`, `help`, `min_count`, `max_count`, `fields`) | Ordered JSON array of typed Part objects shaped strictly as `{"id":"<opaque-id>","kind":"<part-kind>","value":{...}}`. Part records may contain nested `composition` fields (groups and single-kind homogeneous lists) up to `MAX_NESTING_DEPTH = 8`, `MAX_PARTS_PER_REVISION = 500`, and `MAX_REVISION_JSON_BYTES = 1048576`. See [Ordered Compositions of typed Parts](composition.md) for the wire format, Part ID lifecycle, structural operations, and fixtures. |
 | `rich_text` | `blocks`, `marks`, `links`, `entry_links`, `allowed_types`, `max_depth`, `max_chars` | Versioned structured JSON document (`{"version":1,"blocks":[...]}`) supporting `paragraph`, `heading` (`level` 1–6), `bullet_list`, `ordered_list`, `list_item`, inline `text` with sorted unique `marks` (`emphasis`, `strong`), non-nested external `link` nodes with strict `http://`/`https://` `href` validation, and optional internal `entry_link` nodes. Zero HTML storage or generation; includes deterministic plain-text projection. See [Structured rich text](rich-text.md). |
-| `entry_ref` | `allowed_types`, `multiple`, `min_items`, `max_items` | Typed reference to a non-archived Entry in the same Space. Single mode (`multiple: false`) stores a target Entry ID string; list mode (`multiple: true`) stores a bounded array of target Entry ID strings with required `max_items` in `1..=100` (`MAX_ENTRY_REF_ITEMS`). Optional `allowed_types` restricts target `type_key`. Backed by atomic reverse-usage tracking and archive guards. See [Typed Entry references and reverse usage](references.md). |
+| `entry_ref` | `allowed_types`, `multiple`, `min_items`, `max_items`, `reusable_only` | Typed reference to a non-archived Entry in the same Space. Single mode (`multiple: false`) stores a target Entry ID string; list mode (`multiple: true`) stores a bounded array of target Entry ID strings with required `max_items` in `1..=100` (`MAX_ENTRY_REF_ITEMS`). Optional `allowed_types` restricts target `type_key`, and `reusable_only: true` restricts targets to reusable Entry types (`reusable: true`). Backed by atomic reverse-usage tracking and archive guards. See [Typed Entry references and reverse usage](references.md) and [Reusable Entries and bounded reference resolution](reusable-entries.md). |
 
 ### Registration rejections
 
 `Registry.register` (and `Schema.validate_definition`) rejects:
 
 - Invalid `type_key`, `version < 1`, invalid `label`/`help`, or invalid field `key`.
-- Conflicting or duplicate `(type_key, version)` registrations (`duplicate_schema`).
+- Conflicting or duplicate `(type_key, version)` registrations (`duplicate_schema`), or conflicting `reusable` flags across versions of the same `type_key` (`inconsistent_reusable`).
 - Duplicate field keys within the top-level schema or any nested `record` (`duplicate_field_key`).
 - Impossible bounds: negative `min_length`/`max_length`, `min_length > max_length`, `max_length == 0` with `slug`/`url` format, or integer `min > max` (`invalid_bounds`).
 - Empty `enum` value lists (`empty_enum`), duplicate enum values (`duplicate_enum_value`), or blank/control enum options (`invalid_enum_value`).
@@ -74,7 +80,7 @@ JSON suitable for client code generation and authenticated schema discovery:
   independently of registration order.
 - Every emitted JSON object writes its keys in strict ASCII lexicographical
   order (`constraints`, `default` if present, `help`, `key`, `kind`, `label`,
-  `required`; and `fields`, `help`, `label`, `type_key`, `version`).
+  `required`; and `fields`, `help`, `label`, `reusable`, `type_key`, `version`).
 - Field arrays inside records and `values` arrays inside enums preserve their
   declared order.
 - `Registry.from_json` and `Schema.from_json` validate and round-trip canonical
@@ -156,6 +162,7 @@ Paths follow RFC 6901 JSON Pointer syntax (`""` for the root document,
 | `max_chars_exceeded` | `rich_text` total Unicode scalar character count exceeds `max_chars` |
 | `invalid_entry_ref` | Target Entry ID is malformed, missing, in another Space, archived, or inaccessible (`!view_draft`) — reported identically to prevent ID enumeration |
 | `disallowed_target_type` | Authorized non-archived target Entry's `type_key` is not in the field's `allowed_types` |
+| `non_reusable_target` | Authorized non-archived target Entry's schema is not marked `reusable: true` for a `reusable_only` `entry_ref` field or `reusable_ref` Part |
 
 ## Persistence and migration 8
 
@@ -203,6 +210,13 @@ inside a Composition Part (`sections` -> `rich_block` -> `content`). See
 Composition Parts (`ref_card` and `group`) carrying Entry references. See
 [Typed Entry references and reverse usage](references.md) and
 [`src/examples/references.blood`](../src/examples/references.blood).
+
+`sanguine.schema.callout_v1()` (`reusable: true`),
+`sanguine.schema.reusable_article_v1()`, and `sanguine.schema.reusable_ref_part(...)`
+demonstrate reusable Entry types and Composition Parts storing only stable
+target Entry IDs. See
+[Reusable Entries and bounded reference resolution](reusable-entries.md) and
+[`src/examples/reusable.blood`](../src/examples/reusable.blood).
 
 ## Verification
 

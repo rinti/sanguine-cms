@@ -379,3 +379,39 @@ test "version 8 upgrade adds archived_at, immutable entry_references, and archiv
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "upgrade from version 9 adds entries.restricted flag with validation triggers" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+
+        let _ = apply(mut db, migrations().slice(0, 9))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','root',NULL,0,'','en','index',1,'r1'),
+                       ('s','callout','root',0,'promo','en','callout',1,'r2')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+                VALUES ('s','root','r1','index','','editor',10,1,'{}'),
+                       ('s','callout','r2','callout','promo','editor',10,1,'{}')
+                """, [])?
+        }?
+
+        assert apply(mut db, migrations())?.version >= 10
+        let callout = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "callout" })?
+        assert !callout.restricted
+        // Valid toggles (1 and 0) succeed.
+        let _ = db.execute("UPDATE entries SET restricted = 1 WHERE space_id='s' AND id='callout'", [])?
+        assert sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "callout" })?.restricted
+        let _ = db.execute("UPDATE entries SET restricted = 0 WHERE space_id='s' AND id='callout'", [])?
+        assert !sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "callout" })?.restricted
+        // Out-of-range or wrong-type restricted values are rejected by trigger.
+        assert (try db.execute("UPDATE entries SET restricted = 2 WHERE space_id='s' AND id='callout'", [])) is .Err(.Constraint)
+        assert (try db.execute("UPDATE entries SET restricted = -1 WHERE space_id='s' AND id='callout'", [])) is .Err(.Constraint)
+        assert (try db.execute("UPDATE entries SET restricted = 'yes' WHERE space_id='s' AND id='callout'", [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
