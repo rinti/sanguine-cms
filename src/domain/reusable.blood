@@ -53,6 +53,7 @@ pub enum TargetBinding {
 /// stored visible target IDs only with an empty `included` list.
 pub struct ResolveOptions {
     pub context: ResolveContext,
+    pub require_published_ancestors: bool = false,
     pub root_revision: RevisionBinding = .Published,
     pub expand_depth: u64 = 0,
     pub max_nodes: u64 = DEFAULT_MAX_EXPANDED_NODES,
@@ -68,6 +69,7 @@ pub struct ResolvedEntry {
     pub entry_id: str,
     pub revision_id: str,
     pub slug: str,
+    pub title: str,
     pub locale: str,
     pub type_key: str,
     pub reusable: bool,
@@ -110,7 +112,7 @@ priv struct QueueItem {
 }
 
 priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    key: Key, context: ResolveContext, binding: RevisionBinding) -> Option<LoadedNode>
+    key: Key, context: ResolveContext, binding: RevisionBinding, strict_ancestors: bool) -> Option<LoadedNode>
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     if !sanguine.schema.valid_entry_id(key.id) { return .None }
     let entry = read(mut tx, key) catch {
@@ -121,7 +123,7 @@ priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguin
     let actor_actions: Vec<str> = []
     let chosen_rev: str = match context {
         .Public => {
-            if !is_publicly_visible(mut tx, key)? { return .None }
+            if !visible_chain(mut tx, key, strict_ancestors, false)? { return .None }
             let .Some(pub_id) = entry.published_id else { return .None }
             match binding {
                 .Published => pub_id.clone(),
@@ -156,7 +158,11 @@ priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguin
         Error.Missing => return .None,
         _ => ?,
     }
-    let .Some(schema) = registry.get(entry.type_key, rev.snapshot.schema_version) else {
+    if rev.type_key != entry.type_key { return .None }
+    let .Some(schema) = registry.get(rev.type_key, rev.snapshot.schema_version) else {
+        return .None
+    }
+    if strict_ancestors && context is .Public && schema.routable() && entry.published_path.is_none() {
         return .None
     }
     .Some(LoadedNode { entry, rev, schema, actor_actions })
@@ -195,7 +201,8 @@ priv fn to_resolved_entry(node: LoadedNode, redacted_content: str) -> ResolvedEn
         space_id: node.entry.key.space_id.clone(),
         entry_id: node.entry.key.id.clone(),
         revision_id: node.rev.id.clone(),
-        slug: node.entry.slug.clone(),
+        slug: node.rev.snapshot.slug.clone(),
+        title: node.rev.snapshot.title.clone(),
         locale: node.entry.locale.clone(),
         type_key: node.entry.type_key.clone(),
         reusable: node.schema.reusable,
@@ -250,7 +257,7 @@ pub fn resolve(mut db: sanguine.storage.Connection, registry: sanguine.schema.Re
     }
 
     db.snapshot { mut tx =>
-        let .Some(root_node) = load_visible_node(mut tx, registry, key, options.context, options.root_revision)? else {
+        let .Some(root_node) = load_visible_node(mut tx, registry, key, options.context, options.root_revision, options.require_published_ancestors)? else {
             fail Error.Missing
         }
 
@@ -296,7 +303,7 @@ pub fn resolve(mut db: sanguine.storage.Connection, registry: sanguine.schema.Re
                     .Some(cached) => cached,
                     .None => {
                         let tkey = Key { space_id: key.space_id.clone(), id: tid.clone() }
-                        let fresh = load_visible_node(mut tx, registry, tkey, options.context, target_rev_binding)?
+                        let fresh = load_visible_node(mut tx, registry, tkey, options.context, target_rev_binding, options.require_published_ancestors)?
                         target_cache.insert(tid.clone(), fresh.clone())
                         fresh
                     },

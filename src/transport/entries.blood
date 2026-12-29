@@ -6,6 +6,8 @@ priv const ENTRY_GET: u32 = 23
 priv const ENTRY_SAVE_DRAFT: u32 = 24
 priv const ENTRY_MOVE: u32 = 25
 priv const ENTRY_ARCHIVE: u32 = 26
+priv const ENTRY_PUBLISH: u32 = 29
+priv const ENTRY_WITHDRAW: u32 = 30
 
 priv enum EntryHttpError {
     Fault(Fault, str),
@@ -281,7 +283,7 @@ priv fn decode_move_entry(body: [u8]) -> sanguine.entries.MoveEntryInput fails {
     }
 }
 
-priv fn decode_archive_entry(body: [u8]) -> i64 fails { EntryHttpError } {
+priv fn decode_entry_guard(body: [u8], exact_revision: bool) -> (i64, str) fails { EntryHttpError } {
     if body.is_empty() { fail .Fault(.BadRequest, "") }
     let cur = std.json.Cursor.new(body)
     let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
@@ -290,6 +292,7 @@ priv fn decode_archive_entry(body: [u8]) -> i64 fails { EntryHttpError } {
     if !(kind is .Object) { fail .Fault(.BadRequest, "") }
 
     let expected_version: Option<i64> = .None
+    let revision_id = ""
     loop {
         let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
         let .Some(field) = next else { break }
@@ -301,12 +304,19 @@ priv fn decode_archive_entry(body: [u8]) -> i64 fails { EntryHttpError } {
                 if v < 1 { fail .Fault(.BadRequest, "/expected_version") }
                 expected_version = .Some(v)
             },
+            "revision_id" => {
+                if !exact_revision || !revision_id.is_empty() { fail .Fault(.BadRequest, "/revision_id") }
+                let id = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/revision_id") }
+                if !sanguine.schema.valid_entry_id(id) { fail .Fault(.BadRequest, "/revision_id") }
+                revision_id = id
+            },
             _ => fail .Fault(.BadRequest, "/$key"),
         }
     }
 
     let .Some(ev) = expected_version else { fail .Fault(.BadRequest, "/expected_version") }
-    ev
+    if exact_revision && revision_id.is_empty() { fail .Fault(.BadRequest, "/revision_id") }
+    (ev, revision_id)
 }
 
 priv fn entry_detail_response(status: u16, detail: sanguine.entries.EntryDetail) -> http.Response
@@ -352,9 +362,18 @@ priv fn entries_request(
             let moved = sanguine.entries.move_entry_managed(mut db, registry, actor, entry_id, input, request_id)?
             entry_detail_response(200, moved)?
         },
+        ENTRY_PUBLISH | ENTRY_WITHDRAW => {
+            let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            let (expected, revision_id) = decode_entry_guard(req.body_bytes(), true)?
+            let action: sanguine.entries.PublicationAction = if req.route_id == ENTRY_PUBLISH { .Publish } else { .Withdraw }
+            let detail = sanguine.entries.change_publication(
+                mut db, registry, actor, entry_id, action, expected, revision_id, request_id,
+            )?
+            entry_detail_response(200, detail)?
+        },
         ENTRY_ARCHIVE => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
-            let expected_version = decode_archive_entry(req.body_bytes())?
+            let (expected_version, _) = decode_entry_guard(req.body_bytes(), false)?
             let archived = sanguine.entries.archive_entry_managed(mut db, registry, actor, entry_id, expected_version, request_id)?
             entry_detail_response(200, archived)?
         },

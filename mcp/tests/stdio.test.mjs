@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 28);
+  assert.equal(toolsList.result.tools.length, 30);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -300,6 +300,10 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(byName.get("sanguine_get_entry").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_save_entry_draft").annotations.readOnlyHint, false);
   assert.equal(byName.get("sanguine_move_entry").annotations.readOnlyHint, false);
+  for (const name of ["sanguine_publish_entry", "sanguine_withdraw_entry"]) {
+    assert.equal(byName.get(name).annotations.destructiveHint, true);
+    assert.deepEqual(byName.get(name).inputSchema.required, ["id", "expected_version", "revision_id"]);
+  }
   assert.equal(byName.get("sanguine_archive_entry").annotations.destructiveHint, true);
   assert.equal(byName.get("sanguine_list_schemas").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_get_schema").annotations.readOnlyHint, true);
@@ -529,6 +533,31 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   });
   assert.equal(sectionEntry.isError, false);
   assert.equal(sectionEntry.payload.version, 1);
+
+  const target = { id: sectionEntry.payload.id, revision_id: sectionEntry.payload.draft_revision_id };
+  const publish = await client.callTool("sanguine_publish_entry", { ...target, expected_version: 1 });
+  assert.equal(publish.isError, false);
+  assert.equal(publish.payload.published_path, "/news");
+  assert.equal(publish.payload.published_revision_id, target.revision_id);
+  const stalePublish = await client.callTool("sanguine_publish_entry", { ...target, expected_version: 1 });
+  assert.equal(stalePublish.payload.error.status, 409);
+  const repeat = await client.callTool("sanguine_publish_entry", { ...target, expected_version: 2 });
+  assert.deepEqual(repeat.payload, publish.payload);
+  const changed = await client.callTool("sanguine_save_entry_draft", {
+    id: target.id, expected_version: 2, slug: "updates", content: { title: "Next" },
+  });
+  assert.equal(changed.payload.published_revision_id, target.revision_id);
+  const refreshed = await client.request("resources/read", { uri: "sanguine://entries" });
+  const [summary] = JSON.parse(refreshed.result.contents[0].text).items;
+  assert.equal(summary.published_path, "/news");
+  assert.equal(summary.draft_revision_id, changed.payload.draft_revision_id);
+  assert.notEqual(summary.draft_revision_id, summary.published_revision_id);
+  const withdrawn = await client.callTool("sanguine_withdraw_entry", { ...target, expected_version: summary.version });
+  assert.equal(withdrawn.isError, false);
+  assert.equal(withdrawn.payload.version, 4);
+  assert.equal(withdrawn.payload.published_revision_id, null);
+  assert.equal(withdrawn.payload.published_path, null);
+  assert.equal(withdrawn.payload.draft_revision_id, summary.draft_revision_id);
 
   const articleEntry = await client.callTool("sanguine_create_entry", {
     parent_id: sectionEntry.payload.id,

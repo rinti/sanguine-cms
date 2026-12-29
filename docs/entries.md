@@ -63,11 +63,12 @@ slashes, backslashes, `%`, `?` and `#` are rejected.
 
 Draft renames leave public reservations intact. Another draft can reuse the
 old slug, but cannot take the reserved path. Moving a branch with published
-content to another parent or changing a path with published children is
+content to another parent or changing a path with published descendants is
 blocked. Tree placement is independent of content history.
 
-These are trusted domain operations. The reservation functions provide
-storage for a future publication service. For schema-validated Entry writes
+The low-level `reserve`, `publish_typed` and `withdraw` functions are for trusted
+callers. For editorial changes use [the publication service](#publish-and-withdraw)
+to enforce permissions, ancestor visibility and live dependencies. For schema-validated Entry writes
 (`create_space_typed`, `create_typed`, `save_typed`) see the
 [versioned content schemas guide](schemas.md), for nested Composition
 structural operations (`edit_composition`, `edit_composition_with`) see
@@ -98,6 +99,57 @@ response schemas and [mcp.md](mcp.md) for the matching MCP tools and
 | `PUT /v1/manage/entries/{id}/draft` | `edit_any`, or `edit_own` on Entries owned by the caller | Appends a new immutable draft revision guarded by `expected_version`, validating `content` (and optional `title`, `slug`, `schema_version`), updating `entry_references`, and writing an `"entry.save"` audit/outbox event in one SQLite transaction. Never modifies `published_revision_id` or `published_path`. |
 | `POST /v1/manage/entries/{id}/move` | `move` on source and every affected descendant, plus `move` (and `create` for cross-parent moves) on `destination_parent_id` | Moves or reorders `{id}` to `destination_parent_id` at zero-based `position`, guarded by `expected_version`. Rejects cycles (`tree_cycle`), invalid/archived targets (`entry_archived`), sibling slug collisions (`duplicate_slug`), moving a branch containing any published Entry (`published_branch`), and out-of-range positions (`invalid_position`). Writes `"entry.move"` or `"entry.reorder"` atomically. |
 | `POST /v1/manage/entries/{id}/archive` | `delete` on `{id}` | Soft-archives an empty, unpublished, unreferenced non-root Entry guarded by `expected_version`. Rejects Space root (`cannot_modify_root`), already-archived Entries (`entry_archived`), published Entries or branches (`published_branch`), Entries with active children (`entry_has_children`), and Entries with active reverse usage (`entry_referenced`). Writes `"entry.archive"` atomically. |
+| `POST /v1/manage/entries/{id}/publish` | `view_draft` and `publish` on `{id}` | Publish the exact current draft and return `200` with Entry detail. |
+| `POST /v1/manage/entries/{id}/withdraw` | `view_draft` and `publish` on `{id}` | Withdraw the exact published revision and return `200` with current draft detail. |
+
+### Publish and withdraw
+
+Read the Entry and send exactly two fields in the JSON body. Use the positive
+integer `version` as `expected_version`. Set `revision_id` to `draft_revision_id`
+to publish or `published_revision_id` to withdraw. The response includes the
+updated pointers, version, path and permission-filtered **working draft**.
+Saving B while A is live leaves A at its existing path. Withdraw A using the
+version returned by the save. B remains available for private editing.
+
+Both routes call `sanguine.entries.change_publication(mut db, registry, actor,
+entry_id, action, expected_version, revision_id, request_id)`. Use `.Publish` or
+`.Withdraw` with an authenticated management actor. Each change rechecks the
+Entry permissions inside the SQLite write transaction. Missing, cross-Space
+and unreadable Entries all return the same `404`, including for callers with
+only `publish`. A reader without `publish` gets `403`. Malformed guards get
+`400`. A stale version or a revision that does not match the requested pointer
+returns `409 version_conflict`, including foreign revision IDs. Reload before
+retrying. A matching repeat publish at the **current** version returns the
+same detail without advancing the version or recording another event.
+
+- Publication validates the stored schema version, Part IDs and typed targets.
+  A required `entry_ref` field, including one in a nested Part, needs a visible
+  published target. A self-reference becomes live with its source. Unavailable
+  required targets return `422 invalid_entry_ref` with a `/content` pointer.
+  Optional references and inline links can point to unpublished Entries.
+  Public reads omit invisible targets.
+- The Space root supplies `/` even before it is published. Every non-root
+  ancestor must be published. Restrictions on the Entry or its ancestors
+  and unavailable ancestors block publication (`409 unpublished_parent`).
+  Routable Entries use the parent's **published** path and the selected
+  revision's slug. Reusable Entries have no public path. A reservation collision
+  returns `409 path_taken` within the Space and locale.
+- A published descendant blocks withdrawal or a public path change
+  (`409 published_branch`). A required reference from another Entry's
+  published revision blocks withdrawal (`409 entry_referenced`). Draft-only,
+  historical and optional references do not block withdrawal.
+- A change advances `version` once and records `entry.publish` or
+  `entry.withdraw` with the exact affected revision. The published pointer
+  selects active usage from the immutable reference index. Publication fills
+  missing usage rows for previously unindexed imports. Audit or outbox failure
+  rolls back the entire change. No new migration is needed.
+
+For a public domain read, call `sanguine.entries.read_published(mut db, registry, key)`.
+It returns a [ResolvedEntry](reusable-entries.md) from one snapshot with the
+published revision's slug, title and redacted content. Draft-only, withdrawn,
+archived, restricted, missing and cross-Space Entries fail with `Error.Missing`.
+The same visibility checks apply to reference targets. This build has no
+public delivery HTTP route.
 
 ### Anti-enumeration and error codes
 
@@ -164,8 +216,14 @@ with local_server() as server:
     assert created.status == 201, created.body
     entry = created.json()
 
-    saved = server.request("PUT", f"/v1/manage/entries/{entry['id']}/draft", json.dumps({
+    live = server.request("POST", f"/v1/manage/entries/{entry['id']}/publish", json.dumps({
         "expected_version": entry["version"],
+        "revision_id": entry["draft_revision_id"],
+    }).encode(), headers)
+    assert live.status == 200 and live.json()["published_path"] == "/welcome"
+
+    saved = server.request("PUT", f"/v1/manage/entries/{entry['id']}/draft", json.dumps({
+        "expected_version": live.json()["version"],
         "title": "Welcome Updated",
         "content": {
             "title": "Welcome Updated",
@@ -177,7 +235,15 @@ with local_server() as server:
         },
     }).encode(), headers)
     assert saved.status == 200, saved.body
-    print(saved.json()["slug"], "v" + str(saved.json()["version"]), saved.json()["title"])
+    draft = saved.json()
+    assert draft["published_revision_id"] == entry["draft_revision_id"]
+    result = server.request("POST", f"/v1/manage/entries/{entry['id']}/withdraw", json.dumps({
+        "expected_version": draft["version"],
+        "revision_id": draft["published_revision_id"],
+    }).encode(), headers)
+    assert result.status == 200 and result.json()["published_revision_id"] is None
+    assert result.json()["draft_revision_id"] == draft["draft_revision_id"]
+    print(result.json()["slug"], result.json()["version"], result.json()["title"])
 PY
 ```
 
@@ -187,9 +253,10 @@ Run the Entry domain tests, live HTTP integration tests, and MCP suite from the
 repository root:
 
 ```sh
-blood test src/domain/entries_tests.blood src/storage/migrations_tests.blood
+blood test src/domain/entries_tests.blood src/domain/publication_tests.blood src/storage/migrations_tests.blood
 blood build -o ./sanguine
 python3 -B tests/test_entries_api.py -v
+python3 -B tests/test_publication.py
 cd mcp && npm test
 ```
 

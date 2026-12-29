@@ -1,0 +1,107 @@
+namespace sanguine.entries
+
+test "publication pins A across draft B and withdraws only A" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space_id, root_id, admin, editor, _) = setup_manage_space(mut db)?
+        let a = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "article", slug: "first", title: "First",
+            content: r#"{"title":"Public A","internal_notes":"private","reading_minutes":4,"featured":false,"category":"news","author":{"name":"Editor"}}"#,
+        })?
+        let key = Key { space_id: space_id.clone(), id: a.id.clone() }
+        assert (try { let _ = read_published(mut db, reg, key)?; false } catch { Error.Missing => true, _ => ? })
+        let pv = grant_entry(mut db, admin, root_id, editor.principal_id, "publish", 1)?
+        assert (try { let _ = change_publication(mut db, reg, editor, a.id, .Publish, 1, a.draft_revision_id)?; false } catch { Error.Missing => true, _ => ? })
+        let _ = grant_entry(mut db, admin, root_id, editor.principal_id, "view_draft", pv)?
+        let live = change_publication(mut db, reg, editor, a.id, .Publish, 1, a.draft_revision_id)?
+        assert live.version == 2 && live.published_path == .Some("/first")
+        assert !live.content.contains("private")
+        let counts = table_counts(mut db)?
+        let repeat = change_publication(mut db, reg, editor, a.id, .Publish, 2, a.draft_revision_id)?
+        assert live == repeat && table_counts(mut db)? == counts
+        let b = save_draft_managed(mut db, reg, admin, a.id, SaveDraftInput {
+            expected_version: live.version, slug: .Some("second"), title: .Some("Second"),
+            content: r#"{"title":"Draft B","reading_minutes":5,"featured":true,"category":"news","author":{"name":"Owner"}}"#,
+        })?
+        let public_a = read_published(mut db, reg, key)?
+        assert public_a.revision_id == a.draft_revision_id
+        assert public_a.slug == "first" && public_a.title == "First" && public_a.published_path == .Some("/first")
+        assert public_a.content.contains("Public A") && !public_a.content.contains("private")
+        assert !public_a.content.contains("Draft B")
+        let foreign = Key { space_id: "another", id: key.id.clone() }
+        assert (try { let _ = read_published(mut db, reg, foreign)?; false } catch { Error.Missing => true, _ => ? })
+        let root_key = root(mut db, space_id)?
+        let hidden = set_restricted(mut db, root_key, 1, true)?
+        assert (try { let _ = read_published(mut db, reg, key)?; false } catch { Error.Missing => true, _ => ? })
+        let _ = set_restricted(mut db, root_key, hidden.version, false)?
+        assert (try { let _ = change_publication(mut db, reg, admin, a.id, .Publish, b.version, a.draft_revision_id)?; false } catch { Error.Conflict => true, _ => ? })
+        let off = change_publication(mut db, reg, admin, a.id, .Withdraw, b.version, a.draft_revision_id)?
+        assert off.version == 4 && off.draft_revision_id == b.draft_revision_id && off.content == b.content
+        assert off.published_revision_id.is_none() && off.published_path.is_none()
+        assert (try { let _ = read_published(mut db, reg, key)?; false } catch { Error.Missing => true, _ => ? })
+        assert revision(mut db, key, a.draft_revision_id)?.snapshot.content.contains("Public A")
+    }
+}
+
+test "publication revalidates stored schema and rejects legacy gaps in the ancestor chain" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space_id, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let root_key = root(mut db, space_id)?
+        let invalid = create(mut db, root_key, "en", "article", Draft {
+            slug: "bad", author_id: admin.principal_id.clone(), schema_version: 1, content: "{}", created_ms: 10,
+        })?
+        let counts = table_counts(mut db)?
+        assert (try { let _ = change_publication(mut db, reg, admin, invalid.key.id, .Publish, 1, invalid.draft_id)?; false } catch { sanguine.schema.ValidationError { .. } => true, _ => ? })
+        assert table_counts(mut db)? == counts
+        let folder = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "folder", title: "Folder", content: "{}",
+        })?
+        let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            parent_id: .Some(folder.id.clone()), type_key: "callout", slug: "note", title: "Note",
+            content: r#"{"tone":"info","heading":"Note","body":"Text"}"#,
+        })?
+        assert (try { let _ = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?; false } catch { Error.UnpublishedParent => true, _ => ? })
+        let key = Key { space_id, id: item.id.clone() }
+        let _ = publish_typed(mut db, reg, key, 1, item.draft_revision_id)?
+        assert (try { let _ = read_published(mut db, reg, key)?; false } catch { Error.Missing => true, _ => ? })
+        let root_draft = read(mut db, root_key)?
+        let live = change_publication(mut db, reg, admin, root_id, .Publish, 1, root_draft.draft_id)?
+        assert (try { let _ = change_publication(mut db, reg, admin, root_id, .Withdraw, live.version, root_draft.draft_id)?; false } catch { Error.PublishedBranch => true, _ => ? })
+    }
+}
+
+test "publication indexes untyped imports and tracks only the live required reference" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space_id, _, admin, _, _) = setup_manage_space(mut db)?
+        let target = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "callout", slug: "note", title: "Note",
+            content: r#"{"tone":"info","heading":"Note","body":"Text"}"#,
+        })?
+        let root_key = root(mut db, space_id)?
+        let source = create(mut db, root_key, "en", "reusable_article", Draft {
+            slug: "guide", author_id: admin.principal_id.clone(), schema_version: 1, created_ms: 10,
+            content: "{\"title\":\"Guide\",\"body\":[{\"id\":\"p1\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${target.id}\"}}]}",
+        })?
+        let _ = change_publication(mut db, reg, admin, target.id, .Publish, 1, target.draft_revision_id)?
+        let live = change_publication(mut db, reg, admin, source.key.id, .Publish, 1, source.draft_id)?
+        let query = UsageQuery { target_id: target.id.clone() }
+        let usage = reverse_usage(mut db, admin, query)?
+        assert usage.items.len() == 1 && usage.items[0].in_published && usage.items[0].in_draft
+        assert (try {
+            let _ = change_publication(mut db, reg, admin, target.id, .Withdraw, 2, target.draft_revision_id)?
+            false
+        } catch { Error.Referenced => true, _ => ? })
+        let _ = change_publication(mut db, reg, admin, live.id, .Withdraw, live.version, source.draft_id)?
+        let draft_usage = reverse_usage(mut db, admin, query)?
+        assert !draft_usage.items[0].in_published && draft_usage.items[0].in_draft
+        let _ = change_publication(mut db, reg, admin, target.id, .Withdraw, 2, target.draft_revision_id)?
+    }
+}

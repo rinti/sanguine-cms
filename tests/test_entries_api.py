@@ -46,7 +46,7 @@ def rich_doc_with_entry_link(target_id, label="See target", intro="Intro text"):
     }
 
 
-class EntriesApiIntegration(unittest.TestCase):
+class EntryApiCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -142,6 +142,8 @@ class EntriesApiIntegration(unittest.TestCase):
             )
             conn.commit()
 
+
+class EntriesApiIntegration(EntryApiCase):
     def test_create_fetch_nested_composition_rich_text_entry_ref_round_trip_and_draft_preserves_published(self):
         root_id = self.space_root_id()
         self.assertIsNotNone(root_id)

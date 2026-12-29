@@ -599,7 +599,7 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
             path.push(entry.slug)
         }
         if entry.published_path is .Some(previous) {
-            if previous != path && has_published_children(mut tx, key)? { fail Error.PublishedBranch }
+            if previous != path && has_published_descendants(mut tx, key)? { fail Error.PublishedBranch }
         }
         pin(mut tx, entry, path)?
         record(mut tx, entry, "entry.reserve", actor, request_id, .None)?
@@ -612,7 +612,7 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
 /// - When the schema has `reusable: true`, skips public URL path reservation (`published_path = NULL`)
 ///   and does not require an ancestor to hold a public path reservation.
 /// - When the schema is routable (`reusable: false`), reserves the derived public path from the
-///   published parent just like `reserve`.
+///   published parent, using / as the Space root even before root publication.
 pub fn publish_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     key: Key, expected: i64, revision_id: str, actor: str = "local", request_id: str = "") -> Entry
     needs { sanguine.storage.SQLite, std.sys.Clock }
@@ -621,45 +621,7 @@ pub fn publish_typed(mut db: sanguine.storage.Connection, registry: sanguine.sch
         let entry = read(mut tx, key)?
         if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
-        let rev = revision(mut tx, key, revision_id)?
-        let .Some(schema) = registry.get(entry.type_key, rev.snapshot.schema_version) else {
-            let issue = sanguine.schema.ValidationIssue {
-                code: "unknown_schema",
-                path: "",
-                message: "content type or schema version is not registered",
-            }
-            fail sanguine.schema.ValidationError {
-                code: issue.code.clone(),
-                path: issue.path.clone(),
-                message: issue.message.clone(),
-                issues: [issue],
-            }
-        }
-        schema.validate_persisted_json(rev.snapshot.content)?
-        if !schema.routable() {
-            pin_unroutable(mut tx, entry)?
-        } else {
-            let path = "/"
-            if entry.parent_id is .Some(id) {
-                let parent = read(mut tx, Key { space_id: key.space_id.clone(), id: id.clone() })?
-                let .Some(base) = parent.published_path else { fail Error.UnpublishedParent }
-                if base != "/" { path = "$base/" }
-                path.push(entry.slug)
-            }
-            if entry.published_path is .Some(previous) {
-                if previous != path && has_published_children(mut tx, key)? { fail Error.PublishedBranch }
-            }
-            pin(mut tx, entry, path)?
-        }
-        let published = read(mut tx, key)?
-        let meta = AuditMeta {
-            revision_id: revision_id.clone(),
-            action: "entry.publish",
-            actor: actor.clone(),
-            request_id: request_id.clone(),
-        }
-        record_revision(mut tx, published, meta, .None)?
-        published
+        publish_head(mut tx, registry, entry, actor, request_id, false)?
     }?
 }
 
@@ -672,17 +634,7 @@ pub fn withdraw(mut db: sanguine.storage.Connection, key: Key, expected: i64, re
         if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected { fail Error.Conflict }
         if entry.published_id != .Some(revision_id.clone()) { fail Error.Conflict }
-        if has_published_children(mut tx, key)? { fail Error.PublishedBranch }
-        clear_published(mut tx, entry, revision_id)?
-        let withdrawn = read(mut tx, key)?
-        let meta = AuditMeta {
-            revision_id: revision_id.clone(),
-            action: "entry.withdraw",
-            actor: actor.clone(),
-            request_id: request_id.clone(),
-        }
-        record_revision(mut tx, withdrawn, meta, .None)?
-        withdrawn
+        withdraw_live(mut tx, entry, revision_id, actor, request_id)?
     }?
 }
 

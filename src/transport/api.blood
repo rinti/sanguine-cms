@@ -142,7 +142,7 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         FOLDERS_LIST | FOLDERS_CREATE | ASSETS_LIST | ASSETS_UPLOAD | ASSET_GET | ASSET_PATCH | ASSET_ARCHIVE | ASSET_CONTENT | ASSET_VARIANTS | ASSET_VARIANT => {
             media_api(path, media_dir, max_upload_bytes, actor, req, variants, request_id) catch { fault => problem(fault) }
         },
-        ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE => {
+        ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE | ENTRY_PUBLISH | ENTRY_WITHDRAW => {
             entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
         },
         SCHEMAS_LIST | SCHEMA_GET => {
@@ -193,6 +193,8 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Put, "/v1/manage/entries/{id}/draft", ENTRY_SAVE_DRAFT)?
         builder.add(.Post, "/v1/manage/entries/{id}/move", ENTRY_MOVE)?
         builder.add(.Post, "/v1/manage/entries/{id}/archive", ENTRY_ARCHIVE)?
+        builder.add(.Post, "/v1/manage/entries/{id}/publish", ENTRY_PUBLISH)?
+        builder.add(.Post, "/v1/manage/entries/{id}/withdraw", ENTRY_WITHDRAW)?
         builder.add(.Get, "/v1/manage/schemas", SCHEMAS_LIST)?
         builder.add(.Get, "/v1/manage/schemas/{type_key}", SCHEMA_GET)?
     }

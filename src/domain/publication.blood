@@ -1,0 +1,168 @@
+namespace sanguine.entries
+
+@derive(Copy, Eq, Show)
+pub enum PublicationAction {
+    Publish,
+    Withdraw,
+}
+
+/// One policy and concurrency boundary for management and future scheduled changes.
+/// The supplied actor must have been authenticated by the caller.
+pub fn change_publication(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, entry_id: str, action: PublicationAction,
+    expected_version: i64, revision_id: str, request_id: str = "") -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.actions.contains("publish") { fail Error.Forbidden }
+        if entry.version != expected_version { fail Error.Conflict }
+        if entry.archived_at.is_some() { fail Error.Archived }
+
+        let updated = match action {
+            .Publish => {
+                if entry.draft_id != revision_id { fail Error.Conflict }
+                publish_head(mut tx, registry, entry, actor.principal_id, request_id, true)?
+            },
+            .Withdraw => {
+                if entry.published_id != .Some(revision_id.clone()) { fail Error.Conflict }
+                check_live_dependents(mut tx, registry, entry.key)?
+                withdraw_live(mut tx, entry, revision_id, actor.principal_id, request_id)?
+            },
+        }
+        build_entry_detail(mut tx, registry, actor, updated)?
+    }?
+}
+
+/// Trusted publish_typed fixtures may use unpublished reusable containers.
+/// Managed changes require visible ancestors and live required targets.
+priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    entry: Entry, actor: str, request_id: str, managed: bool) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let rev = revision(mut tx, entry.key, entry.draft_id)?
+    if rev.type_key != entry.type_key || rev.snapshot.slug != entry.slug { fail .InvalidDraft }
+    validate(rev.snapshot, entry.parent_id.is_none())?
+    let .Some(schema) = registry.get(rev.type_key, rev.snapshot.schema_version) else {
+        fail unknown_schema_error()
+    }
+    schema.validate_persisted_json(rev.snapshot.content)?
+    if managed {
+        if !visible_chain(mut tx, entry.key, true, true)? { fail .UnpublishedParent }
+        check_publication_references(mut tx, registry, entry, rev, schema)?
+    }
+
+    let path: Option<str> = .None
+    if schema.routable() {
+        let base = "/"
+        if entry.parent_id is .Some(id) {
+            let parent = read(mut tx, Key { space_id: entry.key.space_id.clone(), id: id.clone() })?
+            if parent.parent_id.is_some() {
+                let .Some(prefix) = parent.published_path else { fail .UnpublishedParent }
+                base = "$prefix/"
+            }
+            base.push(rev.snapshot.slug)
+        }
+        path = .Some(base)
+    }
+    if entry.published_id == .Some(rev.id.clone()) && entry.published_path == path {
+        return entry.clone()
+    }
+    if entry.published_path.is_some() && entry.published_path != path && has_published_descendants(mut tx, entry.key)? {
+        fail .PublishedBranch
+    }
+    match path {
+        .Some(url) => pin(mut tx, entry, url)?,
+        .None => pin_unroutable(mut tx, entry)?,
+    }
+    record(mut tx, entry, "entry.publish", actor, request_id, .None)?
+    read(mut tx, entry.key)?
+}
+
+/// Reuse the delivery read in the writer's snapshot. A required target must
+/// resolve to a public projection even when its own working draft has changed.
+priv fn check_publication_references(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    entry: Entry, rev: Revision, schema: sanguine.schema.Schema)
+    needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let refs = schema.extract_references(rev.snapshot.content)?
+    validate_extracted_references(mut tx, registry, entry.key.space_id, refs, .None)?
+    let checked: Set<str> = Set.new()
+    for ref in refs {
+        if !ref.required || ref.target_entry_id == entry.key.id { continue }
+        if !checked.insert(ref.target_entry_id.clone()) { continue }
+        let target = Key { space_id: entry.key.space_id.clone(), id: ref.target_entry_id.clone() }
+        let available = try {
+            let _ = read_published(mut tx, registry, target)?
+            true
+        } catch {
+            Error.Missing => false,
+            sanguine.schema.ValidationError { .. } => false,
+            _ => ?,
+        }
+        if !available { finalize_ref_issues([unavailable_ref_issue(ref.field_path)])? }
+    }
+    // Typed writes already index the whole revision atomically. Older
+    // untyped imports can have no index at all, so fill it before pinning.
+    if !refs.is_empty() {
+        let rows = tx.query("""
+            SELECT count(*) FROM entry_references
+            WHERE space_id = ? AND source_entry_id = ? AND source_revision_id = ?
+            """, [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()), .Text(rev.id.clone())])?
+        let count = integer(rows[0][0])?
+        if count == 0 {
+            insert_entry_references(mut tx, entry.key, rev.id, refs)?
+        } else if count != refs.len().to_i64() {
+            fail .InvalidDraft
+        }
+    }
+}
+
+priv fn withdraw_live(mut tx: sanguine.storage.Connection, entry: Entry, revision_id: str,
+    actor: str, request_id: str) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if has_published_descendants(mut tx, entry.key)? { fail .PublishedBranch }
+    clear_published(mut tx, entry, revision_id)?
+    record_revision(mut tx, entry, AuditMeta {
+        revision_id: revision_id.clone(),
+        action: "entry.withdraw",
+        actor: actor.clone(),
+        request_id: request_id.clone(),
+    }, .None)?
+    read(mut tx, entry.key)?
+}
+
+/// Usage is append-only. Join through the live pointer, then interpret each
+/// candidate once with its own immutable schema version, including nested Parts.
+priv fn check_live_dependents(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, key: Key)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = tx.query("""
+        SELECT DISTINCT s.id, s.published_id
+        FROM entry_references r
+        JOIN entries s ON s.space_id = r.space_id AND s.id = r.source_entry_id
+            AND s.published_id = r.source_revision_id
+        WHERE r.space_id = ?1 AND r.target_entry_id = ?2 AND s.id <> ?2
+            AND r.usage_kind = 'entry_ref' AND s.archived_at IS NULL
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    for row in rows {
+        let source = Key { space_id: key.space_id.clone(), id: text(row[0])? }
+        let rev = revision(mut tx, source, text(row[1])?)?
+        let refs = registry.extract_references(rev.type_key, rev.snapshot.schema_version, rev.snapshot.content) catch {
+            sanguine.schema.ValidationError { .. } => fail .Referenced,
+        }
+        for ref in refs {
+            if ref.required && ref.target_entry_id == key.id { fail .Referenced }
+        }
+    }
+}
+
+/// Read the public projection from one snapshot. No draft fallback, private
+/// fields, editorial metadata or IDs of invisible reference targets.
+pub fn read_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key) -> ResolvedEntry needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let doc = resolve(mut db, registry, key, ResolveOptions {
+        context: .Public, require_published_ancestors: true,
+    })?
+    doc.root
+}

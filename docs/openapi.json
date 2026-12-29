@@ -722,6 +722,61 @@
         }
       }
     },
+    "/v1/manage/entries/{id}/publish": {
+      "post": {
+        "operationId": "publishEntry",
+        "summary": "Publish the exact current draft revision",
+        "description": "Requires view_draft and publish. Checks schema, live required references, ancestors and path. Repeating the current publication at the current version returns unchanged detail without events. Stale versions and mismatched revision IDs return 409.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryPublication"}}}},
+        "responses": {
+          "200": {
+            "description": "Updated Entry metadata and current draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/withdraw": {
+      "post": {
+        "operationId": "withdrawEntry",
+        "summary": "Withdraw the exact published revision and retain the draft",
+        "description": "Requires view_draft and publish. Published descendants or required references from other published Entries block withdrawal. Stale versions and mismatched revision IDs return 409.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryPublication"}}}},
+        "responses": {
+          "200": {
+            "description": "Updated Entry metadata and current draft revision",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/schemas": {
       "get": {
         "operationId": "listSchemas",
@@ -1300,6 +1355,15 @@
           "expected_version": {"type": "integer", "minimum": 1, "format": "int64"},
           "destination_parent_id": {"type": "string", "minLength": 1},
           "position": {"type": "integer", "minimum": 0, "format": "int64"}
+        }
+      },
+      "EntryPublication": {
+        "type": "object",
+        "required": ["expected_version", "revision_id"],
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$", "description": "Use draft_revision_id to publish and published_revision_id to withdraw."}
         }
       },
       "EntryArchive": {

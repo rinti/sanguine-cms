@@ -115,6 +115,17 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
+const PUBLICATION_INPUT: JsonSchema = {
+  type: "object",
+  required: ["id", "expected_version", "revision_id"],
+  additionalProperties: false,
+  properties: {
+    id: { type: "string", minLength: 1, description: "Entry ID in the authenticated Space." },
+    expected_version: { type: "integer", minimum: 1, description: "Current Entry version." },
+    revision_id: { type: "string", minLength: 1, maxLength: 128, description: "Exact revision ID to publish or withdraw." },
+  },
+};
+
 export const TOOLS: readonly ToolDefinition[] = [
   {
     name: "sanguine_health",
@@ -959,6 +970,30 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
   {
+    name: "sanguine_publish_entry",
+    description: "Publish the current draft_revision_id at the current Entry version. A matching live head is unchanged.",
+    operationId: "publishEntry",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/publish",
+    auth: "manage",
+    requestKind: "json",
+    pathParams: ["id"],
+    inputSchema: PUBLICATION_INPUT,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_withdraw_entry",
+    description: "Withdraw the current published_revision_id while preserving any newer draft.",
+    operationId: "withdrawEntry",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/withdraw",
+    auth: "manage",
+    requestKind: "json",
+    pathParams: ["id"],
+    inputSchema: PUBLICATION_INPUT,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_list_schemas",
     description: "List content types and schema versions available to the caller in their Space, filtered to permitted fields and annotated with editable and public flags.",
     operationId: "listSchemas",
@@ -1052,7 +1087,7 @@ export const RESOURCES: readonly ResourceDefinition[] = [
   {
     uri: "sanguine://entries",
     name: "Authorized Root Entries",
-    description: "Authorized Space-root child Entries from GET /v1/manage/entries.",
+    description: "Authorized Space-root children with current versions, draft and published revision IDs and published paths.",
     mimeType: "application/json",
   },
   {

@@ -148,6 +148,7 @@ pub fn RichTextConstraints.with_entry_links(allowed_types: Vec<str> = []) -> Ric
 /// whether the field requires a reusable Entry target (`reusable_only`).
 @derive(Eq, Show)
 pub struct ExtractedReference {
+    pub required: bool = false,
     pub target_entry_id: str,
     pub field_path: str,
     pub usage_kind: str,
@@ -2964,6 +2965,7 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
                             field_path,
                             usage_kind: "entry_ref",
                             allowed_types: c.allowed_types.clone(),
+                            required: field.required,
                             reusable_only: c.reusable_only,
                         })
                     }
@@ -2975,6 +2977,7 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
                                 field_path: pointer_push(field_path, std.text.show(i)),
                                 usage_kind: "entry_ref",
                                 allowed_types: c.allowed_types.clone(),
+                                required: field.required,
                                 reusable_only: c.reusable_only,
                             })
                         }

@@ -246,10 +246,16 @@ priv fn place(mut db: sanguine.storage.Connection, entry: Entry, parent: Key, po
     if changed != 1 { fail .Conflict }
 }
 
-priv fn has_published_children(mut db: sanguine.storage.Connection, key: Key) -> bool
+priv fn has_published_descendants(mut db: sanguine.storage.Connection, key: Key) -> bool
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT 1 FROM entries WHERE space_id = ? AND parent_id = ? AND published_id IS NOT NULL LIMIT 1
+        WITH RECURSIVE descendants(id, published_id) AS (
+            SELECT id, published_id FROM entries WHERE space_id = ?1 AND parent_id = ?2
+            UNION ALL
+            SELECT e.id, e.published_id FROM entries e JOIN descendants d ON e.parent_id = d.id
+            WHERE e.space_id = ?1
+        )
+        SELECT 1 FROM descendants WHERE published_id IS NOT NULL LIMIT 1
         """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
     !rows.is_empty()
 }
@@ -319,22 +325,29 @@ priv fn update_restricted(mut db: sanguine.storage.Connection, entry: Entry, res
 /// container Entries without losing public visibility once published.
 pub fn is_publicly_visible(mut db: sanguine.storage.Connection, key: Key) -> bool
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    visible_chain(mut db, key, false, false)?
+}
+
+/// The management service checks the candidate before pinning it. Delivery checks
+/// every published pointer. Only the Space root may be an unpublished ancestor.
+priv fn visible_chain(mut db: sanguine.storage.Connection, key: Key, strict_ancestors: bool, candidate: bool) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
     let rows = db.query("""
-        WITH RECURSIVE chain(id, parent_id, archived_at, restricted) AS (
-            SELECT id, parent_id, archived_at, restricted FROM entries
-            WHERE space_id = ?1 AND id = ?2 AND published_id IS NOT NULL
-            UNION ALL
-            SELECT e.id, e.parent_id, e.archived_at, e.restricted
+        WITH RECURSIVE chain(id, parent_id, blocked) AS (
+            SELECT id, parent_id, archived_at IS NOT NULL OR restricted <> 0
+                OR (?3 = 0 AND published_id IS NULL)
+            FROM entries WHERE space_id = ?1 AND id = ?2
+            UNION
+            SELECT e.id, e.parent_id, e.archived_at IS NOT NULL OR e.restricted <> 0
+                OR (?4 = 1 AND e.parent_id IS NOT NULL AND e.published_id IS NULL)
             FROM entries e JOIN chain c ON e.space_id = ?1 AND e.id = c.parent_id
         )
-        SELECT count(*), sum(CASE WHEN archived_at IS NOT NULL OR restricted <> 0 THEN 1 ELSE 0 END)
-        FROM chain
-        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
-    if rows.is_empty() { return false }
-    let total = integer(rows[0][0])?
-    if total == 0 { return false }
-    let blocked = opt_integer(rows[0][1])? ?? 0
-    blocked == 0
+        SELECT 1 FROM chain WHERE parent_id IS NULL AND NOT EXISTS (SELECT 1 FROM chain WHERE blocked)
+        """, [
+        .Text(key.space_id.clone()), .Text(key.id.clone()),
+        .Integer(if candidate { 1 } else { 0 }), .Integer(if strict_ancestors { 1 } else { 0 }),
+    ])?
+    !rows.is_empty()
 }
 
 /// Look up the reserved identifiers only. Delivery still has to check visibility.

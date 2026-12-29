@@ -43,6 +43,8 @@ default to `reusable: false` (`schema.routable() == !schema.reusable`):
   `published_path = NULL`—never reserving a public route, never colliding on
   `PathTaken`, and allowing reusable Entries to live beneath unpublished
   non-restricted container Entries (for example a `/reusables` folder).
+  [Managed publication](entries.md#publish-and-withdraw) enforces published
+  non-root ancestors for all types and protects required live references.
 - **Full Entry lifecycle**: reusable Entries still reside in `entries`,
   participate in `policy_nodes` permission inheritance, keep append-only
   `revisions`, index edges in `entry_references`, block archival while actively
@@ -111,7 +113,7 @@ opening it.
 snapshot (`Connection.snapshot`) and returns `ResolvedDocument { root, included,
 truncated_by_depth, truncated_by_budget, cycles_detected }`.
 
-`ResolvedEntry` projects strictly `space_id`, `entry_id`, `revision_id`, `slug`,
+`ResolvedEntry` projects strictly `space_id`, `entry_id`, `revision_id`, `slug`, `title`,
 `locale`, `type_key`, `reusable`, `published_path` (`None` for reusable types),
 `schema_version`, and redacted `content`—never `author_id`, `draft_id`,
 `version`, `archived_at`, or `restricted`.
@@ -122,6 +124,7 @@ truncated_by_depth, truncated_by_budget, cycles_detected }`.
 | --- | --- | --- |
 | `context` | `ResolveContext.Public` | Resolves **only** currently published, non-archived, non-restricted Entries (with no archived/restricted ancestors) in the same Space, strictly bound to `published_id`. Never substitutes a draft (`RevisionBinding.Draft` and `TargetBinding.Draft` fail with `Error.Forbidden`; `Pinned { revision_id }` failing to match current `published_id` fails with `Error.Missing`). |
 | `context` | `ResolveContext.AuthorizedPreview { actor }` | Requires `actor.scope == "manage"` (`Error.Forbidden` otherwise) and `actor.space_id == key.space_id` (`Error.Missing` otherwise). Verifies live `view_draft` permission via `sanguine.policy.effective` on the root Entry and on **every** expanded hop; never crosses Spaces. |
+| `require_published_ancestors` | `false` (default), `true` | For public resolution, require all non-root ancestors to be published and routable Entries to have a reserved path. `read_published` enables this for the root and all referenced targets. Slug and title always come from the selected revision. |
 | `root_revision` | `Published` (default), `Draft`, `Pinned { revision_id }` | Explicit revision binding for the root Entry. |
 | `target_binding` | `Published` (default), `Draft` | Explicit revision binding for expanded target hops (`Draft` permitted only under `AuthorizedPreview`). |
 | `expand_depth` | `0` (default) ..= `8` | `0` returns stored visible target IDs only (`included: []`); `> 0` opts into breadth-first expansion up to `expand_depth` hops. |

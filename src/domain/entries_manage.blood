@@ -236,21 +236,6 @@ priv fn require_descendant_move(
     }
 }
 
-/// True if `key` itself or any descendant in its subtree has a published revision.
-priv fn branch_has_published(mut db: sanguine.storage.Connection, key: Key) -> bool
-    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
-    let rows = db.query("""
-        WITH RECURSIVE branch(id, published_id) AS (
-            SELECT id, published_id FROM entries WHERE space_id = ?1 AND id = ?2
-            UNION ALL
-            SELECT e.id, e.published_id FROM entries e JOIN branch b ON e.parent_id = b.id
-            WHERE e.space_id = ?1
-        )
-        SELECT count(published_id) FROM branch
-        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
-    integer(rows[0][0])? != 0
-}
-
 /// Load ordered ancestor breadcrumbs (root-most first, down to direct parent), keeping only
 /// ancestors on which `actor` holds live `view_draft` permission.
 priv fn authorized_breadcrumbs(
@@ -710,7 +695,7 @@ pub fn archive_entry_managed(
         if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected_version { fail Error.Conflict }
         if current.parent_id.is_none() { fail Error.Root }
-        if branch_has_published(mut tx, current.key)? { fail Error.PublishedBranch }
+        if current.published_id.is_some() || has_published_descendants(mut tx, current.key)? { fail Error.PublishedBranch }
         if has_active_children(mut tx, current.key)? { fail Error.HasChildren }
         check_unreferenced(mut tx, current.key)?
         let now = sanguine.storage.now_ms()
