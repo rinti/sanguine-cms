@@ -277,6 +277,52 @@ delete, undo and redo.
 | `Alt+ArrowDown` | Focused Part header | Move Part down within its Composition (preserves Part ID) |
 | `Escape` | Active drag or Entry picker | Cancel drag reorder or close picker and restore focus |
 
+## Publish, compare and restore revisions
+
+Open **Edit draft**. The header shows the saved draft and published revision
+IDs, the last draft update in local time and its author's ID. **Unpublished
+changes** means the saved draft differs from the live revision or the Entry
+has no live revision. **Unsaved changes** tracks local form edits. Save those
+edits or undo them before publishing, withdrawing or refreshing.
+
+Try this with a Layout Page under Space root in the disposable workspace.
+
+1. Save a draft with two paragraphs. Choose **Publish**, check the exact draft
+   ID and choose **Confirm publish**. This makes the revision live immediately.
+   Publishing again after a save replaces the previous live revision.
+2. Move the second paragraph above the first, edit its text and save. Open
+   **History** at `/admin/entries/:id/history`. The newest revisions appear
+   first, ten per page. **Draft** and **Live** can appear on the same row.
+   **Inspect** shows the stored title, slug, schema version and visible JSON.
+3. Select **From** on the live revision and **To** on the draft. The selection
+   persists across **Older revisions** and **Newer revisions**. Choose
+   **Compare**. Moves show the Part ID, container paths and positions counted
+   from one. Additions and removals show the Part kind and location. Edits
+   show both values, including edits to moved Parts. Hidden fields stay hidden.
+4. Choose **Restore as draft** on the older revision. Review the source,
+   current draft and publication impact, then choose **Confirm restore**.
+   The server upgrades the snapshot and copies its title, slug and writable
+   fields into a new draft. The live revision and earlier drafts remain intact.
+   Check **Restored from** on the new row, then choose **Edit draft**.
+5. Choose **Withdraw**. Check the live revision ID and choose **Confirm
+   withdraw** to take it offline while keeping all drafts and history. Cancel
+   any confirmation with **Cancel** or Escape before submitting.
+
+History requires `view_draft`. Restore also requires edit access. Both
+[publication actions](entries.md#publish-and-withdraw) require `publish`
+on the Entry, independently of edit access. The server checks permissions
+and the expected Entry version on each write.
+
+- If another session changes the Entry (`409 version_conflict`), use
+  **Refresh entry** or **Refresh history**. Review the current IDs before
+  confirming again. A history refresh keeps the page and comparison selection.
+- If permission changes (`403`), refresh to check access. Ask a Space
+  administrator for the missing grant. A [restore](entries.md#revision-history-and-restore)
+  that would delete protected fields also fails. Choose a compatible revision.
+- If withdrawal is blocked, withdraw published descendants first. For a
+  required live reference, publish the referring Entry without that reference
+  or withdraw it. Refresh the original Entry and retry.
+
 ## Browse and upload media
 
 With a personal `manage` credential, open **Media** at `/admin/media` to work
@@ -400,7 +446,9 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
-They cover two Spaces, Entry explorer deep links, empty roots, lazy branch
+They cover publication and withdrawal with live permission changes, concurrent
+sessions, blocked withdrawals, cross-page revision comparison, restore conflicts
+and live revision preservation. They also cover two Spaces, Entry explorer deep links, empty roots, lazy branch
 expansion, filtered unauthorized siblings, `Draft`/`Live`/`Live + Draft`/`Archived`
 badges, tree and child-listing keyboard navigation, creating Entries from the
 explorer via schema-driven `/admin/entries/new` forms, editing drafts at

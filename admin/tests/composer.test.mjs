@@ -203,11 +203,10 @@ test("visual Composition composer: nested two-column group, insert at index, key
   const firstHeadingId = await firstHeadingCard.getAttribute("data-part-id")
   assert.ok(firstHeadingId && /^[A-Za-z0-9_-]{1,64}$/.test(firstHeadingId), `valid part id expected, got ${firstHeadingId}`)
 
-  // Assert focus restored cleanly to newly inserted Part!
-  const focusedAfterInsert = await page.evaluate(() =>
-    document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id") ?? null,
-  )
-  assert.equal(focusedAfterInsert, firstHeadingId, "focus should land inside newly inserted part")
+  // The editor restores focus on the next animation frame after insertion.
+  await page.waitForFunction(id =>
+    document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id") === id,
+    firstHeadingId)
   await firstHeadingCard.getByLabel("Text", { exact: true }).fill("Primary Heading")
 
   await rootBody.locator('> .composer-picker-primary button[data-part-kind-pick="paragraph"]').click()

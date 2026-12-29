@@ -7,6 +7,7 @@ import { Action, Brand, Heading, Ribbon } from "./components"
 import { EntriesExplorer } from "./entries"
 import type { EntriesClient } from "./entries-api"
 import { EntryFormPage } from "./entry-form"
+import { RevisionHistory } from "./revision-history"
 import { Media } from "./media"
 import type { MediaClient } from "./media-api"
 import type { Policy } from "./policy"
@@ -130,6 +131,9 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
           <Route path="entries/:id/edit" element={user.scope === "manage"
             ? <EntryFormPage key={`edit:${sessionKey}`} mode="edit" user={user} entries={entries} schemas={schemas} policy={policy} />
             : <ManageCredentialRequired title="Content" detail="Sign out and use a personal manage credential to create or edit Entries." />} />
+          <Route path="entries/:id/history" element={user.scope === "manage"
+            ? <RevisionHistory key={sessionKey} principal={user.principal_id} entries={entries} policy={policy} />
+            : <ManageCredentialRequired title="Content" detail="Sign out and use a personal manage credential to view history." />} />
           <Route path="entries" element={user.scope === "manage"
             ? <EntriesExplorer key={sessionKey} user={user} entries={entries} policy={policy} />
             : <ManageCredentialRequired title="Content" detail="Sign out and use a personal manage credential to browse or organize Entries." />}>

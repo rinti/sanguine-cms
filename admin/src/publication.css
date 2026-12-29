@@ -1,0 +1,57 @@
+.publication, .revision-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .9rem;
+  padding: clamp(1rem, 2vw, 1.5rem);
+  margin-top: 1rem;
+}
+.publication :is(a, p), .revision-panel p { margin: 0 }
+.publication button:disabled, .revision-panel button:disabled { cursor: not-allowed }
+.revision-pointers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: .6rem;
+}
+.revision-pointers strong { display: block; font-size: .88rem }
+.revision-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1rem }
+.revision-list { list-style: none; margin: 0; padding: 0 }
+.revision-list li {
+  border-top: 1px solid var(--border);
+  padding: 1rem 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  font-size: .9rem;
+}
+.revision-list label {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  cursor: pointer;
+  margin: 0;
+  min-height: 2.5rem;
+}
+.revision-list input {
+  width: 1.1rem;
+  height: 1.1rem;
+  accent-color: var(--red);
+  margin: 0;
+}
+.revision-panel pre {
+  margin: .4rem 0 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: .88rem;
+}
+.revision-change {
+  border-left: .25rem solid #946425;
+  padding: .8rem;
+  background: #fbf9f7;
+  border-radius: .4rem;
+}
+.revision-change.moved { border-color: #2767ba; background: #eef5ff }
+.revision-change .revision-pointers > div { padding: .5rem; margin-top: .5rem }
+.revision-panel .added { background: #edf7f1; border-color: #1f5c3a }
+.revision-panel .removed { background: #fdf2f4; border-color: var(--red) }

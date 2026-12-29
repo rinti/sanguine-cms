@@ -42,6 +42,52 @@ export interface EntryDetail extends EntrySummary {
   content: Record<string, unknown>
 }
 
+export interface Revision {
+  revision_id: string
+  created_at: number
+  created_by: string
+  schema_version: number
+  restored_from_revision_id: string | null
+  is_draft: boolean
+  is_published: boolean
+}
+
+export interface RevisionDetail extends Revision {
+  entry_id: string
+  type_key: string
+  slug: string
+  title: string
+  content: Record<string, unknown>
+}
+
+export interface RevisionPage {
+  items: Revision[]
+  limit: number
+  next_cursor: string | null
+}
+
+interface PartPosition {
+  part_id: string
+  kind: string
+  container: string
+  index: number
+}
+
+export interface RevisionDiff {
+  from: string
+  to: string
+  added: PartPosition[]
+  removed: PartPosition[]
+  moved: {
+    part_id: string
+    old_container: string
+    old_index: number
+    new_container: string
+    new_index: number
+  }[]
+  modified: { path: string, part_id?: string, before: unknown, after: unknown }[]
+}
+
 export interface CreateEntryPayload {
   parent_id?: string | null
   type_key: string
@@ -249,6 +295,37 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
     return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}/archive`, signal, "POST", { expected_version })
   }
 
+  function revisionsPath(id: string) {
+    return `entries/${encodeURIComponent(id)}/revisions`
+  }
+
+  function listRevisions(id: string, cursor: string | undefined, signal: AbortSignal) {
+    const query = new URLSearchParams({ limit: "10" })
+    if (cursor) query.set("cursor", cursor)
+    return requestJson<RevisionPage>(`${revisionsPath(id)}?${query}`, signal)
+  }
+
+  function getRevision(id: string, revision: string, signal: AbortSignal) {
+    return requestJson<RevisionDetail>(`${revisionsPath(id)}/${encodeURIComponent(revision)}`, signal)
+  }
+
+  function compareRevisions(id: string, from: string, to: string, signal: AbortSignal) {
+    const query = new URLSearchParams({ from, to })
+    return requestJson<RevisionDiff>(`${revisionsPath(id)}/diff?${query}`, signal)
+  }
+
+  function restoreDraft(entry: EntryDetail, revision: string, signal: AbortSignal) {
+    return requestJson<EntryDetail>(`${revisionsPath(entry.id)}/${encodeURIComponent(revision)}/restore`,
+      signal, "POST", { expected_version: entry.version })
+  }
+
+  function changePublication(entry: EntryDetail, action: "publish" | "withdraw", signal: AbortSignal) {
+    return requestJson<EntryDetail>(`entries/${encodeURIComponent(entry.id)}/${action}`, signal, "POST", {
+      expected_version: entry.version,
+      revision_id: action === "publish" ? entry.draft_revision_id : entry.published_revision_id,
+    })
+  }
+
   return {
     signal: session,
     listChildren,
@@ -257,6 +334,11 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
     saveDraft,
     moveEntry,
     archiveEntry,
+    listRevisions,
+    getRevision,
+    compareRevisions,
+    restoreDraft,
+    changePublication,
   }
 }
 

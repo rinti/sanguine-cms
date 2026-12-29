@@ -55,6 +55,7 @@ import {
   type FormSnapshot,
 } from "./form-state"
 import type { Policy, Powers } from "./policy"
+import { Publication } from "./publication"
 import {
   SchemasError,
   type PermittedField,
@@ -969,7 +970,7 @@ export function EntryFormPage({
   }
 
   function handleFormKeyDown(e: React.KeyboardEvent) {
-    if (!canEditForm || submitting) return
+    if (!canEditForm || submitting || (e.target as Element).closest("dialog")) return
     const key = e.key.toLowerCase()
     if ((e.metaKey || e.ctrlKey) && !e.altKey && key === "z") {
       if (e.shiftKey) {
@@ -1067,6 +1068,19 @@ export function EntryFormPage({
         </Link>
       </div>
     </div>
+
+    {mode === "edit" && entryDetail && !loading && !loadError && (
+      <Publication key={`${entryDetail.id}:${entryDetail.version}`} entry={entryDetail} entries={entries}
+        permitted={!!caps?.actions.includes("publish")} dirty={isDirty} saving={submitting}
+        refresh={() => {
+          setNotice("")
+          handleReloadPermissions()
+        }}
+        updated={(updated, message) => {
+          setEntryDetail(updated)
+          setNotice(message)
+        }} />
+    )}
 
     <nav className="entries-breadcrumbs" aria-label="Entry breadcrumb">
       <ol>
