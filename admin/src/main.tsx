@@ -1,5 +1,6 @@
+import { useCallback } from "react"
 import { createRoot } from "react-dom/client"
-import { BrowserRouter, useNavigate } from "react-router"
+import { BrowserRouter, useLocation, useNavigate } from "react-router"
 import "@fontsource-variable/dm-sans"
 import "./style.css"
 import { useSession } from "./session"
@@ -7,8 +8,14 @@ import { SignIn } from "./sign-in"
 import { Workspace } from "./workspace"
 
 function Admin() {
-  const { session, switching, busy, message, verify, end } = useSession()
   const navigate = useNavigate()
+  const location = useLocation()
+  const scrubUrl = useCallback(() => {
+    if (location.search || location.hash) {
+      navigate(location.pathname, { replace: true })
+    }
+  }, [location.pathname, location.search, location.hash, navigate])
+  const { session, switching, busy, message, verify, end } = useSession(scrubUrl)
   if (!session) return <SignIn switching={switching} busy={busy} message={message} verify={verify} />
   return <Workspace user={session.identity} policy={session.policy} media={session.media} busy={busy} refresh={() => verify()} logout={switchSpace => {
     end("", switchSpace)

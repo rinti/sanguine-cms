@@ -228,5 +228,9 @@ JS
   credential issued for that Space.
 - Loopback HTTP is cleartext; use a trusted TLS terminator and `https://` for
   any non-loopback deployment.
+- MCP rejects `.`, `..`, slashes, and ASCII control characters in path
+  parameters, rejects ASCII control characters in upload `content_type`, and
+  caps incoming stdio JSON-RPC lines at 32 MiB (returning JSON-RPC `-32600`
+  without terminating the session).
 - MCP resource subscriptions, prompts, sampling and Streamable HTTP transport
   are not implemented in this version.

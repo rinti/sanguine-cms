@@ -109,3 +109,57 @@ test "competing writers time out, reject a stale update and retry without losing
         assert final_rows[0][0] == Value.Integer(2)
     }
 }
+
+@timeout(ms: 10000)
+test "concurrent read-only and read-write connections across worker tasks" {
+    provide { std.sys.Host, SQLite, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("conc.sqlite3")?
+        let _ = migrate(path)?
+        {
+            let setup = Connection.open(path, .ReadWrite)?
+            defer Connection.close(move setup)
+            let _ = setup.execute("CREATE TABLE log (n INTEGER NOT NULL)", [])?
+            let _ = setup.execute("INSERT INTO log VALUES (0)", [])?
+        }
+        // ReadOnly connections must still reject writes.
+        {
+            let ro = Connection.open(path, .ReadOnly)?
+            defer Connection.close(move ro)
+            assert (try ro.execute("INSERT INTO log VALUES (999)", [])) is .Err(.SQLiteCode(8))
+        }
+        let results: Vec<Result<i64, Error>> = []
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<Result<i64, Error>, std.tasks.NoError>>()
+            for i in 0..8 {
+                tasks.push_linear(fork {
+                    try {
+                        for j in 0..10 {
+                            let ro = Connection.open(path, .ReadOnly)?
+                            defer Connection.close(move ro)
+                            let _ = ro.snapshot { mut tx => tx.query("SELECT count(*) FROM log", [])? }?
+                            let rw = Connection.open(path, .ReadWrite)?
+                            defer Connection.close(move rw)
+                            let _: i64 = rw.transaction { mut tx =>
+                                let _ = tx.execute("INSERT INTO log VALUES (?)", [.Integer(i.to_i64() * 100 + j.to_i64())])?
+                                0
+                            }?
+                        }
+                        let one: i64 = 1
+                        one
+                    }
+                })
+            }
+            tasks.drain_with { move t => results.push(std.tasks.Task.join_ok(move t)) }
+        }
+        for r in results {
+            if r is .Err(e) { dbg(e) }
+            assert r is .Ok(_)
+        }
+        let check_db = Connection.open(path, .ReadOnly)?
+        defer Connection.close(move check_db)
+        let count_rows = check_db.query("SELECT count(*) FROM log", [])?
+        assert count_rows[0][0] == Value.Integer(81)
+    }
+}

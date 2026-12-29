@@ -5,8 +5,10 @@ import { policyClient, type Policy } from "./policy"
 
 const expired = "Your session expired. Sign in with a new personal credential."
 
-export function useSession() {
+export function useSession(onTeardown?: () => void) {
   const credential = useRef("")
+  const teardown = useRef(onTeardown)
+  teardown.current = onTeardown
   const pending = useRef<AbortController | null>(null)
   const active = useRef<AbortController | null>(null)
   const [session, setSession] = useState<{ identity: Identity, policy: Policy, media: MediaClient } | null>(null)
@@ -23,11 +25,13 @@ export function useSession() {
   }, [])
 
   const end = useCallback((reason = "", switchSpace = false) => {
+    const hadSession = credential.current.length > 0
     setSwitching(switchSpace)
     clear()
     setSession(null)
     setBusy(false)
     setMessage(reason)
+    if (hadSession) teardown.current?.()
   }, [clear])
 
   useEffect(() => clear, [clear])

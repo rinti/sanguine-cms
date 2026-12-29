@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stddef.h>
@@ -198,8 +199,9 @@ static int decode_or_probe_png(
 
     // Set libpng hard dimension and chunk allocation limits before reading info.
     png_set_user_limits(png_ptr, max_w, max_h);
-    png_set_chunk_cache_max(png_ptr, 128);
-    png_set_chunk_malloc_max(png_ptr, 8 * 1024 * 1024);
+    png_set_chunk_cache_max(png_ptr, 32);
+    png_set_chunk_malloc_max(png_ptr, 1024 * 1024);
+    png_set_keep_unknown_chunks(png_ptr, PNG_HANDLE_CHUNK_NEVER, NULL, 0);
 
     PngMemReader reader = { data, len, 0 };
     png_set_read_fn(png_ptr, &reader, png_mem_read_cb);
@@ -307,11 +309,34 @@ static int decode_or_probe_png(
 typedef struct {
     struct jpeg_error_mgr pub;
     jmp_buf env;
+    int err_code;
 } JpegErrMgr;
+
+typedef struct {
+    struct jpeg_progress_mgr pub;
+    uint32_t max_scans;
+} JpegProgressMgr;
+
+enum {
+    JPEG_MAX_PROGRESSIVE_SCANS = 64,
+    JPEG_MAX_MEMORY_BYTES = 128 * 1024 * 1024,
+};
 
 static void jpeg_err_exit_cb(j_common_ptr cinfo) {
     JpegErrMgr *mgr = (JpegErrMgr *)cinfo->err;
+    if (mgr->err_code == IMG_OK) mgr->err_code = IMG_ERR_CORRUPT;
     longjmp(mgr->env, 1);
+}
+
+static void jpeg_progress_cb(j_common_ptr cinfo) {
+    if (!cinfo->is_decompressor) return;
+    JpegProgressMgr *pm = (JpegProgressMgr *)cinfo->progress;
+    j_decompress_ptr dinfo = (j_decompress_ptr)cinfo;
+    if (dinfo->input_scan_number > (int)pm->max_scans) {
+        JpegErrMgr *mgr = (JpegErrMgr *)cinfo->err;
+        mgr->err_code = IMG_ERR_LIMIT;
+        longjmp(mgr->env, 1);
+    }
 }
 
 static void jpeg_silent_output_cb(j_common_ptr cinfo) {
@@ -327,21 +352,30 @@ static int decode_or_probe_jpeg(
 ) {
     struct jpeg_decompress_struct cinfo;
     JpegErrMgr jerr;
+    JpegProgressMgr jprog;
     uint8_t *volatile rgba = NULL;
     uint8_t *volatile row_rgb = NULL;
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpeg_err_exit_cb;
     jerr.pub.output_message = jpeg_silent_output_cb;
+    jerr.err_code = IMG_OK;
 
     if (setjmp(jerr.env)) {
         free(row_rgb);
         free(rgba);
         jpeg_destroy_decompress(&cinfo);
-        return IMG_ERR_CORRUPT;
+        return jerr.err_code != IMG_OK ? jerr.err_code : IMG_ERR_CORRUPT;
     }
 
     jpeg_create_decompress(&cinfo);
+    if (cinfo.mem) {
+        cinfo.mem->max_memory_to_use = JPEG_MAX_MEMORY_BYTES;
+    }
+    memset(&jprog, 0, sizeof(jprog));
+    jprog.pub.progress_monitor = jpeg_progress_cb;
+    jprog.max_scans = JPEG_MAX_PROGRESSIVE_SCANS;
+    cinfo.progress = &jprog.pub;
     jpeg_mem_src(&cinfo, data, (unsigned long)len);
     jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 65535);
 
@@ -454,36 +488,57 @@ static int decode_or_probe_webp(
         WebPDemuxReleaseChunkIterator(&exif_iter);
     }
 
-    if (!decode_pixels) {
-        WebPDemuxDelete(demux);
-        *out_w = w;
-        *out_h = h;
-        *out_orient = orient;
-        return IMG_OK;
-    }
-
-    size_t stride = (size_t)w * 4;
-    size_t total_bytes = (size_t)h * stride;
-    uint8_t *rgba = (uint8_t *)malloc(total_bytes);
-    if (!rgba) {
-        WebPDemuxDelete(demux);
-        return IMG_ERR_NOMEM;
-    }
-
     if (features.has_animation) {
         WebPIterator frame;
         if (!WebPDemuxGetFrame(demux, 1, &frame)) {
-            free(rgba);
             WebPDemuxDelete(demux);
             return IMG_ERR_CORRUPT;
         }
-        memset(rgba, 0, total_bytes);
         int fw = 0, fh = 0;
-        uint8_t *decoded = WebPDecodeRGBA(frame.fragment.bytes, frame.fragment.size, &fw, &fh);
-        if (!decoded || fw <= 0 || fh <= 0) {
-            if (decoded) WebPFree(decoded);
+        if (frame.width <= 0 || frame.height <= 0 ||
+            check_source_limits((uint32_t)frame.width, (uint32_t)frame.height, max_w, max_h, max_pixels) != IMG_OK ||
+            !WebPGetInfo(frame.fragment.bytes, frame.fragment.size, &fw, &fh) ||
+            fw <= 0 || fh <= 0) {
             WebPDemuxReleaseIterator(&frame);
+            WebPDemuxDelete(demux);
+            return IMG_ERR_LIMIT;
+        }
+        int flim = check_source_limits((uint32_t)fw, (uint32_t)fh, max_w, max_h, max_pixels);
+        if (flim != IMG_OK) {
+            WebPDemuxReleaseIterator(&frame);
+            WebPDemuxDelete(demux);
+            return flim;
+        }
+        if (!decode_pixels) {
+            WebPDemuxReleaseIterator(&frame);
+            WebPDemuxDelete(demux);
+            *out_w = w;
+            *out_h = h;
+            *out_orient = orient;
+            return IMG_OK;
+        }
+        size_t stride = (size_t)w * 4;
+        size_t total_bytes = (size_t)h * stride;
+        size_t fstride = (size_t)fw * 4;
+        size_t fbytes = (size_t)fh * fstride;
+        if (stride > (size_t)INT_MAX || fstride > (size_t)INT_MAX) {
+            WebPDemuxReleaseIterator(&frame);
+            WebPDemuxDelete(demux);
+            return IMG_ERR_LIMIT;
+        }
+        uint8_t *rgba = (uint8_t *)calloc(1, total_bytes);
+        uint8_t *decoded = (uint8_t *)malloc(fbytes);
+        if (!rgba || !decoded) {
+            free(decoded);
             free(rgba);
+            WebPDemuxReleaseIterator(&frame);
+            WebPDemuxDelete(demux);
+            return IMG_ERR_NOMEM;
+        }
+        if (!WebPDecodeRGBAInto(frame.fragment.bytes, frame.fragment.size, decoded, fbytes, (int)fstride)) {
+            free(decoded);
+            free(rgba);
+            WebPDemuxReleaseIterator(&frame);
             WebPDemuxDelete(demux);
             return IMG_ERR_CORRUPT;
         }
@@ -498,14 +553,40 @@ static int decode_or_probe_webp(
                 memcpy(rgba + ((size_t)dy * w + (size_t)dx) * 4, decoded + ((size_t)fy * (size_t)fw + (size_t)fx) * 4, 4);
             }
         }
-        WebPFree(decoded);
+        free(decoded);
         WebPDemuxReleaseIterator(&frame);
-    } else {
-        if (!WebPDecodeRGBAInto(data, len, rgba, total_bytes, (int)stride)) {
-            free(rgba);
-            WebPDemuxDelete(demux);
-            return IMG_ERR_CORRUPT;
-        }
+        WebPDemuxDelete(demux);
+        *out_w = w;
+        *out_h = h;
+        *out_orient = orient;
+        *out_rgba = rgba;
+        return IMG_OK;
+    }
+
+    if (!decode_pixels) {
+        WebPDemuxDelete(demux);
+        *out_w = w;
+        *out_h = h;
+        *out_orient = orient;
+        return IMG_OK;
+    }
+
+    size_t stride = (size_t)w * 4;
+    size_t total_bytes = (size_t)h * stride;
+    if (stride > (size_t)INT_MAX) {
+        WebPDemuxDelete(demux);
+        return IMG_ERR_LIMIT;
+    }
+    uint8_t *rgba = (uint8_t *)malloc(total_bytes);
+    if (!rgba) {
+        WebPDemuxDelete(demux);
+        return IMG_ERR_NOMEM;
+    }
+
+    if (!WebPDecodeRGBAInto(data, len, rgba, total_bytes, (int)stride)) {
+        free(rgba);
+        WebPDemuxDelete(demux);
+        return IMG_ERR_CORRUPT;
     }
 
     WebPDemuxDelete(demux);

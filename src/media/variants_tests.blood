@@ -352,3 +352,89 @@ test "variant disk cache, singleflight deduplication, focal invalidation and per
         assert std.sys.Fs.list(std.path.join(media_dir, ".tmp"))?.is_empty()
     }
 }
+
+/// Build an animated WebP with a tiny 16x16 canvas whose ANMF frame embeds a 9000x9000 VP8L header.
+priv fn make_animated_webp_frame_bomb() -> Vec<u8> {
+    let vp8l = std.bytes.Bytes.new()
+    vp8l.push_byte(47) // 0x2F signature
+    // width-1 = 8999, height-1 = 8999 -> (8999) | (8999 << 14) = 147448615
+    vp8l.push_u32_le(147448615)
+    // Minimal trailing bitstream bytes so WebPGetInfo succeeds and reports 9000x9000.
+    vp8l.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+
+    let anmf = std.bytes.Bytes.new()
+    // x=0, y=0 (3 bytes each)
+    anmf.push_bytes([0, 0, 0, 0, 0, 0])
+    // frame width-1 = 15, frame height-1 = 15 (3 bytes each)
+    anmf.push_bytes([15, 0, 0, 15, 0, 0])
+    // duration=10 (3 bytes), flags=0 (1 byte)
+    anmf.push_bytes([10, 0, 0, 0])
+    anmf.push_str("VP8L")
+    anmf.push_u32_le(vp8l.len().to_u32())
+    anmf.push_bytes(vp8l.view_of())
+    if (vp8l.len() & 1) == 1 { anmf.push_byte(0) }
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("WEBP")
+    // VP8X: animation flag (0x02), canvas 16x16 (15, 15)
+    body.push_str("VP8X")
+    body.push_u32_le(10)
+    body.push_bytes([2, 0, 0, 0, 15, 0, 0, 15, 0, 0])
+    // ANIM chunk: bgra=0, loops=0
+    body.push_str("ANIM")
+    body.push_u32_le(6)
+    body.push_bytes([0, 0, 0, 0, 0, 0])
+    // ANMF chunk
+    body.push_str("ANMF")
+    body.push_u32_le(anmf.len().to_u32())
+    body.push_bytes(anmf.view_of())
+    if (anmf.len() & 1) == 1 { body.push_byte(0) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Build an 8x8 grayscale progressive JPEG with 70 SOS scans (CPU scan bomb).
+priv fn make_progressive_jpeg_scan_bomb(scan_count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // SOI
+    out.push_bytes([255, 216])
+    // DQT (table 0, 8-bit, all 1s)
+    out.push_bytes([255, 219, 0, 67, 0])
+    for _ in 0..64 { out.push_byte(1) }
+    // SOF2 (progressive DCT, 8-bit, 8x8, 1 component)
+    out.push_bytes([255, 194, 0, 11, 8, 0, 8, 0, 8, 1, 1, 17, 0])
+    // DHT DC table 0: 1 code of length 1 -> symbol 0
+    out.push_bytes([255, 196, 0, 20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    // DHT AC table 0: 1 code of length 1 -> symbol 0 (EOB)
+    out.push_bytes([255, 196, 0, 20, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    // First scan: DC (Ss=0, Se=0, Ah=0, Al=0)
+    out.push_bytes([255, 218, 0, 8, 1, 1, 0, 0, 0, 0, 0])
+    // Subsequent scans: AC (Ss=1, Se=63, Ah=0, Al=0), each emitting EOB (bit 0 -> 0x00)
+    for _ in 1..scan_count {
+        out.push_bytes([255, 218, 0, 8, 1, 1, 0, 1, 63, 0, 0])
+    }
+    // EOI
+    out.push_bytes([255, 217])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "adversarial image bombs: animated WebP frame bomb and progressive JPEG scan bomb are rejected" {
+    provide { NativeImage } {
+        let .Some(thumb) = find_preset("thumb") else { assert false; return }
+
+        let webp_bomb = make_animated_webp_frame_bomb()
+        assert (try probe_source_bytes(webp_bomb)) is .Err(.Unprocessable)
+        assert (try transform_image_bytes(webp_bomb, thumb, 0.5, 0.5)) is .Err(.Unprocessable)
+
+        let valid_progressive = make_progressive_jpeg_scan_bomb(2)
+        let ok_out = transform_image_bytes(valid_progressive, thumb, 0.5, 0.5)?
+        assert ok_out.width == 8 && ok_out.height == 8
+
+        let jpeg_bomb = make_progressive_jpeg_scan_bomb(70)
+        assert (try transform_image_bytes(jpeg_bomb, thumb, 0.5, 0.5)) is .Err(.Unprocessable)
+    }
+}

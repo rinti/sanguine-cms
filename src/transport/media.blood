@@ -357,15 +357,13 @@ priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sangu
     defer sanguine.storage.Connection.close(move db)
     let work = try {
         if readonly {
-            if !sanguine.identity.active(mut db, actor)? {
-                return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
-            }
-            media_request(mut db, actor, req, media_dir, max_upload_bytes, variants, request_id)?
+            db.snapshot { mut tx =>
+                if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+                media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id)?
+            }?
         } else {
             db.transaction { mut tx =>
-                if !sanguine.identity.active(mut tx, actor)? {
-                    return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
-                }
+                if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
                 media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id)?
             }?
         }
@@ -477,11 +475,7 @@ priv fn stream_asset_upload(mut peer: http.Socket, move rx: std.bytes.Bytes, hea
     let empty_span = std.bytes.Span { off: end.to_u32(), len: 0 }
     let req = http.Request { head, body_span: empty_span, rx, route_id: ASSETS_UPLOAD }
 
-    let actor = authorize(cfg.db_path, req, failures) catch {
-        Fault.Limited => return problem(.Limited).with_header("Retry-After", "5"),
-        Fault.Unauthorized => return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer"),
-        fault => fail fault,
-    }
+    let actor = authorize(cfg.db_path, req, failures)?
 
     let q = parse_upload_query(req.query())?
     let declared = req.header("Content-Type") ?? ""
@@ -492,9 +486,7 @@ priv fn stream_asset_upload(mut peer: http.Socket, move rx: std.bytes.Bytes, hea
         let db = sanguine.storage.Connection.open(cfg.db_path, .ReadOnly) catch { _ => fail .Internal }
         defer sanguine.storage.Connection.close(move db)
         let active = sanguine.identity.active(mut db, actor) catch { _ => fail .Internal }
-        if !active {
-            return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
-        }
+        if !active { fail .Unauthorized }
         try {
             sanguine.media.verify_upload_target(mut db, actor, q.folder_id)?
         } catch {
@@ -550,7 +542,7 @@ priv fn stream_asset_upload(mut peer: http.Socket, move rx: std.bytes.Bytes, hea
             }, staged, request_id
         )?
     } catch {
-        Fault.Unauthorized => return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer"),
+        Fault.Unauthorized => fail .Unauthorized,
         sanguine.media.Error.Invalid => fail .BadRequest,
         sanguine.media.Error.Forbidden => fail .Forbidden,
         sanguine.media.Error.Missing => fail .NotFound,

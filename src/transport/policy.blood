@@ -81,14 +81,25 @@ priv fn policy_request(mut db: sanguine.storage.Connection, actor: sanguine.iden
 priv fn policy_api(path: str, actor: sanguine.identity.Identity,
     req: http.Request, request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Fault } {
-    let db = sanguine.storage.Connection.open(path, .ReadWrite) catch { _ => fail .Internal }
+    let readonly = req.route_id == DIRECTORY || req.route_id == CAPABILITIES ||
+        req.route_id == TARGETS || req.route_id == CAN_MOVE
+    let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
+    let db = sanguine.storage.Connection.open(path, access) catch { _ => fail .Internal }
     defer sanguine.storage.Connection.close(move db)
-    db.transaction { mut tx =>
-        if !sanguine.identity.active(mut tx, actor)? {
-            return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer")
+    let work = try {
+        if readonly {
+            db.snapshot { mut tx =>
+                if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+                policy_request(mut tx, actor, req, request_id)?
+            }?
+        } else {
+            db.transaction { mut tx =>
+                if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+                policy_request(mut tx, actor, req, request_id)?
+            }?
         }
-        policy_request(mut tx, actor, req, request_id)?
     } catch {
+        Fault.Unauthorized => fail .Unauthorized,
         std.json.Bad { .. } | sanguine.policy.Error.Invalid => fail .BadRequest,
         sanguine.policy.Error.Forbidden => fail .Forbidden,
         sanguine.policy.Error.Missing => fail .NotFound,
@@ -96,4 +107,5 @@ priv fn policy_api(path: str, actor: sanguine.identity.Identity,
         sanguine.policy.Error.Conflict => fail .Conflict,
         _ => fail .Internal,
     }
+    work
 }

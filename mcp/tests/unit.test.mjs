@@ -12,7 +12,10 @@ import { ConfigError, isLoopbackHost, parseConfig } from "../dist/config.js";
 import { SanguineHttpClient } from "../dist/http.js";
 import { redactText, redactUnknown } from "../dist/redact.js";
 import { validateToolArguments } from "../dist/schema.js";
+import { McpServer } from "../dist/server.js";
+import { runStdioTransport } from "../dist/stdio.js";
 import { TOOLS } from "../dist/catalog.js";
+import { PassThrough } from "node:stream";
 
 const mcpDir = fileURLToPath(new URL("..", import.meta.url));
 const repoDir = resolve(mcpDir, "..");
@@ -416,4 +419,92 @@ test("pre-commit hook enforces docs, transport route sync and OpenAPI coverage",
   res = runHook();
   assert.equal(res.status, 1);
   assert.match(res.stderr, /Missing MCP tool for OpenAPI operation 'listEntries'/);
+});
+
+test("MCP rejects path-parameter traversal and header-injection content_type before making HTTP requests", async () => {
+  let fetchCalls = 0;
+  const config = parseConfig({
+    SANGUINE_API_URL: "http://127.0.0.1:8080",
+    SANGUINE_API_TOKEN: "a".repeat(64),
+  });
+  const client = new SanguineHttpClient(config, async () => {
+    fetchCalls += 1;
+    throw new Error("HTTP request must not be issued for invalid arguments");
+  });
+  const server = new McpServer(config, client);
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+
+  for (const badId of [".", "..", "a/b", "a\\b", "id\r\nX-Injected: 1", "id\x00null"]) {
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "sanguine_get_asset", arguments: { id: badId } },
+    });
+    assert.equal(res.result.isError, true, `Expected error for id=${JSON.stringify(badId)}`);
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.equal(payload.error.code, "invalid_arguments");
+    assert.equal(payload.error.path, "/id");
+  }
+
+  for (const badType of ["image/png\r\nX-Injected: 1", "image/png\n", "image/png\x00"]) {
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "sanguine_upload_asset",
+        arguments: {
+          folder_id: "f1",
+          filename: "a.png",
+          content_type: badType,
+          content_base64: Buffer.from("hello").toString("base64"),
+        },
+      },
+    });
+    assert.equal(res.result.isError, true, `Expected error for content_type=${JSON.stringify(badType)}`);
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.equal(payload.error.code, "invalid_arguments");
+    assert.equal(payload.error.path, "/content_type");
+  }
+
+  assert.equal(fetchCalls, 0);
+});
+
+test("stdio transport caps oversized lines and recovers for subsequent JSON-RPC requests", async () => {
+  const config = parseConfig({ SANGUINE_API_URL: "http://127.0.0.1:8080" });
+  const client = new SanguineHttpClient(config);
+  const server = new McpServer(config, client);
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const errorOutput = new PassThrough();
+  const outChunks = [];
+  output.setEncoding("utf8");
+  output.on("data", (chunk) => outChunks.push(chunk));
+
+  const done = runStdioTransport(server, {
+    input,
+    output,
+    errorOutput,
+    secrets: [],
+    maxLineBytes: 256,
+  });
+
+  // Send an oversized line (1024 bytes) followed by a valid ping request.
+  input.write(`{"jsonrpc":"2.0","id":1,"method":"ping","pad":"${"x".repeat(1024)}"}\n`);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
+  input.end();
+  await done;
+
+  const lines = outChunks
+    .join("")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].error.code, -32600);
+  assert.match(lines[0].error.message, /too large|exceeds/i);
+  assert.equal(lines[1].id, 2);
+  assert.deepEqual(lines[1].result, {});
 });

@@ -56,6 +56,7 @@ priv fn read_head(mut peer: http.Socket, deadline: u64) -> (std.bytes.Bytes, htt
             .Whole { head, end } => {
                 if (try http.header(rx.view_of(), head, "Origin")).is_ok() { fail .OriginDenied }
                 if (try http.header(rx.view_of(), head, "Content-Encoding")).is_ok() { fail .UnsupportedMedia }
+                if has_duplicate_header(rx.view_of(), head, "Content-Type") { fail .BadRequest }
                 return (rx, head, end)
             },
         }
@@ -154,7 +155,14 @@ priv fn listen(router: http.Router, cfg: sanguine.config.Config, failures: ratel
             workers.drain_with { move w => std.tasks.Task.join_ok(move w) }
         }
         loop {
-            let fd = std.sys.Net.accept(listener)?
+            let fd = std.sys.Net.accept(listener) catch {
+                err => match err.kind {
+                    // Only EBADF indicates the listener itself is no longer open.
+                    // Client-side TCP RSTs before setsockopt(TCP_NODELAY) can surface as Invalid (EINVAL) on macOS.
+                    .Other { code } if code == 9 => fail err,
+                    _ => continue,
+                },
+            }
             match ch.send(move fd) {
                 .Ok(()) => (),
                 .Err(.Full { item }) | .Err(.Closed { item }) => {

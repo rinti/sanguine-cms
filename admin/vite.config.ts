@@ -10,6 +10,11 @@ const server = {
   host: "127.0.0.1",
   strictPort: true,
   cors: false,
+  headers: {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+  },
   proxy: {
     "^/v1(?:/|\\?|$)": {
       target: "http://" + listen,

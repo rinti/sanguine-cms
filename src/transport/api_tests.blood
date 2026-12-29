@@ -51,3 +51,24 @@ test "identity scope permits only the current principal route" {
     assert in_scope("manage", ME + 1)
     assert !in_scope("unknown", ME)
 }
+
+test "problem centrally attaches auth and rate-limit response headers" {
+    let unauth = problem(.Unauthorized)
+    assert unauth.status == 401
+    assert unauth.header("WWW-Authenticate") == .Some("Bearer")
+
+    let limited = problem(.Limited)
+    assert limited.status == 429
+    assert limited.header("Retry-After") == .Some("5")
+}
+
+test "duplicate Content-Type headers are rejected" {
+    let raw = "POST /v1/manage/folders HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Type: text/html\r\n\r\n"
+    let scan: u64 = 0
+    let .Whole { head, .. } = http.next_head(raw, mut scan) else {
+        assert false
+        return
+    }
+    assert has_duplicate_header(raw, head, "Content-Type")
+    assert !has_duplicate_header(raw, head, "Host")
+}

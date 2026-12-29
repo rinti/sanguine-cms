@@ -180,11 +180,15 @@ preserving Authorization, `GET`/`POST`/`PATCH` methods, streaming binary upload
 bodies up to `SANGUINE_MAX_UPLOAD_BYTES`, JSON status codes and
 `Cache-Control: no-store`. Blood denies requests carrying an Origin header.
 Vite removes it only when the Host and Origin match its own `http://127.0.0.1`
-listener and port. Use that exact address. Configure the static host proxy to
-verify the public Host and Origin against the configured site, reject foreign
-origins and strip the verified same-origin header before forwarding browser
-writes. Keep the API on loopback behind a trusted TLS terminator. Exclude
-credentials from proxy logging. Blood never serves the UI.
+listener and port, and serves static admin responses with
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+`Referrer-Policy: no-referrer`. Use that exact address. Configure the static
+host proxy to verify the public Host and Origin against the configured site,
+reject foreign origins, set the same defensive headers on `/admin/` assets and
+strip the verified same-origin header before forwarding browser writes. Session
+expiry and `401` revocation clear Space-scoped URL query parameters and revoke
+all active `Blob` object URLs. Keep the API on loopback behind a trusted TLS
+terminator. Exclude credentials from proxy logging. Blood never serves the UI.
 
 To verify with installed Google Chrome, stop preview and run in `admin/`.
 

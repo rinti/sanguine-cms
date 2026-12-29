@@ -34,6 +34,7 @@ const ERR_INVALID_PARAMS = -32602;
 const ERR_INTERNAL = -32603;
 const ERR_SERVER = -32000;
 const ERR_RESOURCE_NOT_FOUND = -32002;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -295,11 +296,65 @@ export class McpServer {
     }
 
     const validated = validation.value;
+    for (const param of tool.pathParams ?? []) {
+      const val = String(validated[param] ?? "");
+      if (
+        val === "." ||
+        val === ".." ||
+        val.includes("/") ||
+        val.includes("\\") ||
+        CONTROL_CHARS.test(val)
+      ) {
+        return this.#ok(id, {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  error: {
+                    code: "invalid_arguments",
+                    path: `/${param}`,
+                    message:
+                      "Path parameter must not be '.', '..', or contain slashes or control characters",
+                  },
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        });
+      }
+    }
+
     const resolvedPath = buildResolvedPath(tool, validated);
     const kind = tool.requestKind ?? (tool.method === "GET" ? "query" : "json");
 
     let result;
     if (kind === "binary-upload") {
+      const contentType = String(validated.content_type ?? "");
+      if (CONTROL_CHARS.test(contentType)) {
+        return this.#ok(id, {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  error: {
+                    code: "invalid_arguments",
+                    path: "/content_type",
+                    message: "Content-Type must not contain ASCII control characters",
+                  },
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        });
+      }
       const rawBytes = decodeStrictBase64(String(validated.content_base64 ?? ""));
       if (!rawBytes) {
         return this.#ok(id, {
@@ -327,7 +382,7 @@ export class McpServer {
         path: resolvedPath,
         auth: tool.auth,
         rawBody: rawBytes,
-        contentType: String(validated.content_type ?? ""),
+        contentType,
       });
     } else if (kind === "binary-download") {
       result = await this.#client.request({

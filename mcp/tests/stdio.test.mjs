@@ -572,6 +572,14 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(fetchedAsset.isError, false);
   assert.equal(fetchedAsset.payload.sha256, uploadedPng.payload.sha256);
 
+  // Dot-segment path traversal must be rejected before hitting /v1/manage/assets
+  for (const badId of [".", ".."]) {
+    const dotTraversal = await client.callTool("sanguine_get_asset", { id: badId });
+    assert.equal(dotTraversal.isError, true);
+    assert.equal(dotTraversal.payload.error.code, "invalid_arguments");
+    assert.equal(dotTraversal.payload.error.path, "/id");
+  }
+
   const patchedAsset = await client.callTool("sanguine_update_asset", {
     id: uploadedPng.payload.id,
     version: 1,

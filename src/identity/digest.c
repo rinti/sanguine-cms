@@ -1,3 +1,4 @@
+#define __STDC_WANT_LIB_EXT1__ 1
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -6,9 +7,29 @@
 #include <CommonCrypto/CommonDigest.h>
 typedef CC_SHA256_CTX sanguine_sha256_ctx_t;
 #else
+#include <openssl/crypto.h>
 #include <openssl/sha.h>
 typedef SHA256_CTX sanguine_sha256_ctx_t;
 #endif
+
+static void sanguine_zeroize(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+#ifdef __APPLE__
+    (void)memset_s(ptr, len, 0, len);
+#else
+    OPENSSL_cleanse(ptr, len);
+#endif
+}
+
+int sanguine_ct_equal(const unsigned char *a, size_t a_len,
+                      const unsigned char *b, size_t b_len) {
+    if (!a || !b || a_len == 0 || a_len != b_len) return 0;
+#ifdef __APPLE__
+    return timingsafe_bcmp(a, b, a_len) == 0 ? 1 : 0;
+#else
+    return CRYPTO_memcmp(a, b, a_len) == 0 ? 1 : 0;
+#endif
+}
 
 #define SANGUINE_SHA256_STATE_BYTES 256
 _Static_assert(sizeof(sanguine_sha256_ctx_t) <= SANGUINE_SHA256_STATE_BYTES,
@@ -68,6 +89,7 @@ int sanguine_sha256_final(unsigned char *state, size_t state_len,
 #else
     int ok = SHA256_Final(out, &ctx) == 1;
 #endif
-    memset(state, 0, state_len);
+    sanguine_zeroize(&ctx, sizeof(ctx));
+    sanguine_zeroize(state, state_len);
     return ok;
 }

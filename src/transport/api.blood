@@ -44,7 +44,12 @@ priv fn problem(fault: Fault, path: str = "") -> http.Response {
         .NotImplemented => (501, "not_implemented"),
         .UnsupportedVersion => (505, "unsupported_http_version"),
     }
-    http.Response.json(status, Failure { error: Detail { code, path: path.clone() } })
+    let response = http.Response.json(status, Failure { error: Detail { code, path: path.clone() } })
+    match fault {
+        .Unauthorized => response.with_header("WWW-Authenticate", "Bearer"),
+        .Limited => response.with_header("Retry-After", "5"),
+        _ => response,
+    }
 }
 
 priv fn json_type(value: str) -> bool {
@@ -75,14 +80,17 @@ priv struct Health {
 priv const HEALTH: u32 = 1
 priv const ME: u32 = 2
 
+priv fn has_duplicate_header(rx: [u8], head: http.RequestHead, name: str) -> bool {
+    let first = http.header(rx, head, name) ?? return false
+    let after = first.off + first.len
+    let lines = head.headers
+    let rest = std.bytes.Span { off: after, len: lines.off + lines.len - after }
+    (try http.header_in(rx, rest, name)).is_ok()
+}
+
 // Reject ambiguous credentials even if the first header alone would authenticate.
 priv fn bearer(req: http.Request) -> Option<str> {
-    let rx = req.rx.view_of()
-    let first = http.header(rx, req.head, "Authorization") ?? return .None
-    let after = first.off + first.len
-    let lines = req.head.headers
-    let rest = std.bytes.Span { off: after, len: lines.off + lines.len - after }
-    if (try http.header_in(rx, rest, "Authorization")).is_ok() { return .None }
+    if has_duplicate_header(req.rx.view_of(), req.head, "Authorization") { return .None }
     let value = req.header("Authorization")?
     let sep = value.find(" ") ?? return .None
     if !value[0..sep].eq_ignore_ascii_case("Bearer") { return .None }
@@ -115,8 +123,6 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
     failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight, request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let actor = authorize(path, req, failures) catch {
-        Fault.Limited => return problem(.Limited).with_header("Retry-After", "5"),
-        Fault.Unauthorized => return problem(.Unauthorized).with_header("WWW-Authenticate", "Bearer"),
         fault => return problem(fault),
     }
     match req.route_id {
@@ -168,6 +174,9 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        if has_duplicate_header(req.rx.view_of(), req.head, "Content-Type") {
+            return problem(.BadRequest)
+        }
         if req.match_status == 405 {
             return problem(.MethodNotAllowed).with_header("Allow", req.allow)
         }
