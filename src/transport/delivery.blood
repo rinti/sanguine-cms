@@ -3,9 +3,48 @@ namespace sanguine.transport
 priv const DELIVERY_ENTRY: u32 = 60
 priv const DELIVERY_LIST: u32 = 61
 priv const DELIVERY_RESOLVE: u32 = 62
+priv const DELIVERY_SEARCH: u32 = 63
 
 priv fn delivery_route(route: u32) -> bool {
-    route == DELIVERY_ENTRY || route == DELIVERY_LIST || route == DELIVERY_RESOLVE
+    route == DELIVERY_ENTRY || route == DELIVERY_LIST || route == DELIVERY_RESOLVE || route == DELIVERY_SEARCH
+}
+
+priv fn search_request(raw: [u8]) -> sanguine.entries.SearchQuery fails { Fault } {
+    let q: Option<str> = .None
+    let type_key = ""
+    let limit = sanguine.entries.SEARCH_DEFAULT_LIMIT
+    let cursor: Option<str> = .None
+    let seen: Set<str> = Set.new()
+    for pair in parse_query_str(raw)? {
+        let (key, value) = pair
+        if value.is_empty() || !seen.insert(key.clone()) { fail .BadRequest }
+        match key {
+            "q" => {
+                if !sanguine.entries.valid_search_query(value) { fail .BadRequest }
+                q = .Some(value.clone())
+            },
+            "type" => {
+                if !sanguine.schema.valid_key(value) { fail .BadRequest }
+                type_key = value.clone()
+            },
+            "limit" => {
+                let n = parse_i64_strict(value)?
+                if n < 1 || n > sanguine.entries.SEARCH_MAX_LIMIT.to_i64() { fail .BadRequest }
+                limit = n.to_u64()
+            },
+            "cursor" => {
+                if value.len() > 512 { fail .BadRequest }
+                cursor = .Some(value.clone())
+            },
+            _ => fail .BadRequest,
+        }
+    }
+    let .Some(q_str) = q else { fail .BadRequest }
+    sanguine.entries.SearchQuery {
+        filters: sanguine.entries.SearchFilters { q: q_str, type_key },
+        limit,
+        cursor,
+    }
 }
 
 priv fn published_request(route: u32, raw: [u8]) -> (sanguine.entries.PublishedQuery, str) fails { Fault } {
@@ -78,19 +117,24 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
     let body = try {
         db.snapshot { mut tx =>
             if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
-            let (query, canonical) = published_request(req.route_id, req.query())?
-            match req.route_id {
-                DELIVERY_LIST => {
-                    sanguine.entries.browse_published(mut tx, registry, actor.space_id, query, cursor_key)?
-                },
-                DELIVERY_RESOLVE => {
-                    sanguine.entries.resolve_published(mut tx, registry, actor.space_id, canonical, query.expand)?
-                },
-                _ => {
-                    let .Some(id) = req.param(0) else { fail Fault.NotFound }
-                    let key = sanguine.entries.Key { space_id: actor.space_id.clone(), id: id.clone() }
-                    sanguine.entries.published_json(mut tx, registry, key, query.expand)?
-                },
+            if req.route_id == DELIVERY_SEARCH {
+                let query = search_request(req.query())?
+                sanguine.entries.search_published(mut tx, registry, actor.space_id, query, cursor_key)?
+            } else {
+                let (query, canonical) = published_request(req.route_id, req.query())?
+                match req.route_id {
+                    DELIVERY_LIST => {
+                        sanguine.entries.browse_published(mut tx, registry, actor.space_id, query, cursor_key)?
+                    },
+                    DELIVERY_RESOLVE => {
+                        sanguine.entries.resolve_published(mut tx, registry, actor.space_id, canonical, query.expand)?
+                    },
+                    _ => {
+                        let .Some(id) = req.param(0) else { fail Fault.NotFound }
+                        let key = sanguine.entries.Key { space_id: actor.space_id.clone(), id: id.clone() }
+                        sanguine.entries.published_json(mut tx, registry, key, query.expand)?
+                    },
+                }
             }
         }?
     } catch {

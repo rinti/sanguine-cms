@@ -1,0 +1,213 @@
+namespace sanguine.entries
+
+test "public plain text extraction excludes private fields and technical formats" {
+    let reg = sanguine.schema.builtin_registry()?
+    let .Some(article_schema) = reg.get("article", 1) else { assert false; return }
+    let article = article_schema.extract_public_plain_text(r#"{
+        "title": "Public Headline",
+        "summary": "Reader teaser",
+        "canonical_slug": "slug-not-indexed",
+        "source_url": "https://example.invalid/url-not-indexed",
+        "reading_minutes": 5,
+        "featured": true,
+        "category": "guide",
+        "editorial_status": "embargoed",
+        "internal_notes": "top_secret_notes",
+        "author": {
+            "name": "Ada Lovelace",
+            "bio": "Mathematician",
+            "website": "https://example.invalid/author",
+            "internal_email": "hidden@example.invalid"
+        }
+    }"#)?
+    assert article.contains("Public Headline")
+    assert article.contains("Reader teaser")
+    assert article.contains("Ada Lovelace")
+    assert article.contains("Mathematician")
+    assert !article.contains("top_secret_notes")
+    assert !article.contains("hidden@example.invalid")
+    assert !article.contains("slug-not-indexed")
+    assert !article.contains("url-not-indexed")
+    assert !article.contains("embargoed")
+
+    let .Some(page_schema) = reg.get("page", 1) else { assert false; return }
+    let page = page_schema.extract_public_plain_text(r#"{
+        "title": "Visit",
+        "body": [
+            {"id": "h1", "kind": "heading", "value": {"level": 2, "text": "Welcome"}},
+            {"id": "c1", "kind": "callout", "value": {
+                "tone": "info", "text": "Public tip",
+                "review_note": "reviewer_only_secret",
+                "internal_note": "admin_only_secret"
+            }}
+        ]
+    }"#)?
+    assert page.contains("Visit")
+    assert page.contains("Welcome")
+    assert page.contains("Public tip")
+    assert !page.contains("reviewer_only_secret")
+    assert !page.contains("admin_only_secret")
+}
+
+test "search tokenization folds Unicode case, splits CJK, and treats FTS metacharacters literally" {
+    assert !valid_search_query("")
+    assert !valid_search_query("   ")
+    assert !valid_search_query("\u{00A0}\u{3000}")
+    assert !valid_search_query("bad\x00query")
+    assert !valid_search_query("line\nbreak")
+    assert valid_search_query("Café 東京 * NEAR OR NOT ^ : - \"")
+
+    let big = std.bytes.Bytes.with_capacity(257)
+    for _ in 0..257 { big.push_byte(97) }
+    assert !valid_search_query(big.to_str()?)
+
+    assert unique_query_tokens("Café CAFÉ naïve") == ["café", "naïve"]
+    assert unique_query_tokens("Привет МИР Αθήνα") == ["привет", "мир", "αθήνα"]
+    assert unique_query_tokens("東京タワー") == ["東", "京", "タ", "ワ", "ー"]
+    assert unique_query_tokens("alpha OR beta NEAR gamma NOT delta") == ["alpha", "or", "beta", "near", "gamma", "not", "delta"]
+    assert unique_query_tokens("*** --- ::: \"\"\" ^^^").is_empty()
+    assert unique_query_tokens("guide*") == ["guide"]
+}
+
+test "search index updates atomically on publish, republish, restrict, withdraw, archive and rebuild" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let secret = std.sys.Random.bytes(32)?
+
+        let folder = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "docs", title: "Docs", content: "{}",
+        })?
+        let live_folder = change_publication(mut db, reg, admin, folder.id, .Publish, folder.version, folder.draft_revision_id)?
+
+        let a = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            parent_id: .Some(live_folder.id.clone()),
+            type_key: "article", slug: "atlas", title: "Atlas Café",
+            content: r#"{"title":"Atlas Café","summary":"Travel guide for 東京","reading_minutes":4,"featured":false,"category":"guide","internal_notes":"secret_embargo","author":{"name":"Ada","internal_email":"hidden_author"}}"#,
+        })?
+        // Draft is not searchable before publication.
+        let before = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "atlas" } }, secret)?
+        assert before == r#"{"items":[],"next_cursor":null}"#
+
+        let live_a = change_publication(mut db, reg, admin, a.id, .Publish, a.version, a.draft_revision_id)?
+        let hit = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "CAFÉ 東京" } }, secret)?
+        assert hit.contains(a.id)
+        assert !hit.contains("secret_embargo")
+        assert !hit.contains("hidden_author")
+        assert !hit.contains("<mark>")
+
+        // Private fields are never indexed.
+        for secret_q in ["secret_embargo", "hidden_author"] {
+            let empty = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: secret_q.clone() } }, secret)?
+            assert empty == r#"{"items":[],"next_cursor":null}"#
+        }
+
+        // Draft edit does not change search results until republished.
+        let draft_v2 = save_draft_managed(mut db, reg, admin, a.id, SaveDraftInput {
+            expected_version: live_a.version, title: .Some("Zephyr Manual"),
+            content: r#"{"title":"Zephyr Manual","summary":"Fresh edition","reading_minutes":5,"featured":false,"category":"guide","author":{"name":"Ada"}}"#,
+        })?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)? == r#"{"items":[],"next_cursor":null}"#
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "atlas" } }, secret)?.contains(a.id)
+
+        // Republication updates the search index atomically.
+        let live_v2 = change_publication(mut db, reg, admin, a.id, .Publish, draft_v2.version, draft_v2.draft_revision_id)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "atlas" } }, secret)? == r#"{"items":[],"next_cursor":null}"#
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)?.contains(a.id)
+
+        // Restricting parent hides descendants immediately; unrestricting restores them atomically.
+        let folder_key = Key { space_id: space.clone(), id: live_folder.id.clone() }
+        let hidden_folder = set_restricted(mut db, folder_key, live_folder.version, true)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)? == r#"{"items":[],"next_cursor":null}"#
+        let _ = set_restricted(mut db, folder_key, hidden_folder.version, false)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)?.contains(a.id)
+
+        // Consecutive rebuilds are deterministic and idempotent.
+        let expected = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)?
+        let r1 = rebuild_search_index(mut db, reg, space)?
+        let r2 = rebuild_search_index(mut db, reg, space)?
+        assert r1 == r2
+        assert r1.indexed == 2 && r1.skipped == 0
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)? == expected
+        assert (try {
+            let _ = rebuild_search_index(mut db, reg, "nonexistent-space")?
+            false
+        } catch { SearchRebuildError.MissingSpace => true, _ => ? })
+
+        // Withdrawal and archival remove from index immediately.
+        let off = change_publication(mut db, reg, admin, a.id, .Withdraw, live_v2.version, draft_v2.draft_revision_id)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)? == r#"{"items":[],"next_cursor":null}"#
+        let _ = archive_entry_managed(mut db, reg, admin, a.id, off.version)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "zephyr" } }, secret)? == r#"{"items":[],"next_cursor":null}"#
+    }
+}
+
+test "search ranking, tie-breaking and HMAC keyset pagination are deterministic" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let secret = std.sys.Random.bytes(32)?
+
+        let title_hit = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "article", slug: "beacon-title", title: "Beacon",
+            content: r#"{"title":"Beacon","summary":"Single mention","reading_minutes":2,"featured":false,"category":"guide","author":{"name":"Staff"}}"#,
+        })?
+        let _ = change_publication(mut db, reg, admin, title_hit.id, .Publish, title_hit.version, title_hit.draft_revision_id)?
+
+        let frequent_body = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "article", slug: "beacon-many", title: "Notes",
+            content: r#"{"title":"Notes","summary":"beacon beacon beacon beacon","reading_minutes":2,"featured":false,"category":"guide","author":{"name":"Staff"}}"#,
+        })?
+        let _ = change_publication(mut db, reg, admin, frequent_body.id, .Publish, frequent_body.version, frequent_body.draft_revision_id)?
+
+        let ties: Vec<str> = []
+        for i in 0..3 {
+            let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+                type_key: "article", slug: "tie-$i", title: "Summary $i",
+                content: r#"{"title":"Summary","summary":"One beacon reference","reading_minutes":2,"featured":false,"category":"guide","author":{"name":"Staff"}}"#,
+            })?
+            let _ = change_publication(mut db, reg, admin, item.id, .Publish, item.version, item.draft_revision_id)?
+            ties.push(item.id.clone())
+        }
+        ties.sort()
+
+        let expected_order: Vec<str> = [title_hit.id.clone(), frequent_body.id.clone(), ties[0].clone(), ties[1].clone(), ties[2].clone()]
+        let collected: Vec<str> = []
+        let cursor: Option<str> = .None
+        for page_idx in 0..3 {
+            let page = search_published(mut db, reg, space, SearchQuery {
+                filters: SearchFilters { q: "beacon", type_key: "article" },
+                limit: 2,
+                cursor: cursor.clone(),
+            }, secret)?
+            let items = std.json.Cursor.new(page).field("items")?
+            loop {
+                let .Some(el) = items.next_elem()? else { break }
+                collected.push(el.field("id")?.as_str()?)
+            }
+            let raw_cur = std.json.Cursor.new(page).field("next_cursor")?.raw()?
+            cursor = std.json.decode<Option<str>>(std.text.from_utf8_slice(raw_cur)?)?
+            assert cursor.is_some() == (page_idx < 2)
+        }
+        assert collected == expected_order
+
+        // Tampered or mismatched cursors fail with InvalidQuery.
+        let valid_token = search_cursor(secret, space, SearchFilters { q: "beacon", type_key: "article" },
+            SearchBoundary { score: 120, id: title_hit.id.clone() })?
+        for (scope, filters, tok) in [
+            ("foreign", SearchFilters { q: "beacon", type_key: "article" }, valid_token.clone()),
+            (space.clone(), SearchFilters { q: "other", type_key: "article" }, valid_token.clone()),
+            (space.clone(), SearchFilters { q: "beacon", type_key: "page" }, valid_token.clone()),
+            (space.clone(), SearchFilters { q: "beacon", type_key: "article" }, "${valid_token}x"),
+        ] {
+            assert (try {
+                let _ = search_boundary(secret, scope, filters, tok)?
+                false
+            } catch { Error.InvalidQuery => true, _ => ? })
+        }
+    }
+}

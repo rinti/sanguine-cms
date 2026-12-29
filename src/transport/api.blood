@@ -178,6 +178,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Get, "/v1/health", HEALTH)?
         builder.add(.Get, "/v1/delivery/entries", DELIVERY_LIST)?
         builder.add(.Get, "/v1/delivery/resolve", DELIVERY_RESOLVE)?
+        builder.add(.Get, "/v1/delivery/search", DELIVERY_SEARCH)?
         builder.add(.Get, "/v1/delivery/entries/{id}", DELIVERY_ENTRY)?
         builder.add(.Get, "/v1/manage/me", ME)?
         builder.add(.Get, "/v1/manage/audit", AUDIT_LIST)?
@@ -266,7 +267,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         }
         match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),
-            DELIVERY_ENTRY | DELIVERY_LIST | DELIVERY_RESOLVE => delivery(path, registry, req, failures, cursor_key) catch { fault => problem(fault) },
+            DELIVERY_ENTRY | DELIVERY_LIST | DELIVERY_RESOLVE | DELIVERY_SEARCH => delivery(path, registry, req, failures, cursor_key) catch { fault => problem(fault) },
             _ => management(req, path, media_dir, max_upload_bytes, failures, variants, registry, request_id),
         }
     }

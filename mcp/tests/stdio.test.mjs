@@ -284,7 +284,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 62);
+  assert.equal(toolsList.result.tools.length, 63);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -579,7 +579,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 10);
+  assert.equal(templates.result.resourceTemplates.length, 11);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1566,4 +1566,102 @@ test("delivery expansion deduplicates targets, stops cycles, redacts hidden IDs 
   }).then(publish);
   const over = await call("get_published_entry", { id: heavy.id, expand: 1 }, "expansion_limit", 413);
   assert.equal(over.error.path, "/expand");
+});
+
+test("delivery search ranks deterministically, treats metacharacters literally, redacts private fields and survives rebuild", async (t) => {
+  const srv = await setupServer(t);
+  const service = srv.manage("provision", "--kind", "service", "--name", "Searcher");
+  const client = new StdioMcpClient({
+    ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: srv.issue(srv.owner).token,
+    SANGUINE_DELIVERY_TOKEN: srv.issue(service, "delivery").token,
+  }, srv.secrets);
+  t.after(() => client.close());
+  await client.initialize();
+  const call = async (name, args, expectedError, expectedStatus) => {
+    const { isError, payload } = await client.callTool(`sanguine_${name}`, args);
+    assert.equal(isError, !!expectedError, JSON.stringify(payload.error));
+    if (expectedError) {
+      assert.equal(payload.error.code, expectedError);
+      if (expectedStatus !== undefined) assert.equal(payload.error.status, expectedStatus);
+    }
+    return payload;
+  };
+  const resource = async (suffix) => {
+    const reply = await client.request("resources/read", { uri: `sanguine://delivery/${suffix}` });
+    assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+    return JSON.parse(reply.result.contents[0].text);
+  };
+  const publish = (e) => call("publish_entry", {
+    id: e.id, expected_version: e.version, revision_id: e.draft_revision_id,
+  });
+
+  const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
+  assert.ok(templates.some((r) => r.uriTemplate === "sanguine://delivery/search{?q,type,limit,cursor}"));
+
+  const primary = await call("create_entry", {
+    type_key: "article", title: "Café Compass", slug: "cafe-compass",
+    content: {
+      title: "Café Compass", summary: "Compass for 東京 travelers",
+      reading_minutes: 4, featured: false, category: "guide",
+      internal_notes: "classified_secret_token",
+      author: { name: "Ada", internal_email: "hidden_email_token" },
+    },
+  }).then(publish);
+  const secondary = await call("create_entry", {
+    type_key: "article", title: "Field Notes", slug: "field-notes",
+    content: {
+      title: "Field Notes", summary: "Notes referencing a compass once",
+      reading_minutes: 3, featured: false, category: "guide",
+      author: { name: "Ada" },
+    },
+  }).then(publish);
+  await call("create_entry", {
+    type_key: "article", title: "Unpublished Compass", slug: "draft-compass",
+    content: {
+      title: "Unpublished Compass", summary: "Draft compass",
+      reading_minutes: 2, featured: false, category: "news", author: { name: "Ada" },
+    },
+  });
+
+  const page1 = await call("search_published_entries", { q: "compass", type: "article", limit: 1 });
+  assert.equal(page1.items.length, 1);
+  assert.equal(page1.items[0].id, primary.id);
+  assert.ok(page1.items[0].relevance > 0);
+  assert.ok(page1.items[0].highlights.length >= 1);
+  assert.ok(!page1.items[0].snippet.includes("<"));
+  assert.ok(page1.next_cursor);
+  assert.deepEqual(await resource("search?q=compass&type=article&limit=1"), page1);
+
+  const page2 = await call("search_published_entries", {
+    q: "compass", type: "article", limit: 1, cursor: page1.next_cursor,
+  });
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0].id, secondary.id);
+  assert.equal(page2.next_cursor, null);
+
+  // Unicode & literal metacharacters
+  const cafe = await call("search_published_entries", { q: "CAFÉ 東京" });
+  assert.deepEqual(cafe.items.map((h) => h.id), [primary.id]);
+  for (const literal of ["*", "compass*", "title:compass", "NOT compass", "compass OR nonexistent", "\"unclosed"]) {
+    const res = await call("search_published_entries", { q: literal });
+    assert.ok(Array.isArray(res.items));
+  }
+  assert.deepEqual((await call("search_published_entries", { q: "classified_secret_token" })).items, []);
+  assert.deepEqual((await call("search_published_entries", { q: "hidden_email_token" })).items, []);
+
+  // Validation errors
+  await call("search_published_entries", { q: "   " }, "bad_request", 400);
+  await call("search_published_entries", { q: "compass", limit: 51 }, "invalid_arguments");
+  await call("search_published_entries", { q: "other", type: "article", cursor: page1.next_cursor }, "bad_request", 400);
+
+  // Immediate removal on withdrawal and deterministic rebuild
+  await call("withdraw_entry", {
+    id: primary.id, expected_version: primary.version, revision_id: primary.draft_revision_id,
+  });
+  const afterWithdraw = await call("search_published_entries", { q: "compass" });
+  assert.deepEqual(afterWithdraw.items.map((h) => h.id), [secondary.id]);
+  const r1 = JSON.parse(srv.cli("search", "rebuild", "--space", srv.space));
+  const r2 = JSON.parse(srv.cli("search", "rebuild", "--space", srv.space));
+  assert.deepEqual(r1, r2);
+  assert.deepEqual(await call("search_published_entries", { q: "compass" }), afterWithdraw);
 });

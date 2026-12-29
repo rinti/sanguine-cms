@@ -532,6 +532,7 @@ pub fn archive(mut db: sanguine.storage.Connection, key: Key, expected: i64,
         check_unreferenced(mut tx, key)?
         let now = sanguine.storage.now_ms()
         mark_archived(mut tx, current, now)?
+        delete_search_subtree(mut tx, key)?
         let archived = read(mut tx, key)?
         record(mut tx, archived, "entry.archive", actor, request_id, .None)?
         archived
@@ -613,8 +614,10 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
             if previous != path && has_published_descendants(mut tx, key)? { fail Error.PublishedBranch }
         }
         pin(mut tx, entry, path)?
+        let published = read(mut tx, key)?
+        sync_search_entry_best_effort(mut tx, published)?
         record(mut tx, entry, "entry.reserve", actor, request_id, .None)?
-        read(mut tx, key)?
+        published
     }?
 }
 
@@ -660,6 +663,12 @@ pub fn set_restricted(mut db: sanguine.storage.Connection, key: Key, expected: i
         if entry.version != expected { fail Error.Conflict }
         update_restricted(mut tx, entry, restricted)?
         let updated = read(mut tx, key)?
+        if restricted {
+            delete_search_subtree(mut tx, key)?
+        } else {
+            let reg = builtin_registry_for_search()?
+            sync_search_subtree(mut tx, reg, updated)?
+        }
         record(mut tx, updated, "entry.visibility_changed", actor, request_id, .None)?
         updated
     }?

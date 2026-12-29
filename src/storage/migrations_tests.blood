@@ -507,3 +507,52 @@ test "delivery upgrade retains credential scopes, revocations and referenced lea
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "search index upgrade adds Space-scoped tables and prunes hidden branches atomically" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 17))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','root',NULL,0,'','en','index',1,'r1'),
+                       ('s','folder','root',0,'folder','en','index',1,'r2'),
+                       ('s','leaf','folder',0,'leaf','en','article',1,'r3')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,title,author_id,created_ms,schema_version,content)
+                VALUES ('s','root','r1','index','','Root','u',10,1,'{}'),
+                       ('s','folder','r2','index','folder','Folder','u',20,1,'{}'),
+                       ('s','leaf','r3','article','leaf','Leaf','u',30,1,'{}')
+                """, [])?
+            let _ = tx.execute("UPDATE entries SET published_id='r1',published_path='/',published_ms=10 WHERE space_id='s' AND id='root'", [])?
+            let _ = tx.execute("UPDATE entries SET published_id='r2',published_path='/folder',published_ms=20 WHERE space_id='s' AND id='folder'", [])?
+            let _ = tx.execute("UPDATE entries SET published_id='r3',published_path='/folder/leaf',published_ms=30 WHERE space_id='s' AND id='leaf'", [])?
+        }?
+        let upgraded = apply(mut db, migrations())?
+        assert upgraded.version >= 18
+        let _ = db.execute("""
+            INSERT INTO public_search_docs(space_id,entry_id,revision_id,type_key,title_text,body_text,token_count)
+            VALUES ('s','root','r1','index','Root','',1),
+                   ('s','folder','r2','index','Folder','',1),
+                   ('s','leaf','r3','article','Leaf','',1)
+            """, [])?
+        let _ = db.execute("""
+            INSERT INTO public_search_tokens(space_id,token,entry_id,title_hits,body_hits)
+            VALUES ('s','root','root',1,0),
+                   ('s','folder','folder',1,0),
+                   ('s','leaf','leaf',1,0)
+            """, [])?
+        // Withdrawing root removes only root, leaving direct children intact.
+        let _ = db.execute("UPDATE entries SET published_id=NULL,published_path=NULL,published_ms=NULL WHERE space_id='s' AND id='root'", [])?
+        assert db.query("SELECT entry_id FROM public_search_docs ORDER BY entry_id", [])?.len() == 2
+        assert db.query("SELECT token FROM public_search_tokens WHERE entry_id='root'", [])?.is_empty()
+        // Restricting folder prunes folder and its leaf descendant together.
+        let _ = db.execute("UPDATE entries SET restricted=1 WHERE space_id='s' AND id='folder'", [])?
+        assert db.query("SELECT entry_id FROM public_search_docs", [])?.is_empty()
+        assert db.query("SELECT token FROM public_search_tokens", [])?.is_empty()
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

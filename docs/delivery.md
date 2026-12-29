@@ -9,6 +9,7 @@ and returns the same status and headers without a body.
 | `/v1/delivery/entries/{id}` | One published Entry by ID. Optional `expand` (`0`–`3`). |
 | [`/v1/delivery/entries`](#browse-published-entries) | A page of published Entries. Optional `type`, `parent_id`, `expand`, `limit`, `cursor`. |
 | [`/v1/delivery/resolve?path=/guide`](#resolve-a-path) | One published Entry by path. Optional `expand` (`0`–`3`). |
+| [`/v1/delivery/search?q=guide`](#search-published-entries) | Ranked full-text search across public searchable fields. Required `q`, optional `type`, `limit`, `cursor`. |
 
 The service returns JSON and leaves rendering to the client.
 
@@ -17,7 +18,12 @@ The service returns JSON and leaves rendering to the client.
 Stop older processes and run `./sanguine migrate` against the intended
 `SANGUINE_DB_PATH` before restarting. Migration 17 adds the `delivery`
 scope and preserves existing credentials, revocations and edit leases.
-It grants no new access to existing tokens.
+It grants no new access to existing tokens. Migration 18 adds the
+Space-scoped `public_search_docs` and `public_search_tokens` tables and
+pruning triggers for withdrawal, archival and visibility restrictions.
+After upgrading an existing database that already contains published
+Entries, run `./sanguine search rebuild --space <id>` for each Space to
+populate the search index from current visible published revisions.
 
 Use [local administration](identity.md#local-administration) to provision
 a dedicated principal with `--kind service` and issue a credential with
@@ -243,6 +249,136 @@ controls, DEL, backslash, percent, question mark and hash.
 | `path=caf%C3%A9%20%2B%20tea` | Look up `/café + tea`. |
 | `path=guide/%2E%2E/map`, `path=%00` or `path=` | Return `400` with `{"error":{"code":"bad_request","path":""}}`. |
 
+## Search published Entries
+
+`GET /v1/delivery/search?q=field+guide&limit=10` searches the
+Space-scoped public search index and returns ranked hits with plain-text
+snippets and highlight offset spans:
+
+```json
+{
+  "items": [
+    {
+      "id": "guide",
+      "space_id": "site",
+      "type": "article",
+      "schema_version": 1,
+      "slug": "guide",
+      "path": "/guide",
+      "title": "Field guide",
+      "published_at_ms": 1000,
+      "revision_id": "rev1",
+      "relevance": 240,
+      "snippet": "Field guide for travelers",
+      "highlights": [
+        {"start": 0, "end": 5},
+        {"start": 6, "end": 11}
+      ]
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Parameters may appear at most once; unknown, repeated or out-of-range
+parameters return `400` with `{"error":{"code":"bad_request","path":""}}`.
+
+| Parameter | Meaning |
+| --- | --- |
+| `q` | Required bounded plain-text query (1–256 UTF-8 bytes, at least one non-whitespace character, no C0/DEL/C1 control or Unicode line-separator characters). |
+| `type` | Optional exact schema key, 1–64 lowercase ASCII letters, digits, underscores or hyphens. |
+| `limit` | Optional page size from 1 to 50. Defaults to 20. |
+| `cursor` | Optional opaque continuation from the preceding search response, up to 512 characters. |
+
+### Indexed fields and atomic updates
+
+Only public searchable fields of visible published revisions are indexed:
+
+- Revision `title` (`revisions.title`)
+- `public: true` `text` fields with `format: plain`
+- `public: true` `rich_text` fields projected via the deterministic
+  plain-text extractor (block nodes separated by newlines, zero HTML)
+- Recursively inside `public: true` `record` fields and `public: true`
+  `composition` Parts
+
+Private (`public: false`) fields (including `internal_notes`,
+`author.internal_email`, `review_note`, and `internal_note`), technical
+non-plain text fields (`slug`, `url`), non-text fields (`integer`,
+`boolean`, `enum`, `entry_ref`), draft-only edits, private discussions,
+unpublished Entries, archived Entries, and restricted Entries (or Entries
+beneath a restricted or unpublished non-root ancestor) are never indexed.
+
+Every publication, republication, withdrawal, scheduled publish/expiry,
+archival, and visibility restriction updates `public_search_docs` and
+`public_search_tokens` inside the same SQLite write transaction. At query
+time, `GET /v1/delivery/search` also re-verifies each candidate's current
+`published_id`, registered schema validity, and full ancestor visibility
+chain inside the read-only snapshot before emitting any hit or snippet.
+
+### Tokenization, literal matching and ranking
+
+Both indexed text and `q` pass through the same deterministic Unicode
+tokenizer:
+
+- ASCII letters, Latin-1 Supplement, Latin Extended-A, Greek, and
+  Cyrillic letters are case-folded to lowercase while preserving
+  diacritics (`Café` matches `café` and `CAFÉ`; `Привет` matches `привет`).
+- CJK ideographs, Hiragana, and Katakana emit one token per character so
+  multi-character CJK terms match inside unspaced text (`東京` matches
+  `東京タワー`).
+- Whitespace and punctuation separate word tokens, and tokens are bounded
+  at 64 UTF-8 bytes.
+- All punctuation, quotes, boolean operators, and SQLite FTS
+  metacharacters (`*`, `NEAR`, `OR`, `NOT`, `^`, `:`, `-`, `"`) are
+  treated strictly as literal search text, never as query syntax.
+  Words such as `OR`, `NOT`, and `NEAR` match literally as lowercase
+  tokens (`or`, `not`, `near`); `*` never expands prefixes (`guide*`
+  does not match `guidebook`); `title:guide` never filters by column;
+  unmatched quotes or punctuation-only queries (such as `q=*` or `q="`)
+  never error and return `{"items":[],"next_cursor":null}`.
+- All distinct normalized tokens in `q` must match the Entry (logical
+  AND across query tokens).
+
+Hits are ordered deterministically by `(relevance DESC, entry_id ASC)`:
+
+- For each matched query token in the Entry, title matches score
+  `100 + min(title_hits - 1, 10) * 20` and body matches score
+  `20 + min(body_hits - 1, 20) * 5`. Scores are summed as exact 64-bit
+  integers strictly within the authenticated Space, with zero cross-Space
+  corpus statistics.
+- Equal scores break ties deterministically by `entry_id` ascending in
+  binary order.
+- `snippet` is a bounded plain-text excerpt (up to ~160 Unicode scalar
+  characters with `...` markers when truncated) centered around the first
+  matched token in `body` (falling back to `title`), with zero injected
+  HTML tags. `highlights` lists `{ "start", "end" }` zero-based Unicode
+  scalar offset spans into `snippet` for every matched token.
+- `next_cursor` is HMAC-SHA256 signed with the running process key and
+  bound to the Space, exact `q`, and `type` filter. Changing `q`, `type`,
+  or the Space invalidates the cursor with `400`. Changing `limit` across
+  pages is allowed. Hidden results never consume page slots or produce a
+  cursor.
+
+### Rebuild the search index locally
+
+Run the deterministic, idempotent local CLI rebuild command to
+reconstruct one Space's search index cleanly from its current visible
+published revisions inside a single SQLite write transaction:
+
+```sh
+SANGUINE_DB_PATH=sanguine.sqlite3 ./sanguine search rebuild --space <space-id>
+```
+
+On success it prints a JSON summary and exits `0`:
+
+```json
+{"space_id":"<space-id>","indexed":12,"skipped":0}
+```
+
+Unknown or invalid `--space` exits `2`. Storage errors exit `1`. Running
+`search rebuild` repeatedly produces identical index rows and identical
+search results without touching other Spaces.
+
 ## Errors
 
 An eligible caller gets exactly `404` and
@@ -321,11 +457,16 @@ with local_server() as server:
     assert page.json()["items"] == [reply.json()] and page.json()["included"] == expanded.json()["included"]
     resolved = server.request("GET", "/v1/delivery/resolve?path=guide%2F%2F&expand=1", headers=reader)
     assert resolved.body == expanded.body
+    found = server.request("GET", "/v1/delivery/search?q=Field+guide", headers=reader)
+    assert found.status == 200 and found.json()["items"][0]["id"] == draft["id"]
+    rebuilt = json.loads(cli("search", "rebuild", "--space", space))
+    assert rebuilt["space_id"] == space and rebuilt["indexed"] == 2
     print(json.dumps(expanded.json()))
 PY
 ```
 
 Run `blood test`, `python3 -B tests/test_delivery.py`,
 `python3 -B tests/test_delivery_browse.py`,
-`python3 -B tests/test_delivery_links.py` and
+`python3 -B tests/test_delivery_links.py`,
+`python3 -B tests/test_search.py` and
 `(cd mcp && npm test)` for the regression suite.

@@ -96,6 +96,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_health` | `health` | `GET /v1/health` | `true` | `false` | `true` | Process liveness check (no credential required). |
 | `sanguine_list_published_entries` | `listPublishedEntries` | `GET /v1/delivery/entries` | `true` | `false` | `true` | Browse [published Entries](delivery.md#browse-published-entries) by type and parent, newest first, with optional `expand` (0–3). |
 | `sanguine_resolve_published_entry` | `resolvePublishedEntry` | `GET /v1/delivery/resolve` | `true` | `false` | `true` | Resolve a [published path](delivery.md#resolve-a-path) in the Space root locale, with optional `expand` (0–3). |
+| `sanguine_search_published_entries` | `searchPublishedEntries` | `GET /v1/delivery/search` | `true` | `false` | `true` | [Search published Entries](delivery.md#search-published-entries) across public searchable fields by `q`, optional `type`, `limit` (1–50) and `cursor`. |
 | `sanguine_get_published_entry` | `getPublishedEntry` | `GET /v1/delivery/entries/{id}` | `true` | `false` | `true` | Read [published JSON](delivery.md) by `id` with optional `expand` (0–3). Hidden and missing Entries return `404 not_found`. |
 | `sanguine_current_identity` | `currentIdentity` | `GET /v1/manage/me` | `true` | `false` | `true` | Read principal, Space, credential ID, scope and expiry. |
 | `sanguine_current_spaces` | `currentSpaces` | `GET /v1/manage/spaces` | `true` | `false` | `true` | List Space IDs bound to the `manage` credential. |
@@ -156,9 +157,9 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
 
-### Browse, resolve and expand published Entries
+### Browse, resolve, search and expand published Entries
 
-Use `SANGUINE_DELIVERY_TOKEN` for all three delivery tools. Call
+Use `SANGUINE_DELIVERY_TOKEN` for all four delivery tools. Call
 `sanguine_list_published_entries` with `{"type":"index","limit":2}`.
 The payload contains `items` and `next_cursor`. An empty result is
 `{"items":[],"next_cursor":null}`. Pass any non-null continuation as
@@ -166,13 +167,24 @@ The payload contains `items` and `next_cursor`. An empty result is
 to 20 and ranges from 1 to 100. Restart pagination if the server restarts
 or rejects the cursor with `400 bad_request`.
 
+Call `sanguine_search_published_entries` with `{"q":"field guide","limit":10}`
+and optional `type` and `cursor` to run full-text search across public
+searchable fields (title, public plain text fields, nested Composition
+Parts and `rich_text` plain-text projections), ordered by `(relevance DESC,
+id ASC)`. All punctuation and FTS metacharacters are treated strictly as
+literal text. Each hit includes plain-text `snippet` and `highlights`
+offset spans without HTML tags. Page size ranges from 1 to 50 (default 20).
+See [search published Entries](delivery.md#search-published-entries) for
+tokenization, ranking and rebuild details.
+
 Pass an unencoded path to `sanguine_resolve_published_entry`. For example,
 `{"path":"guide//map/"}` looks up `/guide/map`. The result matches
 `sanguine_get_published_entry` for the published ID. A hidden or missing
 reservation returns `404 not_found`. Dot segments and control characters
 return `400 bad_request`.
 
-All three delivery tools accept optional integer `expand` from `0` to `3`
+`sanguine_list_published_entries`, `sanguine_resolve_published_entry`, and
+`sanguine_get_published_entry` accept optional integer `expand` from `0` to `3`
 (default `0`). Invisible references are redacted at every depth, including
 `expand: 0`. Values `1`–`3` add a deduplicated `included` map of up to 50
 additional visible targets (shared across the page on list calls) within
@@ -307,6 +319,7 @@ The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 
 - `sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}` accepts the same filters, expansion depth and cursor as the list tool.
 - `sanguine://delivery/resolve{?path,expand}` accepts a query-encoded path and optional `expand` (0–3), such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap&expand=1`.
+- `sanguine://delivery/search{?q,type,limit,cursor}` searches visible published Entries with the same parameters as `sanguine_search_published_entries`, such as `sanguine://delivery/search?q=field%20guide&limit=10`.
 - `sanguine://delivery/entries/{id}{?expand}` returns the [public projection](delivery-example.json) in the service's Space, with optional `expand` (0–3).
 - `sanguine://entries/{id}/reviews` returns the current draft review gate.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.

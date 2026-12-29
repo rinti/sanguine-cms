@@ -1,0 +1,774 @@
+namespace sanguine.entries
+
+pub const SEARCH_MAX_QUERY_BYTES: u64 = 256
+pub const SEARCH_MAX_LIMIT: u64 = 50
+pub const SEARCH_DEFAULT_LIMIT: u64 = 20
+
+priv const SEARCH_MAX_TOKEN_BYTES: u64 = 64
+priv const SEARCH_SNIPPET_CHARS: u64 = 160
+priv const SEARCH_BATCH_SIZE: u64 = 51
+
+@derive(std.Json)
+pub struct SearchFilters {
+    pub q: str,
+    pub type_key: str = "",
+}
+
+pub struct SearchQuery {
+    pub filters: SearchFilters,
+    pub limit: u64 = SEARCH_DEFAULT_LIMIT,
+    pub cursor: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HighlightSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchRebuildError {
+    MissingSpace,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SearchRebuildSummary {
+    pub space_id: str,
+    pub indexed: u64,
+    pub skipped: u64,
+}
+
+@derive(std.Json)
+priv struct SearchBoundary {
+    score: i64,
+    id: str,
+}
+
+priv struct TokenSpan {
+    token: str,
+    start_char: u64,
+    end_char: u64,
+}
+
+@derive(Copy)
+priv struct TokenCounts {
+    title_hits: i64,
+    body_hits: i64,
+}
+
+priv struct SearchDoc {
+    space_id: str,
+    entry_id: str,
+    revision_id: str,
+    type_key: str,
+    title_text: str,
+    body_text: str,
+}
+
+priv struct SearchCandidate {
+    entry_id: str,
+    relevance: i64,
+    revision_id: str,
+    title_text: str,
+    body_text: str,
+}
+
+priv struct SearchHit {
+    entry: ResolvedEntry,
+    relevance: i64,
+    snippet: str,
+    highlights: Vec<HighlightSpan>,
+}
+
+priv fn is_unicode_space(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13 ||
+        c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+        c == 8239 || c == 8287 || c == 12288
+}
+
+/// Validate a bounded plain-text search query: 1..=256 UTF-8 bytes, at least one
+/// non-whitespace character, and no C0/DEL/C1 control or line-separator characters.
+pub fn valid_search_query(q: str) -> bool {
+    if q.is_empty() || q.len() > SEARCH_MAX_QUERY_BYTES { return false }
+    let has_visible = false
+    for c in q.chars() {
+        if c < 32 || c == 127 || (c >= 128 && c <= 159) || c == 8232 || c == 8233 {
+            return false
+        }
+        if !is_unicode_space(c) { has_visible = true }
+    }
+    has_visible
+}
+
+priv fn utf8_scalar_len(c: u32) -> u64 {
+    if c < 128 { return 1 }
+    if c < 2048 { return 2 }
+    if c < 65536 { return 3 }
+    4
+}
+
+priv fn fold_scalar(c: u32) -> u32 {
+    // ASCII A..Z
+    if c >= 65 && c <= 90 { return c + 32 }
+    // Latin-1 Supplement À..Ö, Ø..Þ
+    if (c >= 192 && c <= 214) || (c >= 216 && c <= 222) { return c + 32 }
+    // Latin Extended-A
+    if c >= 256 && c <= 302 && c % 2 == 0 { return c + 1 }
+    if c == 304 { return 105 } // İ -> i
+    if c >= 306 && c <= 310 && c % 2 == 0 { return c + 1 }
+    if c >= 313 && c <= 327 && c % 2 == 1 { return c + 1 }
+    if c >= 330 && c <= 374 && c % 2 == 0 { return c + 1 }
+    if c == 376 { return 255 } // Ÿ -> ÿ
+    if c >= 377 && c <= 381 && c % 2 == 1 { return c + 1 }
+    // Greek uppercase
+    if c == 902 { return 940 }
+    if c >= 904 && c <= 906 { return c + 37 }
+    if c == 908 { return 972 }
+    if c == 910 || c == 911 { return c + 63 }
+    if (c >= 913 && c <= 929) || (c >= 931 && c <= 939) { return c + 32 }
+    // Cyrillic uppercase
+    if c >= 1024 && c <= 1039 { return c + 80 }
+    if c >= 1040 && c <= 1071 { return c + 32 }
+    c
+}
+
+priv fn is_cjk_scalar(c: u32) -> bool {
+    (c >= 12352 && c <= 12447) || // Hiragana
+        (c >= 12448 && c <= 12543) || // Katakana
+        (c >= 12784 && c <= 12799) || // Katakana Phonetic Extensions
+        (c >= 13312 && c <= 19903) || // CJK Unified Ideographs Extension A
+        (c >= 19968 && c <= 40959) || // CJK Unified Ideographs
+        (c >= 63744 && c <= 64255) || // CJK Compatibility Ideographs
+        (c >= 131072 && c <= 173791) // CJK Extension B
+}
+
+priv fn is_word_scalar(c: u32) -> bool {
+    if c < 128 {
+        return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    }
+    if c <= 191 || c == 215 || c == 247 { return false }
+    if c == 5760 { return false }
+    if c >= 8192 && c <= 10239 { return false } // General punctuation, symbols, arrows, math, box, dingbats
+    if c >= 11776 && c <= 11903 { return false } // Supplemental punctuation
+    if c >= 12288 && c <= 12351 { return false } // CJK symbols and punctuation
+    if c >= 65040 && c <= 65135 { return false } // Vertical forms & small form variants
+    if c == 65279 { return false } // BOM
+    if (c >= 65280 && c <= 65295) || (c >= 65306 && c <= 65312) ||
+        (c >= 65339 && c <= 65344) || (c >= 65371 && c <= 65381) { return false } // Fullwidth ASCII punctuation
+    if c >= 65520 && c <= 65535 { return false } // Specials
+    true
+}
+
+priv fn tokenize_spans(s: str) -> Vec<TokenSpan> {
+    let spans: Vec<TokenSpan> = []
+    let word = ""
+    let pos: u64 = 0
+    let char_idx: u64 = 0
+    let word_start: u64 = 0
+    let in_word = false
+
+    while pos < s.len() {
+        let decoded = std.text.decode_char(s, pos)
+        let c: u32 = decoded.c
+        let next_pos = pos + decoded.len
+        if is_cjk_scalar(c) {
+            if in_word {
+                if !word.is_empty() {
+                    spans.push(TokenSpan { token: word.clone(), start_char: word_start, end_char: char_idx })
+                }
+                word = ""
+                in_word = false
+            }
+            let tok = std.text.from_scalar(c)
+            if !tok.is_empty() {
+                spans.push(TokenSpan { token: tok, start_char: char_idx, end_char: char_idx + 1 })
+            }
+        } else if is_word_scalar(c) {
+            if !in_word {
+                in_word = true
+                word_start = char_idx
+                word = ""
+            }
+            let folded = fold_scalar(c)
+            if word.len() + utf8_scalar_len(folded) <= SEARCH_MAX_TOKEN_BYTES {
+                word.push(std.text.from_scalar(folded))
+            }
+        } else if in_word {
+            if !word.is_empty() {
+                spans.push(TokenSpan { token: word.clone(), start_char: word_start, end_char: char_idx })
+            }
+            word = ""
+            in_word = false
+        }
+        pos = next_pos
+        char_idx += 1
+    }
+    if in_word && !word.is_empty() {
+        spans.push(TokenSpan { token: word, start_char: word_start, end_char: char_idx })
+    }
+    spans
+}
+
+priv fn unique_query_tokens(q: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for span in tokenize_spans(q) {
+        if seen.insert(span.token.clone()) {
+            out.push(span.token.clone())
+        }
+    }
+    out
+}
+
+priv fn delete_search_entry(mut tx: sanguine.storage.Connection, key: Key)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = tx.execute("DELETE FROM public_search_docs WHERE space_id = ? AND entry_id = ?", [
+        .Text(key.space_id.clone()), .Text(key.id.clone()),
+    ])?
+}
+
+priv fn delete_search_subtree(mut tx: sanguine.storage.Connection, key: Key)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = tx.execute("""
+        DELETE FROM public_search_docs
+        WHERE space_id = ?1 AND entry_id IN (
+            WITH RECURSIVE branch(id) AS (
+                SELECT ?2
+                UNION
+                SELECT e.id FROM entries e JOIN branch b
+                  ON e.space_id = ?1 AND e.parent_id = b.id
+            )
+            SELECT id FROM branch
+        )
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+}
+
+priv fn index_search_document(mut tx: sanguine.storage.Connection, doc: SearchDoc)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = tx.execute("DELETE FROM public_search_docs WHERE space_id = ? AND entry_id = ?", [
+        .Text(doc.space_id.clone()), .Text(doc.entry_id.clone()),
+    ])?
+    let counts: Map<str, TokenCounts> = Map.new()
+    let total_tokens: i64 = 0
+    for span in tokenize_spans(doc.title_text) {
+        total_tokens += 1
+        match counts.lookup(span.token) {
+            .Some(prev) => counts.insert(span.token.clone(), TokenCounts {
+                title_hits: prev.title_hits + 1, body_hits: prev.body_hits,
+            }),
+            .None => counts.insert(span.token.clone(), TokenCounts { title_hits: 1, body_hits: 0 }),
+        }
+    }
+    for span in tokenize_spans(doc.body_text) {
+        total_tokens += 1
+        match counts.lookup(span.token) {
+            .Some(prev) => counts.insert(span.token.clone(), TokenCounts {
+                title_hits: prev.title_hits, body_hits: prev.body_hits + 1,
+            }),
+            .None => counts.insert(span.token.clone(), TokenCounts { title_hits: 0, body_hits: 1 }),
+        }
+    }
+    let _ = tx.execute("""
+        INSERT INTO public_search_docs(space_id, entry_id, revision_id, type_key, title_text, body_text, token_count)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [
+        .Text(doc.space_id.clone()), .Text(doc.entry_id.clone()), .Text(doc.revision_id.clone()),
+        .Text(doc.type_key.clone()), .Text(doc.title_text.clone()), .Text(doc.body_text.clone()),
+        .Integer(total_tokens),
+    ])?
+    let keys: Vec<str> = []
+    for k in counts.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for token in keys {
+        let .Some(c) = counts.lookup(token) else { continue }
+        let _ = tx.execute("""
+            INSERT INTO public_search_tokens(space_id, token, entry_id, title_hits, body_hits)
+            VALUES (?, ?, ?, ?, ?)
+            """, [
+            .Text(doc.space_id.clone()), .Text(token.clone()), .Text(doc.entry_id.clone()),
+            .Integer(c.title_hits), .Integer(c.body_hits),
+        ])?
+    }
+}
+
+priv fn is_search_visible(mut tx: sanguine.storage.Connection, key: Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = tx.query("""
+        WITH RECURSIVE chain(id, parent_id) AS (
+            SELECT e.id, e.parent_id FROM entries e
+            WHERE e.space_id = ?1 AND e.id = ?2
+              AND e.archived_at IS NULL AND e.restricted = 0
+              AND e.published_id IS NOT NULL AND e.published_ms IS NOT NULL
+            UNION
+            SELECT p.id, p.parent_id FROM chain c
+            JOIN entries p ON p.space_id = ?1 AND p.id = c.parent_id
+            WHERE p.archived_at IS NULL AND p.restricted = 0
+              AND (p.published_id IS NOT NULL OR p.parent_id IS NULL)
+        )
+        SELECT 1 FROM chain c JOIN spaces s ON s.id = ?1 AND s.root_id = c.id AND c.parent_id IS NULL
+        LIMIT 1
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    !rows.is_empty()
+}
+
+priv fn sync_search_entry(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, entry: Entry)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if !is_search_visible(mut tx, entry.key)? {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let .Some(pub_id) = entry.published_id else {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let rev = revision(mut tx, entry.key, pub_id)?
+    if rev.type_key != entry.type_key {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let .Some(schema) = registry.get(rev.type_key, rev.snapshot.schema_version) else {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    if schema.routable() && entry.published_path.is_none() {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let ok = try {
+        schema.validate_persisted_json(rev.snapshot.content)?
+        true
+    } catch {
+        sanguine.schema.ValidationError { .. } => false,
+    }
+    if !ok {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let body_text = schema.extract_public_plain_text(rev.snapshot.content) catch {
+        sanguine.schema.ValidationError { .. } => {
+            delete_search_entry(mut tx, entry.key)?
+            return
+        },
+    }
+    index_search_document(mut tx, SearchDoc {
+        space_id: entry.key.space_id.clone(),
+        entry_id: entry.key.id.clone(),
+        revision_id: rev.id.clone(),
+        type_key: entry.type_key.clone(),
+        title_text: rev.snapshot.title.clone(),
+        body_text,
+    })?
+}
+
+/// Synchronize `entry` and any visible published descendants inside the caller's write transaction.
+priv fn sync_search_subtree(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, entry: Entry)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    delete_search_subtree(mut tx, entry.key)?
+    if entry.archived_at.is_some() || entry.restricted { return }
+    let rows = tx.query("""
+        WITH RECURSIVE ancestors(id, parent_id) AS (
+            SELECT e.id, e.parent_id FROM entries e
+            WHERE e.space_id = ?1 AND e.id = ?2
+              AND e.archived_at IS NULL AND e.restricted = 0
+              AND (e.published_id IS NOT NULL OR e.parent_id IS NULL)
+            UNION
+            SELECT p.id, p.parent_id FROM ancestors a
+            JOIN entries p ON p.space_id = ?1 AND p.id = a.parent_id
+            WHERE p.archived_at IS NULL AND p.restricted = 0
+              AND (p.published_id IS NOT NULL OR p.parent_id IS NULL)
+        )
+        SELECT 1 FROM ancestors a JOIN spaces s ON s.id = ?1 AND s.root_id = a.id AND a.parent_id IS NULL
+        LIMIT 1
+        """, [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone())])?
+    if rows.is_empty() { return }
+    let branch_rows = tx.query("""
+        WITH RECURSIVE visible(id) AS (
+            SELECT e.id FROM entries e
+            WHERE e.space_id = ?1 AND e.id = ?2
+              AND e.archived_at IS NULL AND e.restricted = 0
+              AND (e.published_id IS NOT NULL OR e.parent_id IS NULL)
+            UNION
+            SELECT c.id FROM entries c
+            JOIN visible v ON c.space_id = ?1 AND c.parent_id = v.id
+            WHERE c.archived_at IS NULL AND c.restricted = 0 AND c.published_id IS NOT NULL
+        )
+        SELECT e.id FROM visible v
+        JOIN entries e ON e.space_id = ?1 AND e.id = v.id
+        WHERE e.published_id IS NOT NULL AND e.published_ms IS NOT NULL
+        ORDER BY e.id ASC
+        """, [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone())])?
+    for row in branch_rows {
+        let id = text(row[0])?
+        let item = read(mut tx, Key { space_id: entry.key.space_id.clone(), id })?
+        sync_search_entry(mut tx, registry, item)?
+    }
+}
+
+priv fn builtin_registry_for_search() -> sanguine.schema.Registry fails { sanguine.storage.Error } {
+    sanguine.schema.builtin_registry() catch { _ => fail sanguine.storage.Error.InvalidValue }
+}
+
+/// Best-effort index sync for legacy untyped `reserve` callers that do not pass a schema registry.
+priv fn sync_search_entry_best_effort(mut tx: sanguine.storage.Connection, entry: Entry)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if !is_search_visible(mut tx, entry.key)? {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let .Some(pub_id) = entry.published_id else {
+        delete_search_entry(mut tx, entry.key)?
+        return
+    }
+    let rev = revision(mut tx, entry.key, pub_id)?
+    let body_opt: Option<str> = .None
+    let reg = builtin_registry_for_search()?
+    if reg.get(rev.type_key, rev.snapshot.schema_version) is .Some(schema) {
+        body_opt = try {
+            schema.validate_persisted_json(rev.snapshot.content)?
+            .Some(schema.extract_public_plain_text(rev.snapshot.content)?)
+        } catch {
+            sanguine.schema.ValidationError { .. } => .None,
+        }
+    }
+    index_search_document(mut tx, SearchDoc {
+        space_id: entry.key.space_id.clone(),
+        entry_id: entry.key.id.clone(),
+        revision_id: rev.id.clone(),
+        type_key: entry.type_key.clone(),
+        title_text: rev.snapshot.title.clone(),
+        body_text: body_opt ?? "",
+    })?
+}
+
+/// Deterministically and idempotently rebuild the public search index for one Space from
+/// its current visible published revisions inside a single SQLite write transaction.
+pub fn rebuild_search_index(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space_id: str) -> SearchRebuildSummary
+    needs { sanguine.storage.SQLite } fails { SearchRebuildError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        if tx.query("SELECT 1 FROM spaces WHERE id = ?", [.Text(space_id.clone())])?.is_empty() {
+            fail SearchRebuildError.MissingSpace
+        }
+        let _ = tx.execute("DELETE FROM public_search_docs WHERE space_id = ?", [.Text(space_id.clone())])?
+        let rows = tx.query("""
+            WITH RECURSIVE visible(id) AS (
+                SELECT r.id FROM spaces s
+                JOIN entries r ON r.space_id = s.id AND r.id = s.root_id
+                WHERE s.id = ?1 AND r.archived_at IS NULL AND r.restricted = 0
+                UNION
+                SELECT e.id FROM entries e
+                JOIN visible v ON e.space_id = ?1 AND e.parent_id = v.id
+                WHERE e.archived_at IS NULL AND e.restricted = 0 AND e.published_id IS NOT NULL
+            )
+            SELECT e.id, e.type_key, e.published_path, r.id, r.title, r.schema_version, r.content
+            FROM visible v
+            JOIN entries e ON e.space_id = ?1 AND e.id = v.id
+            JOIN revisions r ON r.space_id = ?1 AND r.entry_id = e.id AND r.id = e.published_id AND r.type_key = e.type_key
+            WHERE e.published_id IS NOT NULL AND e.published_ms IS NOT NULL
+            ORDER BY e.id ASC
+            """, [.Text(space_id.clone())])?
+        let indexed: u64 = 0
+        let skipped: u64 = 0
+        for row in rows {
+            let entry_id = text(row[0])?
+            let type_key = text(row[1])?
+            let published_path = optional(row[2])?
+            let revision_id = text(row[3])?
+            let title_text = text(row[4])?
+            let schema_version = integer(row[5])?
+            let raw_content = text(row[6])?
+            let .Some(schema) = registry.get(type_key, schema_version) else {
+                skipped += 1
+                continue
+            }
+            if schema.routable() && published_path.is_none() {
+                skipped += 1
+                continue
+            }
+            let body_opt: Option<str> = try {
+                schema.validate_persisted_json(raw_content)?
+                .Some(schema.extract_public_plain_text(raw_content)?)
+            } catch {
+                sanguine.schema.ValidationError { .. } => .None,
+            }
+            let .Some(body_text) = body_opt else {
+                skipped += 1
+                continue
+            }
+            index_search_document(mut tx, SearchDoc {
+                space_id: space_id.clone(),
+                entry_id,
+                revision_id,
+                type_key,
+                title_text,
+                body_text,
+            })?
+            indexed += 1
+        }
+        SearchRebuildSummary { space_id: space_id.clone(), indexed, skipped }
+    }?
+}
+
+// ---------------------------------------------------------------------------
+// Delivery search query, HMAC-signed keyset cursor, and plain-text snippets
+// ---------------------------------------------------------------------------
+
+priv fn sign_search_boundary(secret: [u8], space: str, filters: SearchFilters, payload: str) -> str
+    needs { sanguine.identity.Digest } fails { sanguine.storage.Error } {
+    let material = "delivery-search-v1\n$space\n${std.json.encode(filters)}\n$payload"
+    let bytes = Vec.filled<u8>(32, 0)
+    let dst = bytes.items.slice_mut(0, 32)
+    if sanguine.identity.Digest.hmac_sha256(secret, material, mut dst) != 1 { fail .InvalidValue }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn search_cursor(secret: [u8], space: str, filters: SearchFilters, key: SearchBoundary) -> str
+    needs { sanguine.identity.Digest } fails { sanguine.storage.Error } {
+    let payload = std.enc.base64_str(std.json.encode(key), .UrlNoPad)
+    "$payload.${sign_search_boundary(secret, space, filters, payload)?}"
+}
+
+priv fn search_boundary(secret: [u8], space: str, filters: SearchFilters, cursor: str) -> SearchBoundary
+    needs { sanguine.identity.Digest } fails { Error, sanguine.storage.Error } {
+    if cursor.len() > 512 { fail .InvalidQuery }
+    let parts = cursor.split(".")
+    if parts.len() != 2 { fail .InvalidQuery }
+    let tag = sign_search_boundary(secret, space, filters, parts[0])?
+    if !sanguine.identity.equal_digest(tag, parts[1]) { fail .InvalidQuery }
+    let raw = std.enc.base64_decode_vec(parts[0], .UrlNoPad) catch { _ => fail .InvalidQuery }
+    let payload = std.text.from_utf8(raw) catch { _ => fail .InvalidQuery }
+    std.json.decode<SearchBoundary>(payload) catch { _ => fail .InvalidQuery }
+}
+
+priv fn collapse_whitespace(s: str) -> str {
+    let out = ""
+    let pending_space = false
+    let emitted = false
+    for c in s.chars() {
+        if is_unicode_space(c) {
+            if emitted { pending_space = true }
+        } else {
+            if pending_space {
+                out.push(" ")
+                pending_space = false
+            }
+            out.push(std.text.from_scalar(c))
+            emitted = true
+        }
+    }
+    out
+}
+
+priv fn char_offsets(s: str) -> Vec<u64> {
+    let offsets: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        offsets.push(pos)
+        let d = std.text.decode_char(s, pos)
+        pos += d.len
+    }
+    offsets.push(s.len())
+    offsets
+}
+
+priv fn first_match_span(s: str, tokens: Set<str>) -> Option<TokenSpan> {
+    for span in tokenize_spans(s) {
+        if tokens.contains(span.token) { return .Some(span.clone()) }
+    }
+    .None
+}
+
+priv fn build_snippet(title_text: str, body_text: str, query_tokens: Set<str>) -> (str, Vec<HighlightSpan>) {
+    let clean_body = collapse_whitespace(body_text)
+    let clean_title = collapse_whitespace(title_text)
+    let (source, anchor): (str, Option<TokenSpan>) = match first_match_span(clean_body, query_tokens) {
+        .Some(span) => (clean_body, .Some(span)),
+        .None => match first_match_span(clean_title, query_tokens) {
+            .Some(span) => (clean_title, .Some(span)),
+            .None => if !clean_body.is_empty() { (clean_body, .None) } else { (clean_title, .None) },
+        },
+    }
+    let offsets = char_offsets(source)
+    let total_chars = offsets.len() - 1
+    let snippet = if total_chars <= SEARCH_SNIPPET_CHARS {
+        source.clone()
+    } else {
+        let anchor_start: u64 = match anchor {
+            .Some(span) => span.start_char,
+            .None => 0,
+        }
+        let anchor_end: u64 = match anchor {
+            .Some(span) => span.end_char,
+            .None => 0,
+        }
+        let win_start: u64 = if anchor_start > 40 { anchor_start - 40 } else { 0 }
+        let win_end = std.num.min<u64>(win_start + SEARCH_SNIPPET_CHARS, total_chars)
+        if win_end == total_chars && total_chars > SEARCH_SNIPPET_CHARS {
+            win_start = total_chars - SEARCH_SNIPPET_CHARS
+        }
+        // Snap start forward to next space boundary (at most 16 chars, never past anchor_start).
+        if win_start > 0 {
+            let limit = std.num.min<u64>(win_start + 16, anchor_start)
+            let scan = win_start
+            while scan < limit {
+                if source.byte(offsets[scan]) == 32 {
+                    win_start = scan + 1
+                    break
+                }
+                scan += 1
+            }
+        }
+        // Snap end backward to previous space boundary (at most 16 chars, never before anchor_end).
+        if win_end < total_chars {
+            let floor = if win_end > 16 { std.num.max<u64>(win_end - 16, anchor_end) } else { anchor_end }
+            let scan = win_end
+            while scan > floor {
+                scan -= 1
+                if source.byte(offsets[scan]) == 32 {
+                    win_end = scan
+                    break
+                }
+            }
+        }
+        let excerpt = source[offsets[win_start]..offsets[win_end]].clone()
+        let out = ""
+        if win_start > 0 { out.push("...") }
+        out.push(excerpt)
+        if win_end < total_chars { out.push("...") }
+        out
+    }
+    let highlights: Vec<HighlightSpan> = []
+    for span in tokenize_spans(snippet) {
+        if query_tokens.contains(span.token) {
+            highlights.push(HighlightSpan { start: span.start_char, end: span.end_char })
+        }
+    }
+    (snippet, highlights)
+}
+
+priv fn write_search_hit(hit: SearchHit, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", hit.entry.entry_id)
+    w.field_str("space_id", hit.entry.space_id)
+    w.field_str("type", hit.entry.type_key)
+    w.field_i64("schema_version", hit.entry.schema_version)
+    w.field_str("slug", hit.entry.slug)
+    match hit.entry.published_path {
+        .Some(path) => w.field_str("path", path),
+        .None => w.field_null("path"),
+    }
+    w.field_str("title", hit.entry.title)
+    match hit.entry.published_at_ms {
+        .Some(ms) => w.field_i64("published_at_ms", ms),
+        .None => w.field_null("published_at_ms"),
+    }
+    w.field_str("revision_id", hit.entry.revision_id)
+    w.field_i64("relevance", hit.relevance)
+    w.field_str("snippet", hit.snippet)
+    w.field("highlights", hit.highlights)
+    w.end_object()
+}
+
+/// Full-text search over visible published Entries in one Space, ordered deterministically
+/// by `(relevance DESC, entry_id ASC)` with HMAC-signed keyset pagination. Re-verifies
+/// current published revision and full ancestor visibility in the caller's read-only snapshot
+/// before emitting any hit or plain-text snippet.
+pub fn search_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, query: SearchQuery, secret: [u8]) -> str
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest }
+    fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if !valid_search_query(query.filters.q) { fail .InvalidQuery }
+    if !query.filters.type_key.is_empty() && !sanguine.schema.valid_key(query.filters.type_key) {
+        fail .InvalidQuery
+    }
+    if query.limit < 1 || query.limit > SEARCH_MAX_LIMIT { fail .InvalidQuery }
+    let scan = SearchBoundary { score: std.i64.MAX, id: "" }
+    if query.cursor is .Some(token) {
+        scan = search_boundary(secret, space, query.filters, token)?
+    }
+    let tokens = unique_query_tokens(query.filters.q)
+    if tokens.is_empty() {
+        return r#"{"items":[],"next_cursor":null}"#
+    }
+    let token_set: Set<str> = Set.new()
+    for t in tokens { let _ = token_set.insert(t.clone()) }
+    let tokens_json = std.json.encode(tokens)
+    let token_count = tokens.len().to_i64()
+
+    let last = scan.clone()
+    let hits: Vec<SearchHit> = []
+    let next_cursor: Option<str> = .None
+    loop {
+        let rows = db.query("""
+            SELECT
+                t.entry_id,
+                SUM(
+                    (CASE WHEN t.title_hits > 0 THEN 100 + min(t.title_hits - 1, 10) * 20 ELSE 0 END) +
+                    (CASE WHEN t.body_hits > 0 THEN 20 + min(t.body_hits - 1, 20) * 5 ELSE 0 END)
+                ) AS relevance,
+                d.revision_id,
+                d.title_text,
+                d.body_text
+            FROM json_each(?2) q
+            JOIN public_search_tokens t ON t.space_id = ?1 AND t.token = q.value
+            JOIN public_search_docs d ON d.space_id = t.space_id AND d.entry_id = t.entry_id
+            JOIN entries e ON e.space_id = d.space_id AND e.id = d.entry_id
+            WHERE (?3 = '' OR d.type_key = ?3)
+              AND e.published_id = d.revision_id
+              AND e.archived_at IS NULL
+              AND e.restricted = 0
+              AND e.published_ms IS NOT NULL
+            GROUP BY t.entry_id
+            HAVING COUNT(DISTINCT t.token) = ?4
+               AND (relevance < ?5 OR (relevance = ?5 AND t.entry_id > ?6))
+            ORDER BY relevance DESC, t.entry_id ASC
+            LIMIT 51
+            """, [
+            .Text(space.clone()),
+            .Text(tokens_json.clone()),
+            .Text(query.filters.type_key.clone()),
+            .Integer(token_count),
+            .Integer(scan.score),
+            .Text(scan.id.clone()),
+        ])?
+        let candidates: Vec<SearchCandidate> = []
+        let ids: Vec<str> = []
+        for row in rows {
+            let eid = text(row[0])?
+            ids.push(eid.clone())
+            candidates.push(SearchCandidate {
+                entry_id: eid,
+                relevance: integer(row[1])?,
+                revision_id: text(row[2])?,
+                title_text: text(row[3])?,
+                body_text: text(row[4])?,
+            })
+        }
+        let visible: Set<str> = Set.new()
+        let batch = public_batch(mut db, registry, space, ids, mut visible, true)?
+        for cand in candidates {
+            scan = SearchBoundary { score: cand.relevance, id: cand.entry_id.clone() }
+            let .Some(entry) = batch.remove(cand.entry_id) else { continue }
+            if entry.revision_id != cand.revision_id { continue }
+            if hits.len() == query.limit {
+                next_cursor = .Some(search_cursor(secret, space, query.filters, last)?)
+                break
+            }
+            let (snippet, highlights) = build_snippet(cand.title_text, cand.body_text, token_set)
+            hits.push(SearchHit { entry, relevance: cand.relevance, snippet, highlights })
+            last = scan.clone()
+        }
+        if rows.len() < SEARCH_BATCH_SIZE || next_cursor.is_some() { break }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    for hit in hits { write_search_hit(hit, mut w) }
+    w.end_array()
+    w.field("next_cursor", next_cursor)
+    w.end_object()
+    let body = w.finish()
+    if body.len() > DELIVERY_MAX_BYTES { fail .Bytes }
+    body
+}

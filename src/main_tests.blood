@@ -305,3 +305,61 @@ test "schema upgrade CLI dry-run, apply, and invalid argument exit codes" {
         }
     }
 }
+
+test "search rebuild CLI is deterministic, idempotent, and rejects unknown Spaces" {
+    provide { std.sys.Host, storage.SQLite, identity.Digest, media.NativeImage, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("search-cli.sqlite3")?
+        let _ = storage.migrate(path)?
+
+        let reg = schema.builtin_registry()?
+        let space_id = ""
+        {
+            let db = storage.Connection.open(path, .ReadWrite)?
+            defer storage.Connection.close(move db)
+            let root = entries.create_space_typed(
+                mut db, reg, "en", "index",
+                entries.Draft { slug: "", author_id: "editor", created_ms: 100, schema_version: 1, content: "{}" },
+            )?
+            let item = entries.create_typed(
+                mut db, reg, root.key, "en", "article",
+                entries.Draft {
+                    slug: "guide", title: "Field Guide", author_id: "editor", created_ms: 110, schema_version: 1,
+                    content: r#"{"title":"Field Guide","summary":"Offline atlas","reading_minutes":3,"featured":false,"category":"guide","author":{"name":"Ada"}}"#,
+                },
+            )?
+            let _ = entries.publish_typed(mut db, reg, item.key, item.version, item.draft_id, "editor")?
+            space_id = root.key.space_id.clone()
+        }
+
+        // Unknown space exits 2.
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+            for arg in ["search", "rebuild", "--space", "missing-space"] {
+                std.sys.Env.Test.push_arg(arg)
+            }
+            assert run()? == 2
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Space not found")
+        }
+
+        // Two consecutive rebuilds print identical deterministic output.
+        let outputs: Vec<str> = []
+        for _ in 0..2 {
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                for arg in ["search", "rebuild", "--space", space_id.clone()] {
+                    std.sys.Env.Test.push_arg(arg)
+                }
+                assert run()? == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("\"indexed\":1")
+                assert out.contains("\"skipped\":0")
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+                outputs.push(out)
+            }
+        }
+        assert outputs[0] == outputs[1]
+    }
+}

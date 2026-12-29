@@ -85,8 +85,10 @@ priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.sch
         .Some(url) => pin(mut tx, entry, url, instance)?,
         .None => pin_unroutable(mut tx, entry, instance)?,
     }
+    let published = read(mut tx, entry.key)?
+    sync_search_subtree(mut tx, registry, published)?
     record(mut tx, entry, "entry.publish", actor, request_id, .None)?
-    read(mut tx, entry.key)?
+    published
 }
 
 /// Reuse the delivery read in the writer's snapshot. A required target must
@@ -133,6 +135,11 @@ priv fn withdraw_live(mut tx: sanguine.storage.Connection, entry: Entry, revisio
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     if has_published_descendants(mut tx, entry.key)? { fail .PublishedBranch }
     clear_published(mut tx, entry, revision_id)?
+    if entry.parent_id.is_some() {
+        delete_search_subtree(mut tx, entry.key)?
+    } else {
+        delete_search_entry(mut tx, entry.key)?
+    }
     record_revision(mut tx, entry, AuditMeta {
         revision_id: revision_id.clone(),
         action: "entry.withdraw",

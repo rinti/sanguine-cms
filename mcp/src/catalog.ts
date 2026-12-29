@@ -951,6 +951,26 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
+    name: "sanguine_search_published_entries",
+    description: "Full-text search across public searchable fields of visible published Entries in the delivery Space, ordered by relevance descending then entry ID ascending. Treats all punctuation and FTS metacharacters strictly as literal text and returns plain-text snippets with highlight offset spans.",
+    operationId: "searchPublishedEntries",
+    method: "GET",
+    path: "/v1/delivery/search",
+    auth: "delivery",
+    requestKind: "query",
+    queryParams: ["q", "type", "limit", "cursor"],
+    inputSchema: {
+      type: "object", required: ["q"], additionalProperties: false,
+      properties: {
+        q: { type: "string", minLength: 1, maxLength: 256, description: "Required non-whitespace plain-text search query (up to 256 UTF-8 bytes)." },
+        type: { type: "string", minLength: 1, maxLength: 64, description: "Optional exact schema key filter." },
+        limit: { type: "integer", minimum: 1, maximum: 50, description: "Page size from 1 to 50, default 20." },
+        cursor: { type: "string", minLength: 1, maxLength: 512, description: "Opaque next_cursor from the preceding response." },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_get_published_entry",
     description: "Read a published Entry with public content only in the configured delivery Space. Optional expand (0 to 3) adds a deduplicated included map.",
     operationId: "getPublishedEntry",
@@ -1683,6 +1703,7 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 export const ENTRY_TEMPLATES = [
   { uriTemplate: "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}", name: "Browse published Entries", mimeType: "application/json" },
   { uriTemplate: "sanguine://delivery/resolve{?path,expand}", name: "Resolve published path", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/search{?q,type,limit,cursor}", name: "Search published Entries", mimeType: "application/json" },
   { uriTemplate: "sanguine://delivery/entries/{id}{?expand}", name: "Published Entry", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/reviews", name: "Draft review status", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },

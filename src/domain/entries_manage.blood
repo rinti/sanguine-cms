@@ -731,6 +731,7 @@ pub fn archive_entry_managed(
         guard_lease(mut tx, actor, entry_id, caps, now)?
         clear_lease(mut tx, current.key)?
         mark_archived(mut tx, current, now)?
+        delete_search_subtree(mut tx, current.key)?
         let archived = read(mut tx, current.key)?
         record(mut tx, archived, "entry.archive", actor.principal_id, request_id, .None)?
         build_entry_detail(mut tx, registry, actor, archived)?

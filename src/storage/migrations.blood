@@ -697,6 +697,81 @@ priv fn migrations() -> Vec<Migration> {
                 "DROP TABLE saved_leases",
             ],
         },
+        Migration {
+            version: 18,
+            name: "public search index",
+            statements: [
+                """
+                CREATE TABLE public_search_docs (
+                    space_id TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    type_key TEXT NOT NULL CHECK (length(type_key) > 0),
+                    title_text TEXT NOT NULL,
+                    body_text TEXT NOT NULL,
+                    token_count INTEGER NOT NULL CHECK (token_count >= 0),
+                    PRIMARY KEY (space_id, entry_id),
+                    FOREIGN KEY (space_id, entry_id, revision_id)
+                        REFERENCES revisions(space_id, entry_id, id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX public_search_docs_type ON public_search_docs(space_id, type_key, entry_id)",
+                """
+                CREATE TABLE public_search_tokens (
+                    space_id TEXT NOT NULL,
+                    token TEXT NOT NULL CHECK (length(token) > 0),
+                    entry_id TEXT NOT NULL,
+                    title_hits INTEGER NOT NULL DEFAULT 0 CHECK (title_hits >= 0),
+                    body_hits INTEGER NOT NULL DEFAULT 0 CHECK (body_hits >= 0),
+                    PRIMARY KEY (space_id, token, entry_id),
+                    FOREIGN KEY (space_id, entry_id)
+                        REFERENCES public_search_docs(space_id, entry_id) ON DELETE CASCADE
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX public_search_tokens_entry ON public_search_tokens(space_id, entry_id)",
+                """
+                CREATE TRIGGER cascade_search_tokens_delete BEFORE DELETE ON public_search_docs
+                BEGIN
+                    DELETE FROM public_search_tokens
+                    WHERE space_id = OLD.space_id AND entry_id = OLD.entry_id;
+                END
+                """,
+                """
+                CREATE TRIGGER prune_search_entry_unpublish AFTER UPDATE OF published_id ON entries
+                WHEN NEW.published_id IS NULL
+                BEGIN
+                    DELETE FROM public_search_docs
+                    WHERE space_id = NEW.space_id AND (
+                        entry_id = NEW.id OR (NEW.parent_id IS NOT NULL AND entry_id IN (
+                            WITH RECURSIVE branch(id) AS (
+                                SELECT NEW.id
+                                UNION
+                                SELECT e.id FROM entries e JOIN branch b
+                                  ON e.space_id = NEW.space_id AND e.parent_id = b.id
+                            )
+                            SELECT id FROM branch
+                        ))
+                    );
+                END
+                """,
+                """
+                CREATE TRIGGER prune_search_branch_hidden AFTER UPDATE OF archived_at, restricted ON entries
+                WHEN NEW.archived_at IS NOT NULL OR NEW.restricted <> 0
+                BEGIN
+                    DELETE FROM public_search_docs
+                    WHERE space_id = NEW.space_id AND entry_id IN (
+                        WITH RECURSIVE branch(id) AS (
+                            SELECT NEW.id
+                            UNION
+                            SELECT e.id FROM entries e JOIN branch b
+                              ON e.space_id = NEW.space_id AND e.parent_id = b.id
+                        )
+                        SELECT id FROM branch
+                    );
+                END
+                """,
+            ],
+        },
     ]
 }
 

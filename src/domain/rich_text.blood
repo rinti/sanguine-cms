@@ -1146,9 +1146,11 @@ pub fn rich_text_json_to_plain_text(raw: str) -> str fails { ValidationError } {
     rich_text_to_plain_text(value)
 }
 
-priv fn collect_record_plain_text(fields: Vec<Field>, value: std.json.Value, depth: u64, mut segments: Vec<str>) {
+priv fn collect_record_plain_text(fields: Vec<Field>, value: std.json.Value, depth: u64,
+    public_only: bool, mut segments: Vec<str>) {
     if depth > MAX_NESTING_DEPTH { return }
     for field in fields {
+        if public_only && !field.public { continue }
         let .Some(fv) = lookup_object_field(value, field.key) else { continue }
         match field.kind {
             .Text(c) => {
@@ -1163,7 +1165,7 @@ priv fn collect_record_plain_text(fields: Vec<Field>, value: std.json.Value, dep
                 if !projected.is_empty() { segments.push(projected) }
             },
             .Record(nested) => {
-                collect_record_plain_text(nested, fv, depth + 1, mut segments)
+                collect_record_plain_text(nested, fv, depth + 1, public_only, mut segments)
             },
             .Composition(c) => {
                 let .List { items } = fv else { continue }
@@ -1172,7 +1174,7 @@ priv fn collect_record_plain_text(fields: Vec<Field>, value: std.json.Value, dep
                     if lookup_object_field(item, "kind") is .Some(std.json.Value.Str { value: k_str }) {
                         if find_part_kind(c.parts, k_str) is .Some(part_idx) {
                             if lookup_object_field(item, "value") is .Some(v_val) {
-                                collect_record_plain_text(c.parts[part_idx].fields, v_val, depth + 1, mut segments)
+                                collect_record_plain_text(c.parts[part_idx].fields, v_val, depth + 1, public_only, mut segments)
                             }
                         }
                     }
@@ -1189,7 +1191,17 @@ priv fn collect_record_plain_text(fields: Vec<Field>, value: std.json.Value, dep
 pub fn Schema.extract_plain_text(schema: Schema, raw: str) -> str fails { ValidationError } {
     let value = parse_json_strict(raw)?
     let segments: Vec<str> = []
-    collect_record_plain_text(schema.fields, value, 0, mut segments)
+    collect_record_plain_text(schema.fields, value, 0, false, mut segments)
+    std.text.join(segments, "\n")
+}
+
+/// Extract deterministic plain text strictly from fields marked `public: true` across top-level
+/// fields, nested `record` fields, and `composition` Parts (plain `text` and `rich_text` only).
+/// Never includes private (`public: false`) fields or any HTML markup.
+pub fn Schema.extract_public_plain_text(schema: Schema, raw: str) -> str fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    let segments: Vec<str> = []
+    collect_record_plain_text(schema.fields, value, 0, true, mut segments)
     std.text.join(segments, "\n")
 }
 

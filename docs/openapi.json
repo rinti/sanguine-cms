@@ -77,6 +77,41 @@
         "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
       }
     },
+    "/v1/delivery/search": {
+      "parameters": [
+        {"in": "query", "name": "q", "required": true, "example": "field guide", "description": "Required bounded plain-text query (1 to 256 UTF-8 bytes, non-whitespace, no control characters). All punctuation, quotes, boolean operators, and SQLite FTS metacharacters (*, NEAR, OR, NOT, ^, :, -, \") are treated strictly as literal search text.", "schema": {"type": "string", "minLength": 1, "maxLength": 256}},
+        {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
+        {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}},
+        {"in": "query", "name": "cursor", "description": "Opaque next_cursor from the same running service, Space, q and type filters", "schema": {"type": "string", "minLength": 1, "maxLength": 512}}
+      ],
+      "get": {
+        "operationId": "searchPublishedEntries",
+        "summary": "Search visible published Entries in the delivery Space",
+        "description": "Search the Space-scoped public plain-text index (title, public plain text fields, nested Composition Parts and rich_text plain-text projections), ordered deterministically by relevance descending then entry_id ascending. Re-verifies current published revision and full ancestor visibility in the same read-only snapshot before emitting hits and plain-text snippets with character highlight spans (no HTML tags). No body. Empty/whitespace/oversized q, unknown, repeated or invalid arguments and invalid or mismatched cursors return 400.",
+        "security": [{"deliveryBearer": []}],
+        "responses": {
+          "200": {
+            "description": "Visible search hits without a total count",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicSearchPage"}, "example": {"items": [], "next_cursor": null}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "405": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/DeliveryLimit"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "searchPublishedEntriesHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"deliveryBearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      }
+    },
     "/v1/delivery/entries/{id}": {
       "parameters": [
         {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
@@ -1895,6 +1930,43 @@
           "published_at_ms": {"type": "integer", "format": "int64", "description": "UTC Unix milliseconds of this publication"},
           "revision_id": {"type": "string"},
           "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references"}
+        }
+      },
+      "PublicSearchHighlight": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end"],
+        "properties": {
+          "start": {"type": "integer", "minimum": 0, "description": "Inclusive zero-based Unicode scalar offset into snippet"},
+          "end": {"type": "integer", "minimum": 1, "description": "Exclusive Unicode scalar offset into snippet"}
+        }
+      },
+      "PublicSearchHit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "relevance", "snippet", "highlights"],
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "type": {"type": "string", "description": "Registered content type key"},
+          "schema_version": {"type": "integer", "minimum": 1},
+          "slug": {"type": "string"},
+          "path": {"type": ["string", "null"], "description": "Reserved public path, null for reusable Entries"},
+          "title": {"type": "string"},
+          "published_at_ms": {"type": "integer", "format": "int64", "description": "UTC Unix milliseconds of this publication"},
+          "revision_id": {"type": "string"},
+          "relevance": {"type": "integer", "format": "int64", "minimum": 1, "description": "Deterministic integer relevance score scoped to this Space"},
+          "snippet": {"type": "string", "description": "Plain-text excerpt from public searchable fields without HTML tags"},
+          "highlights": {"type": "array", "items": {"$ref": "#/components/schemas/PublicSearchHighlight"}, "description": "Character offset highlight spans matching query tokens inside snippet"}
+        }
+      },
+      "PublicSearchPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 50, "items": {"$ref": "#/components/schemas/PublicSearchHit"}},
+          "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512, "description": "Null when no more visible matches exist in this snapshot"}
         }
       },
       "Identity": {

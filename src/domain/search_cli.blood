@@ -1,0 +1,48 @@
+namespace sanguine
+
+@derive(cli.Command)
+priv enum SearchCommand {
+    /// Rebuild the public search index for one Space from current visible published revisions.
+    Rebuild {
+        /// Target Space ID.
+        space: str,
+    },
+}
+
+priv fn run_search(path: str, command: SearchCommand) -> u8
+    needs { storage.SQLite, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    match command {
+        .Rebuild { space } => {
+            if space.trim().is_empty() || space.trim() != space {
+                std.sys.Stdio.eprintln("sanguine: --space must be a non-empty Space ID")
+                return 2
+            }
+            let registry = schema.builtin_registry() catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: built-in schema registry error (${err.code()})")
+                    return 1
+                },
+            }
+            let db = storage.Connection.open(path, .ReadWrite) catch {
+                error => {
+                    std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+                    return 1
+                },
+            }
+            defer storage.Connection.close(move db)
+            let summary = entries.rebuild_search_index(mut db, registry, space) catch {
+                entries.SearchRebuildError.MissingSpace => {
+                    std.sys.Stdio.eprintln("sanguine: Space not found")
+                    return 2
+                },
+                error => {
+                    std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+                    return 1
+                },
+            }
+            std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+            0
+        },
+    }
+}

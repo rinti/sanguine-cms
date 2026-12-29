@@ -469,7 +469,7 @@ export class McpServer {
 
     // Forward only the query to a fixed delivery endpoint. The API decodes
     // it once and rejects duplicates and unrecognized parameters.
-    const browse = /^sanguine:\/\/delivery\/(entries|resolve)(\?[^#\s]*)?$/.exec(uri);
+    const browse = /^sanguine:\/\/delivery\/(entries|resolve|search)(\?[^#\s]*)?$/.exec(uri);
     if (browse) {
       return this.#readApiResource(id, uri, `/v1/delivery/${browse[1]}${browse[2] ?? ""}`, "delivery");
     }
