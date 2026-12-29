@@ -120,6 +120,17 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
 };
 
 const ENTRY_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Entry ID in the authenticated Space." };
+const DISCUSSION_BODY: JsonSchema = {
+  type: "string", minLength: 1, maxLength: 4000, description: "Nonblank plain text up to 4000 UTF-8 bytes.",
+};
+const THREAD_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128 };
+const DISCUSSION_GUARD: JsonSchema = {
+  type: "object", required: ["id", "thread_id", "expected_version"], additionalProperties: false,
+  properties: {
+    id: ENTRY_ID, thread_id: THREAD_ID,
+    expected_version: { type: "integer", minimum: 1, description: "Current thread version including replies." },
+  },
+};
 const SCHEDULE_TIME: JsonSchema = { type: "integer", minimum: 0, maximum: 9223372036854, description: "UTC Unix milliseconds." };
 const LEASE_GENERATION: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Opaque generation returned to the holding session." };
 const REVISION_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Revision ID of this Entry." };
@@ -1306,6 +1317,78 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
+    name: "sanguine_list_entry_discussions",
+    description: "List revision discussions with view_draft. Skip comment_offset newest comments per thread and return up to ten in conversation order.",
+    operationId: "listEntryDiscussions",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/discussions",
+    auth: "manage",
+    pathParams: ["id"],
+    queryParams: ["status", "limit", "offset", "comment_offset"],
+    inputSchema: {
+      type: "object", required: ["id"], additionalProperties: false,
+      properties: {
+        id: ENTRY_ID, ...PAGE_INPUT.properties, status: { type: "string", enum: ["open", "resolved"] },
+        comment_offset: { type: "integer", minimum: 0 },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_open_entry_discussion",
+    description: "Open a private discussion with view_draft on a revision, optionally targeting a Part or field.",
+    operationId: "openEntryDiscussion",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/discussions",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object", required: ["id", "revision_id", "body"], additionalProperties: false,
+      properties: {
+        id: ENTRY_ID, revision_id: REVISION_ID, body: DISCUSSION_BODY,
+        part_id: { type: "string", minLength: 1, maxLength: 64 },
+        field_path: { type: "string", minLength: 1, maxLength: 1024, description: "Exact visible diff path such as /parts/h/value/text with part_id h." },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_reply_to_entry_discussion",
+    description: "Append plain text to an open discussion with view_draft. Increments the thread version.",
+    operationId: "replyToEntryDiscussion",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/discussions/{thread_id}/replies",
+    auth: "manage",
+    pathParams: ["id", "thread_id"],
+    inputSchema: {
+      type: "object", required: ["id", "thread_id", "body"], additionalProperties: false,
+      properties: { id: ENTRY_ID, thread_id: THREAD_ID, body: DISCUSSION_BODY },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_resolve_entry_discussion",
+    description: "Resolve an open discussion as creator or scoped reviewer or admin with view_draft.",
+    operationId: "resolveEntryDiscussion",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/discussions/{thread_id}/resolve",
+    auth: "manage",
+    pathParams: ["id", "thread_id"],
+    inputSchema: DISCUSSION_GUARD,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_reopen_entry_discussion",
+    description: "Reopen a resolved discussion as creator or scoped reviewer or admin with view_draft.",
+    operationId: "reopenEntryDiscussion",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/discussions/{thread_id}/reopen",
+    auth: "manage",
+    pathParams: ["id", "thread_id"],
+    inputSchema: DISCUSSION_GUARD,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_list_entry_schedules",
     description: "List schedule history in run order with view_draft.",
     operationId: "listEntrySchedules",
@@ -1502,6 +1585,7 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 ];
 
 export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/schedules", name: "Entry schedules", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/lease", name: "Entry edit lease", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions", name: "Entry revision history", mimeType: "application/json" },

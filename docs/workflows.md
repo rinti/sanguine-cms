@@ -89,6 +89,102 @@ Review decisions and [audit and outbox records](events.md) commit together.
 Reasons are retained as private editorial text. Keep credentials, personal
 data and draft bodies out of them.
 
+## Discuss a revision
+
+Use discussions for feedback that can stay open through approval and
+publication. Comments never enter revisions, previews or published content.
+Writing a comment requires no edit lease and leaves the Entry version,
+draft, approvals and publication unchanged.
+
+Stop older writers and workers, rebuild the CLI and run `./sanguine migrate`
+before restarting. Migration 16 adds empty thread and comment tables scoped
+to each Space. Existing content and grants need no changes.
+
+Every request requires a `manage` credential and current `view_draft` access
+on the Entry. Everyone with that access can read the original anchor and
+comments. Keep restricted field values and secrets out of feedback. Render
+the text literally, even if it contains markup.
+
+1. Send `POST /v1/manage/entries/{id}/discussions` with a `revision_id` from
+   the Entry's [history](entries.md#revision-history-and-restore) and a
+   nonblank `body` of up to 4000 UTF-8 bytes. Tabs, carriage returns and
+   newlines are allowed. Other C0 control characters are rejected. The
+   response is a 201 thread with status `open`, version 1 and one comment.
+2. To focus feedback, include `part_id`, `field_path` or both when opening.
+   The Part and path must exist and be visible on that revision. Use an
+   exact revision diff path up to 1024 bytes. Entry examples include
+   `/title`, `/slug` and `/content/title`. For a Part field, pair a path
+   such as `/parts/h/value/text` with `part_id` set to `h`. Numeric array
+   positions cannot identify a Part.
+3. Read `GET /v1/manage/entries/{id}/discussions?status=open&limit=20&offset=0`.
+   Omit `status` for all threads or use `resolved` for closed threads.
+   The array is sorted by creation time and ID descending. The default
+   limit is 20, with a range of 1–100. Each thread includes its ten most
+   recent comments in conversation order. If `has_more_comments` is true,
+   add `comment_offset=10` to skip the newest ten comments per thread.
+   Increase by ten for each older page. Both offsets start at zero.
+   Refresh after writes because new threads or replies can shift offsets.
+4. Send `POST /v1/manage/entries/{id}/discussions/{thread_id}/replies`
+   with just `body` to reply to an open thread. The 201 response includes
+   the updated thread with its version incremented.
+5. The thread creator or anyone with scoped `review` or `admin` permission
+   can send `POST /v1/manage/entries/{id}/discussions/{thread_id}/resolve`
+   or use the same path ending in `/reopen`. Send the latest **thread**
+   version as `expected_version`. Both return 200 with the new state and
+   incremented version.
+
+Each read computes `anchor_state` against the reader's visible draft.
+
+| State | Meaning |
+| --- | --- |
+| `current` | A whole-revision thread points to the current draft, or the visible field or Part remains at its original location. Editing the text alone keeps a field anchor current. |
+| `moved` | The Part has the same ID and kind but a different index or container. Nested containers use the parent Part's stable ID. |
+| `outdated` | A whole-revision thread points to an earlier draft, the Part disappeared or changed kind, or the field is missing or unreadable. |
+
+Use a fresh ID for a replacement Part. A different ID at the same position
+does not inherit feedback. Reusing the same ID and kind identifies the same
+Part, including when restoring an older draft.
+
+Missing or inactive credentials return 401. Missing, foreign or inaccessible
+Entries and mismatched threads or revisions return 404. Insufficient
+moderation rights return 403. Invalid anchors, comments, unknown or repeated
+fields, nulls and bad pagination return 400. A stored revision with an
+unsupported schema returns 422. A stale version, duplicate transition or
+reply to a resolved thread returns 409 `version_conflict`. Refresh and
+check intervening replies before trying again. Each successful write
+records an [audit event and outbox job](events.md#what-gets-recorded)
+in the same transaction. Both omit the comment text.
+
+### Try a discussion locally
+
+With the compiled CLI and Python 3.10+, run this from the repository root.
+The fixture starts a loopback server and creates a temporary Space.
+
+```sh
+PYTHONPATH=tests python3 -B - <<'PY'
+from test_discussions import Discussions, path
+
+demo = Discussions()
+try:
+    demo.setUp()
+    story = demo.create()
+    url = path(story)
+    thread = demo.call("POST", url, {
+        "revision_id": story["draft_revision_id"], "part_id": "h",
+        "field_path": "/parts/h/value/text", "body": "Can we shorten this heading?",
+    }, status=201)
+    target = f"{url}/{thread['id']}"
+    reply = demo.call("POST", target + "/replies", {"body": "Done."}, status=201)
+    demo.call("POST", target + "/resolve", {"expected_version": reply["version"]})
+    print(demo.call("GET", url + "?status=open&limit=20&offset=0"))
+finally:
+    demo.doCleanups()
+PY
+```
+
+Expect `[]`. Run `python3 -B tests/test_discussions.py` for permission,
+concurrency, anchor and rollback checks.
+
 ## Schedule publication and expiry
 
 Stop old writers and workers, rebuild and run `./sanguine migrate` before

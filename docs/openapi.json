@@ -10,7 +10,7 @@
         "description": "Checks recorded scopes, including both parents for moves, before paging by created_at_ms and event_id descending. Invalid bounds, duplicate or unknown parameters and mismatched cursors return 400.",
         "security": [{"bearer": []}],
         "parameters": [
-          {"in": "query", "name": "entry_id", "description": "Exact Entry scope, including reviews and schedules", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+          {"in": "query", "name": "entry_id", "description": "Exact Entry scope, including reviews, discussions and schedules", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
           {"in": "query", "name": "actor_id", "description": "Principal ID or local", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
           {"in": "query", "name": "action", "schema": {"type": "string", "pattern": "^[a-z_]+[.][a-z_]+$", "maxLength": 128}},
           {"in": "query", "name": "from_ms", "description": "Inclusive UTC Unix milliseconds", "schema": {"type": "integer", "format": "int64", "minimum": 0}},
@@ -38,7 +38,7 @@
         "summary": "Return the audit status and headers without a body",
         "security": [{"bearer": []}],
         "parameters": [
-          {"in": "query", "name": "entry_id", "description": "Exact Entry scope, including reviews and schedules", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+          {"in": "query", "name": "entry_id", "description": "Exact Entry scope, including reviews, discussions and schedules", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
           {"in": "query", "name": "actor_id", "description": "Principal ID or local", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
           {"in": "query", "name": "action", "schema": {"type": "string", "pattern": "^[a-z_]+[.][a-z_]+$", "maxLength": 128}},
           {"in": "query", "name": "from_ms", "description": "Inclusive UTC Unix milliseconds", "schema": {"type": "integer", "format": "int64", "minimum": 0}},
@@ -1219,6 +1219,138 @@
         }
       }
     },
+    "/v1/manage/entries/{id}/discussions": {
+      "get": {
+        "operationId": "listEntryDiscussions",
+        "summary": "List threads with view_draft, newest first. Skip comment_offset newest comments per thread and return up to ten in conversation order.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "query", "name": "status", "schema": {"type": "string", "enum": ["open", "resolved"]}},
+          {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}},
+          {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}},
+          {"in": "query", "name": "comment_offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Threads with a page of comments each", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/Discussion"}}}}},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listEntryDiscussionsHeaders",
+        "summary": "Return the GET status and headers without a body.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "query", "name": "status", "schema": {"type": "string", "enum": ["open", "resolved"]}},
+          {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}},
+          {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}},
+          {"in": "query", "name": "comment_offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "default": {"description": "Same status and headers as GET without a response body."}
+        }
+      },
+      "post": {
+        "operationId": "openEntryDiscussion",
+        "summary": "Open a thread on a visible revision, optionally targeting a stable Part or field. Requires view_draft.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OpenDiscussion"}}}},
+        "responses": {
+          "201": {"description": "Thread with its latest comments", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Discussion"}}}},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/discussions/{thread_id}/replies": {
+      "post": {
+        "operationId": "replyToEntryDiscussion",
+        "summary": "Append literal text to an open thread and increment its version. Requires view_draft.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "path", "name": "thread_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DiscussionReply"}}}},
+        "responses": {
+          "201": {"description": "Thread with its latest comments", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Discussion"}}}},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/discussions/{thread_id}/resolve": {
+      "post": {
+        "operationId": "resolveEntryDiscussion",
+        "summary": "Resolve as creator or scoped reviewer or admin with view_draft. Stale versions and invalid transitions return 409.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "path", "name": "thread_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DiscussionGuard"}}}},
+        "responses": {
+          "200": {"description": "Thread with its latest comments", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Discussion"}}}},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/discussions/{thread_id}/reopen": {
+      "post": {
+        "operationId": "reopenEntryDiscussion",
+        "summary": "Reopen as creator or scoped reviewer or admin with view_draft. Stale versions and invalid transitions return 409.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "path", "name": "thread_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DiscussionGuard"}}}},
+        "responses": {
+          "200": {"description": "Thread with its latest comments", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Discussion"}}}},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/schedules": {
       "get": {
         "operationId": "listEntrySchedules",
@@ -2213,6 +2345,70 @@
         }
       },
       "ReviewQueue": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewRequest"}},
+      "DiscussionBody": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4000,
+        "description": "Nonblank plain text up to 4000 UTF-8 bytes. Only tab, LF and CR are allowed among C0 controls."
+      },
+      "OpenDiscussion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["revision_id", "body"],
+        "properties": {
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"},
+          "part_id": {"type": "string", "pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+          "field_path": {"type": "string", "minLength": 1, "maxLength": 1024, "description": "Exact visible revision diff path, e.g. /content/title or /parts/h/value/text with part_id h."},
+          "body": {"$ref": "#/components/schemas/DiscussionBody"}
+        }
+      },
+      "DiscussionReply": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["body"],
+        "properties": {
+          "body": {"$ref": "#/components/schemas/DiscussionBody"}
+        }
+      },
+      "DiscussionGuard": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expected_version"],
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1, "format": "int64", "description": "Current thread version, including replies."}
+        }
+      },
+      "DiscussionComment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "author_id", "body", "created_at_ms"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "author_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "body": {"$ref": "#/components/schemas/DiscussionBody"},
+          "created_at_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "Discussion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "entry_id", "revision_id", "part_id", "field_path", "anchor_state", "status", "version", "created_by", "created_at_ms", "updated_at_ms", "comments", "has_more_comments"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "entry_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "part_id": {"type": ["string", "null"]},
+          "field_path": {"type": ["string", "null"]},
+          "anchor_state": {"type": "string", "enum": ["current", "moved", "outdated"]},
+          "status": {"type": "string", "enum": ["open", "resolved"]},
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "created_by": {"type": "string", "minLength": 1, "maxLength": 128},
+          "created_at_ms": {"type": "integer", "format": "int64"},
+          "updated_at_ms": {"type": "integer", "format": "int64"},
+          "comments": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/DiscussionComment"}},
+          "has_more_comments": {"type": "boolean"}
+        }
+      },
       "CreateEntrySchedules": {
         "type": "object",
         "additionalProperties": false,

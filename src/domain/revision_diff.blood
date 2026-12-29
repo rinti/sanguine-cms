@@ -10,7 +10,7 @@ priv struct PartPosition {
     index: u64,
 }
 
-priv struct DiffIndex {
+pub struct DiffIndex {
     positions: Map<str, PartPosition>,
     fields: Map<str, Map<str, str>>,
 }
@@ -57,7 +57,7 @@ pub struct VisibleSnapshot {
     pub content: str,
 }
 
-priv fn diff_index(registry: Registry, type_key: str, snapshot: VisibleSnapshot) -> DiffIndex fails { ValidationError } {
+pub fn diff_index(registry: Registry, type_key: str, snapshot: VisibleSnapshot) -> DiffIndex fails { ValidationError } {
     let .Some(schema) = registry.get(type_key, snapshot.version) else {
         fail single_error("unknown_schema", "", "revision schema unavailable")
     }
@@ -68,6 +68,16 @@ priv fn diff_index(registry: Registry, type_key: str, snapshot: VisibleSnapshot)
     index_record(mut index, schema.fields, parse_json_strict(snapshot.content)?, "/content", mut leaves)
     index.fields.insert("", leaves)
     index
+}
+
+/// Resolve an exact, visible diff path within the specified Part or Entry.
+/// A positional array path must never bind to a different Part after a reorder.
+pub fn DiffIndex.anchor(index: DiffIndex, part_id: str, field_path: str) -> Option<(str, str)> {
+    let .Some(fields) = index.fields.get_view(part_id) else { return .None }
+    if !field_path.is_empty() && !fields.contains(field_path) { return .None }
+    if part_id.is_empty() { return .Some(("", "")) }
+    let .Some(pos) = index.positions.get_view(part_id) else { return .None }
+    .Some((pos.kind.clone(), "${pos.container}/${pos.index}"))
 }
 
 priv fn write_field_change(mut w: std.json.Writer, id: str, path: str, values: (str, str)) fails { std.json.Bad } {

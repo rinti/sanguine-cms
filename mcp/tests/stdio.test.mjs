@@ -283,7 +283,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 52);
+  assert.equal(toolsList.result.tools.length, 57);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -576,7 +576,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 5);
+  assert.equal(templates.result.resourceTemplates.length, 6);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1205,4 +1205,66 @@ test("audit tool and resource restrict history and bind continuation filters", a
   const next = (await editor.callTool(tool, { ...query, cursor })).payload;
   assert.deepEqual([...first.items, ...next.items], history.items);
   assert.equal(next.next_cursor, null);
+});
+
+test("discussion tools and resource follow draft access, stable Parts and thread versions", async (t) => {
+  const srv = await setupServer(t);
+  const connect = async (principal) => {
+    const { token } = srv.issue(principal);
+    const client = new StdioMcpClient(
+      { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: token }, [token],
+    );
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  };
+  const admin = await connect(srv.owner);
+  const editor = await connect(srv.editor);
+  async function call(client, tool, args, code) {
+    const result = await client.callTool(`sanguine_${tool}`, args);
+    assert.equal(result.isError, !!code, tool + JSON.stringify(result.payload.error));
+    if (code) assert.equal(result.payload.error.code, code);
+    return result.payload;
+  }
+  const heading = (id) => ({ id, kind: "heading", value: { level: 2, text: id } });
+  const content = (...ids) => ({ title: "Test", body: ids.map(heading) });
+  const { id, draft_revision_id, version } = await call(admin, "create_entry", {
+    type_key: "page", title: "Test", slug: "test", content: content("h", "b"),
+  });
+  const grant = (add, version) => call(admin, "edit_grant", {
+    scope: { kind: "entry", id }, version, add,
+    value: { subject: "principal", id: srv.editor, action: "view_draft" },
+  });
+  const list = "list_entry_discussions";
+  const open = "open_entry_discussion";
+  const resolve = "resolve_entry_discussion";
+  const body = "<em>feedback</em>";
+  const anchor = { id, revision_id: draft_revision_id, part_id: "h", field_path: "/parts/h/value/text" };
+  await call(editor, list, { id }, "not_found");
+  await call(admin, list, { id, status: "done" }, "invalid_arguments");
+  await call(admin, open, { ...anchor, body: "" }, "invalid_arguments");
+  const access = await grant(true, 1);
+  const thread = await call(admin, open, { ...anchor, body });
+  assert.equal(thread.anchor_state, "current");
+  const target = { id, thread_id: thread.id };
+  const replied = await call(editor, "reply_to_entry_discussion", { ...target, body: "reply" });
+  assert.deepEqual(replied.comments.map((item) => item.body), [body, "reply"]);
+  const uri = `sanguine://entries/${id}/discussions`;
+  const resource = await editor.request("resources/read", { uri });
+  assert.deepEqual(JSON.parse(resource.result.contents[0].text), [replied]);
+  await call(editor, resolve, { ...target, expected_version: 2 }, "forbidden");
+  await call(admin, resolve, { ...target, expected_version: 1 }, "version_conflict");
+  const done = await call(admin, resolve, { ...target, expected_version: 2 });
+  assert.deepEqual(await call(editor, list, { id, status: "open" }), []);
+  assert.deepEqual(await call(editor, list, { id, status: "resolved", limit: 1, offset: 0 }), [done]);
+  const again = await call(admin, "reopen_entry_discussion", { ...target, expected_version: done.version });
+  assert.equal(again.status, "open");
+  const saved = await call(admin, "save_entry_draft", { id, expected_version: version, content: content("b", "h") });
+  assert.equal((await call(editor, list, { id }))[0].anchor_state, "moved");
+  await call(admin, "save_entry_draft", { id, expected_version: saved.version, content: content("b") });
+  assert.equal((await call(editor, list, { id }))[0].anchor_state, "outdated");
+  const audit = await call(admin, "list_audit_events", { entry_id: id });
+  assert.ok(!JSON.stringify(audit).includes(body));
+  await grant(false, access.version);
+  await call(editor, list, { id }, "not_found");
 });

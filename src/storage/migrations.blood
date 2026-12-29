@@ -625,6 +625,49 @@ priv fn migrations() -> Vec<Migration> {
                 "CREATE INDEX schedule_instance ON entry_schedules(space_id,publication_instance_id,action)",
             ],
         },
+        Migration {
+            version: 16,
+            name: "revision discussions",
+            statements: [
+                """
+                CREATE TABLE discussion_threads (
+                    space_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    part_id TEXT,
+                    field_path TEXT,
+                    part_kind TEXT NOT NULL,
+                    original_location TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('open','resolved')),
+                    version INTEGER NOT NULL CHECK(version > 0),
+                    created_by TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(space_id,id),
+                    FOREIGN KEY(space_id,entry_id,revision_id) REFERENCES revisions(space_id,entry_id,id),
+                    FOREIGN KEY(space_id,created_by) REFERENCES principals(space_id,id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX discussion_history ON discussion_threads(space_id,entry_id,created_at_ms,id)",
+                "CREATE INDEX discussion_status ON discussion_threads(space_id,entry_id,status,created_at_ms,id)",
+                """
+                CREATE TABLE discussion_comments (
+                    space_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    thread_version INTEGER NOT NULL CHECK(thread_version > 0),
+                    author_id TEXT NOT NULL,
+                    body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 4000),
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY(space_id,id),
+                    UNIQUE(space_id,thread_id,thread_version),
+                    FOREIGN KEY(space_id,thread_id) REFERENCES discussion_threads(space_id,id),
+                    FOREIGN KEY(space_id,author_id) REFERENCES principals(space_id,id)
+                ) WITHOUT ROWID
+                """,
+            ],
+        },
     ]
 }
 

@@ -1,0 +1,55 @@
+namespace sanguine.transport
+
+priv const DISCUSSION_LIST: u32 = 53
+priv const DISCUSSION_OPEN: u32 = 54
+priv const DISCUSSION_REPLY: u32 = 55
+priv const DISCUSSION_RESOLVE: u32 = 56
+priv const DISCUSSION_REOPEN: u32 = 57
+
+@derive(std.Json)
+priv struct ReplyInput {
+    body: str,
+}
+
+priv fn discussion_query(raw: [u8]) -> sanguine.entries.DiscussionQuery fails { Fault } {
+    let query = sanguine.entries.DiscussionQuery {}
+    let seen: Set<str> = Set.new()
+    for pair in parse_query_str(raw)? {
+        let (key, value) = pair
+        if value.is_empty() || !seen.insert(key.clone()) { fail .BadRequest }
+        match key {
+            "status" => query.status = value.clone(),
+            "limit" => query.limit = parse_i64_strict(value)?,
+            "offset" => query.offset = parse_i64_strict(value)?,
+            "comment_offset" => query.comment_offset = parse_i64_strict(value)?,
+            _ => fail .BadRequest,
+        }
+    }
+    query
+}
+
+priv fn discussion_request(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, req: http.Request, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.storage.Error } {
+    let .Some(id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+    if req.route_id == DISCUSSION_LIST {
+        let query = discussion_query(req.query()) catch { fault => fail EntryHttpError.Fault(fault, "") }
+        return http.Response.json(200, sanguine.entries.list_discussions(mut db, registry, actor, id, query)?)
+    }
+    if !req.query().is_empty() { fail EntryHttpError.Fault(.BadRequest, "") }
+    let body = req.body_bytes()
+    let change: sanguine.entries.DiscussionChange = match req.route_id {
+        DISCUSSION_OPEN => .Open(decode_workflow<sanguine.entries.OpenDiscussion>(body,
+            ["revision_id", "part_id", "field_path", "body"])?),
+        DISCUSSION_REPLY => .Reply(decode_workflow<ReplyInput>(body, ["body"])?.body),
+        DISCUSSION_RESOLVE | DISCUSSION_REOPEN => {
+            let (version, _) = decode_entry_guard(body, false)?
+            if req.route_id == DISCUSSION_RESOLVE { .Resolve(version) } else { .Reopen(version) }
+        },
+        _ => fail EntryHttpError.Fault(.NotFound, ""),
+    }
+    let result = sanguine.entries.change_discussion(mut db, registry, actor, id, req.param(1) ?? "", change, request_id)?
+    let created = req.route_id == DISCUSSION_OPEN || req.route_id == DISCUSSION_REPLY
+    http.Response.json(if created { 201 } else { 200 }, result)
+}

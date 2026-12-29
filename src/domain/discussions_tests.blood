@@ -1,0 +1,44 @@
+namespace sanguine.entries
+
+test "discussion versions track comments and moderation without touching the draft" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let registry = sanguine.schema.builtin_registry()?
+        let (space, root_id, admin, editor, other) = setup_manage_space(mut db)?
+        let entry = create_entry_managed(mut db, registry, admin, CreateEntryInput {
+            type_key: "page", slug: "story", title: "Story",
+            content: r#"{"title":"Story","body":[{"id":"h","kind":"heading","value":{"text":"Story","level":2}}]}"#,
+        })?
+        let v = grant_entry(mut db, admin, root_id, editor.principal_id, "view_draft", 1)?
+        let _ = grant_entry(mut db, admin, root_id, other.principal_id, "view_draft", v)?
+        let key = Key { space_id: space, id: entry.id.clone() }
+        let _ = change_publication(mut db, registry, admin, entry.id, .Publish, 1, entry.draft_revision_id)?
+        let options = ResolveOptions { context: .AuthorizedPreview { actor: editor.clone() }, root_revision: .Draft }
+        let preview = resolve(mut db, registry, key, options)?
+        let published = read_published(mut db, registry, key)?
+        let before = table_counts(mut db)?
+        let opened = change_discussion(mut db, registry, editor, entry.id, "", .Open(OpenDiscussion {
+            revision_id: entry.draft_revision_id.clone(), part_id: .Some("h"),
+            field_path: .Some("/parts/h/value/text"), body: "Shorten",
+        }))?
+        assert opened.version == 1 && opened.anchor_state == "current"
+        let id = opened.id
+        let replied = change_discussion(mut db, registry, other, entry.id, id, .Reply("Agreed"))?
+        assert replied.version == 2 && replied.comments[1].body == "Agreed"
+        assert (try { let _ = change_discussion(mut db, registry, other, entry.id, id, .Resolve(2))?; false }
+            catch { Error.Forbidden => true, _ => ? })
+        assert (try { let _ = change_discussion(mut db, registry, editor, entry.id, id, .Resolve(1))?; false }
+            catch { Error.Conflict => true, _ => ? })
+        let done = change_discussion(mut db, registry, editor, entry.id, id, .Resolve(2))?
+        assert done.status == "resolved"
+        let again = change_discussion(mut db, registry, admin, entry.id, id, .Reopen(3))?
+        assert again.version == 4 && again.status == "open"
+        assert list_discussions(mut db, registry, editor, entry.id, DiscussionQuery {})?[0].comments.len() == 2
+        assert read_published(mut db, registry, key)? == published
+        assert resolve(mut db, registry, key, options)? == preview
+        let after = table_counts(mut db)?
+        assert after.revisions == before.revisions && after.audits == before.audits + 4
+        assert after.outbox == before.outbox + 4
+    }
+}

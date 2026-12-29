@@ -19,6 +19,7 @@ pruning. The management API provides read-only history.
 | --- | --- |
 | `entry.archive`, `entry.visibility_changed` | Affected Entry and working revision. Soft archive retains its policy scope and history. |
 | `folder.create`, `asset.create`, `asset.update`, `asset.move`, `asset.archive` | Folder or asset ID. Folder creation records the parent or Space. Asset changes record the folder and moves record both folders. |
+| `discussion.open`, `discussion.reply`, `discussion.resolve`, `discussion.reopen` | [Discussion](workflows.md#discuss-a-revision) thread ID, Entry scope, original revision and actor. The ledger and job omit comment text. |
 | `schedule.create`, `schedule.cancelled`, `schedule.executed`, `schedule.skipped`, `schedule.failed` | Schedule ID, Entry scope, target revision and actor. Join `entry_schedules` by Space and target ID for timing and outcome. The creation event ID is the schedule ID. |
 | `entry.publish`, `entry.withdraw` | Entry and exact revision. For [scheduled changes](workflows.md#run-due-schedules), the schedule ID correlates the transition and outcome as their request ID. |
 | `review_policy.create`, `review_policy.update`, `review_policy.assign`, `review_policy.unassign` | Policy ID, acting administrator and target scope. |
@@ -65,7 +66,7 @@ All parameters are optional. Combine them to narrow the results.
 
 | Parameter | Meaning |
 | --- | --- |
-| `entry_id` | Exact Entry scope, including reviews, schedules and policy changes at that Entry. Excludes descendants. |
+| `entry_id` | Exact Entry scope, including reviews, discussions, schedules and policy changes at that Entry. Excludes descendants. |
 | `actor_id` | Exact principal ID or `local` for CLI administration. Both ID filters accept 1–128 printable ASCII characters without spaces. |
 | `action` | Exact action such as `entry.save`. Use two lowercase words separated by a dot. Underscores are allowed. Maximum 128 characters. |
 | `from_ms`, `to_ms` | Inclusive UTC Unix millisecond bounds. Use nonnegative decimal integers within signed 64-bit range. |

@@ -1,0 +1,225 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+pub struct OpenDiscussion {
+    pub revision_id: str,
+    pub part_id: Option<str> = .None,
+    pub field_path: Option<str> = .None,
+    pub body: str,
+}
+
+pub enum DiscussionChange {
+    Open(OpenDiscussion),
+    Reply(str),
+    Resolve(i64),
+    Reopen(i64),
+}
+
+pub struct DiscussionQuery {
+    pub status: str = "",
+    pub limit: i64 = 20,
+    pub offset: i64 = 0,
+    pub comment_offset: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct DiscussionComment {
+    pub id: str,
+    pub author_id: str,
+    pub body: str,
+    pub created_at_ms: i64,
+}
+
+@derive(std.Json)
+pub struct Discussion {
+    pub id: str,
+    pub entry_id: str,
+    pub revision_id: str,
+    pub part_id: Option<str>,
+    pub field_path: Option<str>,
+    pub anchor_state: str,
+    pub status: str,
+    pub version: i64,
+    pub created_by: str,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub comments: Vec<DiscussionComment>,
+    pub has_more_comments: bool,
+}
+
+priv fn discussion_index(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    entry: Entry, actions: Vec<str>, id: str) -> sanguine.schema.DiffIndex
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rev = revision(mut db, entry.key, id)?
+    let snapshot = visible_snapshot(registry, rev, actions)?
+    sanguine.schema.diff_index(registry, entry.type_key, snapshot) catch { _ => fail .InvalidDraft }
+}
+
+priv fn anchor_state(index: sanguine.schema.DiffIndex, same_revision: bool, part: Option<str>,
+    path: Option<str>, original_kind: str, original_location: str) -> str {
+    if part.is_none() && path.is_none() && !same_revision { return "outdated" }
+    let .Some((kind, location)) = index.anchor(part ?? "", path ?? "") else { return "outdated" }
+    if kind != original_kind { return "outdated" }
+    if location != original_location { return "moved" }
+    "current"
+}
+
+// The HTTP snapshot covers the draft, authorization and both levels of pagination.
+// Comment order uses the thread version even if several writes share a timestamp.
+priv fn discussion_rows(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    entry: Entry, actions: Vec<str>, query: DiscussionQuery, thread_id: str = "") -> Vec<Discussion>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let params: Vec<sanguine.storage.Value> = [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone())]
+    let filter = ""
+    if !query.status.is_empty() {
+        filter.push(" AND status=?")
+        params.push(.Text(query.status.clone()))
+    }
+    if !thread_id.is_empty() {
+        filter.push(" AND id=?")
+        params.push(.Text(thread_id.clone()))
+    }
+    params.push(.Integer(query.limit))
+    params.push(.Integer(query.offset))
+    let rows = db.query("""
+        SELECT id,revision_id,part_id,field_path,part_kind,original_location,status,version,
+               created_by,created_at_ms,updated_at_ms
+        FROM discussion_threads WHERE space_id=? AND entry_id=? $filter
+        ORDER BY created_at_ms DESC,id DESC LIMIT ? OFFSET ?
+        """, params)?
+    let result: Vec<Discussion> = []
+    if rows.is_empty() { return result }
+    let index = discussion_index(mut db, registry, entry, actions, entry.draft_id)?
+    for row in rows {
+        let id = text(row[0])?
+        let rid = text(row[1])?
+        let part = optional(row[2])?
+        let path = optional(row[3])?
+        let state = anchor_state(index, rid == entry.draft_id, part, path, text(row[4])?, text(row[5])?)
+        let page = db.query("""
+            SELECT id,author_id,body,created_at_ms FROM discussion_comments
+            WHERE space_id=? AND thread_id=? ORDER BY thread_version DESC LIMIT 11 OFFSET ?
+            """, [.Text(entry.key.space_id.clone()), .Text(id.clone()), .Integer(query.comment_offset)])?
+        let comments: Vec<DiscussionComment> = []
+        let n = std.num.min(page.len(), 10)
+        for i in 0..n {
+            let item = page[n - i - 1]
+            comments.push(DiscussionComment {
+                id: text(item[0])?, author_id: text(item[1])?, body: text(item[2])?, created_at_ms: integer(item[3])?,
+            })
+        }
+        result.push(Discussion {
+            id, entry_id: entry.key.id.clone(), revision_id: rid, part_id: part, field_path: path,
+            anchor_state: state, status: text(row[6])?, version: integer(row[7])?, created_by: text(row[8])?,
+            created_at_ms: integer(row[9])?, updated_at_ms: integer(row[10])?,
+            comments, has_more_comments: page.len() > 10,
+        })
+    }
+    result
+}
+
+pub fn list_discussions(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, entry_id: str, query: DiscussionQuery) -> Vec<Discussion>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let (entry, caps) = require_entry_permission_with_caps(mut db, actor, entry_id, "view_draft")?
+    if query.limit < 1 || query.limit > 100 || query.offset < 0 || query.comment_offset < 0 ||
+        (query.status != "" && query.status != "open" && query.status != "resolved") { fail .InvalidQuery }
+    discussion_rows(mut db, registry, entry, caps.actions, query)?
+}
+
+priv fn open_discussion(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    entry: Entry, actions: Vec<str>, author: str, input: OpenDiscussion, now: i64) -> str
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if !sanguine.schema.valid_entry_id(input.revision_id) { fail .InvalidQuery }
+    if input.part_id is .Some(id) {
+        if !sanguine.schema.valid_part_id(id) { fail .InvalidQuery }
+    }
+    if input.field_path is .Some(path) {
+        if path.is_empty() || path.len() > 1024 { fail .InvalidQuery }
+    }
+    let index = discussion_index(mut tx, registry, entry, actions, input.revision_id)?
+    let part = input.part_id ?? ""
+    let path = input.field_path ?? ""
+    let .Some((kind, location)) = index.anchor(part, path) else { fail .InvalidQuery }
+    let id = new_id(mut tx)?
+    let _ = tx.execute("""
+        INSERT INTO discussion_threads(space_id,id,entry_id,revision_id,part_id,field_path,part_kind,
+            original_location,status,version,created_by,created_at_ms,updated_at_ms)
+        VALUES(?,?,?,?,nullif(?,''),nullif(?,''),?,?,'open',1,?,?,?)
+        """, [.Text(entry.key.space_id.clone()), .Text(id.clone()), .Text(entry.key.id.clone()),
+              .Text(input.revision_id.clone()), .Text(part.clone()), .Text(path.clone()), .Text(kind), .Text(location),
+              .Text(author.clone()), .Integer(now), .Integer(now)])?
+    id
+}
+
+priv fn append_comment(mut tx: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    id: str, version: i64, body: str, now: i64)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if body.len() > 4000 { fail .InvalidQuery }
+    let has_text = false
+    for c in body.chars() {
+        if c < 32 && c != 9 && c != 10 && c != 13 { fail .InvalidQuery }
+        if !std.text.is_whitespace(c) { has_text = true }
+    }
+    if !has_text { fail .InvalidQuery }
+    let comment_id = new_id(mut tx)?
+    let _ = tx.execute("""
+        INSERT INTO discussion_comments(space_id,id,thread_id,thread_version,author_id,body,created_at_ms)
+        VALUES(?,?,?,?,?,?,?)
+        """, [.Text(actor.space_id.clone()), .Text(comment_id), .Text(id.clone()), .Integer(version),
+              .Text(actor.principal_id.clone()), .Text(body.clone()), .Integer(now)])?
+}
+
+// BEGIN IMMEDIATE serializes replies and guarded transitions with changes to grants.
+pub fn change_discussion(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, entry_id: str, thread_id: str, change: DiscussionChange,
+    request_id: str = "") -> Discussion
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        let now = sanguine.storage.now_ms()
+        let id = thread_id.clone()
+        let action = "open"
+        if change is .Open(input) {
+            id = open_discussion(mut tx, registry, entry, caps.actions, actor.principal_id, input, now)?
+            append_comment(mut tx, actor, id, 1, input.body, now)?
+        } else {
+            let rows = tx.query("""
+                SELECT created_by,status,version FROM discussion_threads WHERE space_id=? AND entry_id=? AND id=?
+                """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(id.clone())])?
+            if rows.is_empty() { fail Error.Missing }
+            let status = text(rows[0][1])?
+            let version = integer(rows[0][2])?
+            match change {
+                .Reply(body) => {
+                    if status != "open" { fail Error.Conflict }
+                    append_comment(mut tx, actor, id, version + 1, body, now)?
+                    action = "reply"
+                },
+                .Resolve(expected) | .Reopen(expected) => {
+                    if text(rows[0][0])? != actor.principal_id && !caps.actions.contains("review") &&
+                        !caps.actions.contains("admin") { fail Error.Forbidden }
+                    if expected < 1 { fail Error.InvalidQuery }
+                    let resolve = change is .Resolve(_)
+                    if expected != version || resolve != (status == "open") { fail Error.Conflict }
+                    status = if resolve { "resolved" } else { "open" }
+                    action = if resolve { "resolve" } else { "reopen" }
+                },
+                .Open(_) => fail Error.InvalidQuery,
+            }
+            if tx.execute("""
+                UPDATE discussion_threads SET status=?,version=version+1,updated_at_ms=?
+                WHERE space_id=? AND entry_id=? AND id=? AND version=?
+                """, [.Text(status), .Integer(now), .Text(actor.space_id.clone()), .Text(entry_id.clone()),
+                      .Text(id.clone()), .Integer(version)])? != 1 { fail Error.Conflict }
+        }
+        let items = discussion_rows(mut tx, registry, entry, caps.actions, DiscussionQuery {}, id)?
+        if items.is_empty() { fail Error.Missing }
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(), action: "discussion.$action", target_kind: "discussion",
+            target_id: id, revision_id: items[0].revision_id.clone(), scope_kind: "entry",
+            scope_id: entry_id.clone(), request_id: request_id.clone(),
+        })?
+        items[0].clone()
+    }?
+}
