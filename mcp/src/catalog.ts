@@ -115,6 +115,9 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
+const ENTRY_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Entry ID in the authenticated Space." };
+const REVISION_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Revision ID of this Entry." };
+
 const PUBLICATION_INPUT: JsonSchema = {
   type: "object",
   required: ["id", "expected_version", "revision_id"],
@@ -970,6 +973,81 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
   {
+    name: "sanguine_list_entry_revisions",
+    description: "List newest revisions first with draft and publication markers. Pass next_cursor as cursor to continue.",
+    operationId: "listEntryRevisions",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/revisions",
+    auth: "manage",
+    pathParams: ["id"],
+    queryParams: ["limit", "cursor"],
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      additionalProperties: false,
+      properties: {
+        id: ENTRY_ID,
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        cursor: { type: "string", minLength: 1, maxLength: 128 },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_entry_revision",
+    description: "Read a historical Entry snapshot with current field permissions.",
+    operationId: "getEntryRevision",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/revisions/{rev_id}",
+    auth: "manage",
+    pathParams: ["id", "rev_id"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "rev_id"],
+      additionalProperties: false,
+      properties: { id: ENTRY_ID, rev_id: REVISION_ID },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_diff_entry_revisions",
+    description: "Compare two revisions of the same Entry by stable Part ID and visible field paths.",
+    operationId: "diffEntryRevisions",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/revisions/diff",
+    auth: "manage",
+    pathParams: ["id"],
+    queryParams: ["from", "to"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "from", "to"],
+      additionalProperties: false,
+      properties: { id: ENTRY_ID, from: REVISION_ID, to: REVISION_ID },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_restore_entry_revision",
+    description: "Create a new draft from an earlier revision at the latest schema. Preserve protected fields and publication.",
+    operationId: "restoreEntryRevision",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/revisions/{rev_id}/restore",
+    auth: "manage",
+    requestKind: "json",
+    pathParams: ["id", "rev_id"],
+    inputSchema: {
+      type: "object",
+      required: ["id", "rev_id", "expected_version"],
+      additionalProperties: false,
+      properties: {
+        id: ENTRY_ID,
+        rev_id: REVISION_ID,
+        expected_version: { type: "integer", minimum: 1, description: "Current Entry version." },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
     name: "sanguine_publish_entry",
     description: "Publish the current draft_revision_id at the current Entry version. A matching live head is unchanged.",
     operationId: "publishEntry",
@@ -1096,4 +1174,10 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     description: "Caller-filtered content type schemas from GET /v1/manage/schemas.",
     mimeType: "application/json",
   },
+];
+
+export const REVISION_TEMPLATES = [
+  { uriTemplate: "sanguine://entries/{id}/revisions", name: "Entry revision history", mimeType: "application/json" },
+  { uriTemplate: "sanguine://entries/{id}/revisions/{rev_id}", name: "Entry revision detail", mimeType: "application/json" },
+  { uriTemplate: "sanguine://entries/{id}/revisions/diff{?from,to}", name: "Entry revision comparison", mimeType: "application/json" },
 ];

@@ -71,7 +71,7 @@ Issue a scoped `manage` token locally with `./sanguine identity issue` (see the
 - **Stdio framing**: Only newline-delimited JSON-RPC 2.0 responses are written
   to `stdout`. Diagnostics go exclusively to `stderr`.
 - **Supported methods**: `initialize`, `notifications/initialized`, `ping`,
-  `tools/list`, `tools/call`, `resources/list` and `resources/read`. Requests
+  `tools/list`, `tools/call`, `resources/list`, `resources/templates/list` and `resources/read`. Requests
   other than `initialize` and `ping` are rejected before initialization.
 - **No `Origin` header**: Outbound requests never send an `Origin` header (the
   Sanguine transport rejects browser cross-origin requests with `403`).
@@ -118,10 +118,24 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_save_entry_draft` | `saveEntryDraft` | `PUT /v1/manage/entries/{id}/draft` | `false` | `false` | `false` | Append a schema-validated immutable draft revision guarded by `expected_version` without altering published pointers. |
 | `sanguine_move_entry` | `moveEntry` | `POST /v1/manage/entries/{id}/move` | `false` | `false` | `false` | Move or reorder an Entry under `destination_parent_id` at `position` guarded by `expected_version`. |
 | `sanguine_archive_entry` | `archiveEntry` | `POST /v1/manage/entries/{id}/archive` | `false` | `true` | `false` | Archive an empty, unpublished, unreferenced Entry guarded by `expected_version`. |
+| `sanguine_list_entry_revisions` | `listEntryRevisions` | `GET /v1/manage/entries/{id}/revisions` | `true` | `false` | `true` | List newest revisions with optional `limit` and `cursor`. |
+| `sanguine_get_entry_revision` | `getEntryRevision` | `GET /v1/manage/entries/{id}/revisions/{rev_id}` | `true` | `false` | `true` | Read a permission-filtered snapshot. |
+| `sanguine_diff_entry_revisions` | `diffEntryRevisions` | `GET /v1/manage/entries/{id}/revisions/diff` | `true` | `false` | `true` | Compare `from` and `to` by Part ID and visible paths. |
+| `sanguine_restore_entry_revision` | `restoreEntryRevision` | `POST /v1/manage/entries/{id}/revisions/{rev_id}/restore` | `false` | `false` | `false` | Append a draft with `id`, `rev_id` and `expected_version`. |
 | `sanguine_publish_entry` | `publishEntry` | `POST /v1/manage/entries/{id}/publish` | `false` | `true` | `false` | Publish the exact current draft with `id`, `expected_version` and `revision_id`. |
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
+
+### Inspect and restore revisions
+
+Pass the Entry `id` to each tool. With `view_draft`, list up to 100 revisions
+per page and pass `next_cursor` as `cursor` to continue. Use a returned
+`revision_id` as `rev_id` for detail or restore. For comparison, pass two
+revision IDs from that Entry as `from` and `to`. Restore also requires edit
+permission and the current Entry version. It returns a new draft and leaves
+publication intact. Refresh after a `409`. See [history, comparison paths
+and restore errors](entries.md#revision-history-and-restore).
 
 ### Publish and withdraw
 
@@ -161,6 +175,14 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
+
+Use `resources/templates/list` to discover three read-only templates for
+generated Entry and revision IDs. Each requires `SANGUINE_API_TOKEN` and
+the same access as its corresponding tool.
+
+- `sanguine://entries/{id}/revisions` returns the first page. Use the list tool for pagination.
+- `sanguine://entries/{id}/revisions/{rev_id}` returns revision detail.
+- `sanguine://entries/{id}/revisions/diff{?from,to}` expands with `?from={rev_a}&to={rev_b}` in that order.
 
 Unknown resource URIs return JSON-RPC error `-32002`.
 

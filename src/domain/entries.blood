@@ -78,6 +78,7 @@ pub struct Revision {
     pub id: str,
     pub type_key: str,
     pub snapshot: Draft,
+    pub restored_from_revision_id: Option<str> = .None,
 }
 
 priv fn valid_label(s: str) -> bool {

@@ -7,7 +7,10 @@ migration 8 persists `type_key` on every revision row alongside
 Space-scoped immutable `entry_references` reverse-usage table and archive guard
 trigger, migration 10 adds `entries.restricted` for public visibility control,
 and migration 11 adds `entries.title` and `revisions.title` (backfilled from
-existing `$.title` text values). Run `./sanguine migrate` on an older store
+existing `$.title` text values). Migration 12 adds the revision history index
+and nullable `revisions.restored_from_revision_id`. Existing rows keep a null
+source. A trigger requires any source to belong to the same Space and Entry.
+Run `./sanguine migrate` on an older store
 before opening it.
 Try the [Blood example](../src/examples/entries.blood) in a fresh in-memory
 store. It ignores `SANGUINE_DB_PATH`.
@@ -101,6 +104,61 @@ response schemas and [mcp.md](mcp.md) for the matching MCP tools and
 | `POST /v1/manage/entries/{id}/archive` | `delete` on `{id}` | Soft-archives an empty, unpublished, unreferenced non-root Entry guarded by `expected_version`. Rejects Space root (`cannot_modify_root`), already-archived Entries (`entry_archived`), published Entries or branches (`published_branch`), Entries with active children (`entry_has_children`), and Entries with active reverse usage (`entry_referenced`). Writes `"entry.archive"` atomically. |
 | `POST /v1/manage/entries/{id}/publish` | `view_draft` and `publish` on `{id}` | Publish the exact current draft and return `200` with Entry detail. |
 | `POST /v1/manage/entries/{id}/withdraw` | `view_draft` and `publish` on `{id}` | Withdraw the exact published revision and return `200` with current draft detail. |
+
+### Revision history and restore
+
+Append these paths to `/v1/manage/entries/{id}/revisions`. All four routes
+require current `view_draft` access to the Entry. A missing or unreadable
+Entry, a missing revision, or an ID belonging to another Entry or Space
+returns the same `404`. Reads use a single database snapshot.
+
+| Request | Result |
+| --- | --- |
+| `GET` with optional `?limit=20&cursor={cursor}` | Returns `items`, `limit` (default 50, range 1–100) and `next_cursor`. Omit the cursor on the first request. Pass the returned value on the next request until it is null. |
+| `GET /{rev_id}` | Returns the revision metadata plus `entry_id`, `type_key`, `slug`, `title` and visible `content` in the stored schema version. |
+| `GET /diff?from={rev_a}&to={rev_b}` | Compares those exact snapshots after applying field permissions to both. The result contains `from`, `to` and four change arrays. |
+| `POST /{rev_id}/restore` | Send only `{"expected_version":3}`, using the actual current Entry version. Requires `edit_any` or `edit_own` on an Entry owned by the caller. Returns updated Entry detail with HTTP 200. |
+
+History sorts by `created_at` (Unix milliseconds) descending, then newest
+insertion first. Cursors identify the last returned revision and exclude
+that revision on the next page. A newer save does not shift the boundary.
+Each item includes `revision_id`, `created_at`, `created_by`, `schema_version`,
+`restored_from_revision_id` (null for ordinary saves), `is_draft` and
+`is_published`. Both markers can be true. They reflect the current pointers
+each time you read history.
+
+**Reading a comparison**
+
+- `added` and `removed` identify Parts by `part_id`, `kind`, `container` and
+  zero-based `index`. Fetch the corresponding revision for their values.
+- `moved` records each shared ID whose container or index changed, with
+  `old_container`, `old_index`, `new_container` and `new_index`. A parent move
+  leaves child positions relative to that parent unchanged.
+- `modified` records `path`, `before`, `after` and, for Part fields, `part_id`.
+  Paths use `/slug`, `/title`, `/content/author/name` or an ID-based root
+  such as `/parts/cols/value/left`. Use the Part ID to find that parent
+  anywhere in the Composition. A moved Part can also have edits.
+  Missing fields use null. Records and Compositions use `{}` and `[]`
+  to mark container presence, with their contents compared separately.
+  Rich text and lists of Entry references compare as complete field values.
+  Hidden fields produce no paths or values. Read-only fields remain visible.
+
+**Restoring a revision**
+
+Restore runs registered [schema upgrades](schemas.md) in memory to the latest
+version, then merges only writable historical fields with the current draft.
+The draft service validates the result and rechecks references. The new
+revision uses the source slug and title and the caller as author. Its source
+ID, usage rows, `entry.restore` audit event and outbox job commit together.
+The Entry version advances once. Prior revisions, tree placement,
+`published_revision_id` and `published_path` remain unchanged.
+
+Malformed queries and guards return `400`. A reader without edit authority
+receives `403`. A restore that would erase protected values by removing a
+record or Part returns `403 field_forbidden`. A stale version, archived Entry
+or duplicate slug returns `409`. Reload before deciding whether to retry.
+Invalid stored content, unavailable transforms and invalid reference targets
+return `422`. Failed restores leave the database unchanged.
 
 ### Publish and withdraw
 
@@ -237,6 +295,20 @@ with local_server() as server:
     assert saved.status == 200, saved.body
     draft = saved.json()
     assert draft["published_revision_id"] == entry["draft_revision_id"]
+    revisions = f"/v1/manage/entries/{entry['id']}/revisions"
+    history = server.request("GET", revisions + "?limit=2", headers=headers).json()
+    current, original = history["items"]
+    assert current["is_draft"] and original["is_published"]
+    source = original["revision_id"]
+    assert server.request("GET", f"{revisions}/{source}", headers=headers).json()["title"] == "Welcome"
+    diff = server.request("GET", f"{revisions}/diff?from={source}&to={current['revision_id']}", headers=headers)
+    assert any(change["path"] == "/content/title" for change in diff.json()["modified"])
+    restored = server.request("POST", f"{revisions}/{source}/restore", json.dumps({
+        "expected_version": draft["version"],
+    }).encode(), headers)
+    assert restored.status == 200 and restored.json()["published_revision_id"] == source
+    draft = restored.json()
+    assert draft["draft_revision_id"] != source
     result = server.request("POST", f"/v1/manage/entries/{entry['id']}/withdraw", json.dumps({
         "expected_version": draft["version"],
         "revision_id": draft["published_revision_id"],
@@ -253,10 +325,11 @@ Run the Entry domain tests, live HTTP integration tests, and MCP suite from the
 repository root:
 
 ```sh
-blood test src/domain/entries_tests.blood src/domain/publication_tests.blood src/storage/migrations_tests.blood
+blood test src/domain/entries_tests.blood src/domain/publication_tests.blood src/domain/revisions_tests.blood src/storage/migrations_tests.blood
 blood build -o ./sanguine
 python3 -B tests/test_entries_api.py -v
 python3 -B tests/test_publication.py
+python3 -B tests/test_revisions.py
 cd mcp && npm test
 ```
 

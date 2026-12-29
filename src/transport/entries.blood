@@ -9,6 +9,11 @@ priv const ENTRY_ARCHIVE: u32 = 26
 priv const ENTRY_PUBLISH: u32 = 29
 priv const ENTRY_WITHDRAW: u32 = 30
 
+priv const REVISION_LIST: u32 = 31
+priv const REVISION_GET: u32 = 32
+priv const REVISION_DIFF: u32 = 33
+priv const REVISION_RESTORE: u32 = 34
+
 priv enum EntryHttpError {
     Fault(Fault, str),
     Custom { status: u16, code: str, path: str },
@@ -325,6 +330,24 @@ priv fn entry_detail_response(status: u16, detail: sanguine.entries.EntryDetail)
     http.Response.text(status, move encoded).with_content_type("application/json")
 }
 
+priv fn revision_query(req: http.Request) -> Map<str, str> fails { EntryHttpError } {
+    let pairs = parse_query_str(req.query()) catch { fault => fail .Fault(fault, "") }
+    let params: Map<str, str> = Map.new()
+    for pair in pairs {
+        let (key, value) = pair
+        let allowed = match req.route_id {
+            REVISION_LIST => key == "limit" || key == "cursor",
+            REVISION_DIFF => key == "from" || key == "to",
+            _ => false,
+        }
+        if !allowed || params.contains(key) || !sanguine.schema.valid_entry_id(value) {
+            fail .Fault(.BadRequest, "")
+        }
+        params.insert(key.clone(), value.clone())
+    }
+    params
+}
+
 priv fn entries_request(
     mut db: sanguine.storage.Connection,
     registry: sanguine.schema.Registry,
@@ -349,6 +372,30 @@ priv fn entries_request(
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
             let detail = sanguine.entries.get_entry_managed(mut db, registry, actor, entry_id)?
             entry_detail_response(200, detail)?
+        },
+        REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
+            let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+            let params = revision_query(req)?
+            if req.route_id == REVISION_LIST {
+                let limit = parse_i64_strict(params.lookup("limit") ?? "50") catch { fault => fail EntryHttpError.Fault(fault, "") }
+                let page = sanguine.entries.revision_history(mut db, actor, entry_id, limit, params.lookup("cursor"))?
+                return http.Response.json(200, page)
+            }
+            if req.route_id == REVISION_DIFF {
+                let .Some(left) = params.lookup("from") else { fail EntryHttpError.Fault(.BadRequest, "") }
+                let .Some(right) = params.lookup("to") else { fail EntryHttpError.Fault(.BadRequest, "") }
+                let diff = sanguine.entries.revision_diff(mut db, registry, actor, entry_id, left, right)?
+                return http.Response.text(200, move diff).with_content_type("application/json")
+            }
+            let .Some(id) = req.param(1) else { fail EntryHttpError.Fault(.NotFound, "") }
+            if req.route_id == REVISION_GET {
+                let detail = sanguine.entries.revision_detail(mut db, registry, actor, entry_id, id)?
+                return http.Response.text(200, move detail).with_content_type("application/json")
+            }
+            let (expected, _) = decode_entry_guard(req.body_bytes(), false)?
+            let transforms = sanguine.schema.builtin_transforms() catch { _ => fail EntryHttpError.Fault(.Internal, "") }
+            let saved = sanguine.entries.restore_revision(mut db, registry, transforms, actor, entry_id, id, expected, request_id)?
+            entry_detail_response(200, saved)?
         },
         ENTRY_SAVE_DRAFT => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
@@ -397,7 +444,8 @@ priv fn entries_api(
 ) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
-    let readonly = req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET
+    let readonly = req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET ||
+        req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
     let db = sanguine.storage.Connection.open(db_path, access) catch { _ => fail .Fault(.Internal, "") }
     defer sanguine.storage.Connection.close(move db)

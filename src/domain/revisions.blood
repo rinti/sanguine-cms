@@ -1,0 +1,150 @@
+namespace sanguine.entries
+
+@derive(Eq, Show, std.Json)
+pub struct RevisionSummary {
+    pub revision_id: str,
+    pub created_at: i64,
+    pub created_by: str,
+    pub schema_version: i64,
+    pub restored_from_revision_id: Option<str>,
+    pub is_draft: bool,
+    pub is_published: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RevisionPage {
+    pub items: Vec<RevisionSummary>,
+    pub limit: i64,
+    pub next_cursor: Option<str>,
+}
+
+priv fn is_live_revision(entry: Entry, id: str) -> bool {
+    let .Some(live) = entry.published_id else { return false }
+    live == id
+}
+
+// The HTTP read snapshot covers authorization, cursor lookup and pointer markers.
+// Rowid orders same-millisecond inserts. Only the scoped immutable ID leaves the service.
+pub fn revision_history(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str, limit: i64, cursor: Option<str>) -> RevisionPage
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let entry = require_entry_permission(mut db, actor, entry_id, "view_draft")?
+    if limit < 1 || limit > 100 { fail .InvalidQuery }
+    let params: Vec<sanguine.storage.Value> = [.Text(actor.space_id.clone()), .Text(entry_id.clone())]
+    let boundary = ""
+    if cursor is .Some(id) {
+        if !sanguine.schema.valid_entry_id(id) { fail .InvalidQuery }
+        let anchor = db.query("""
+            SELECT created_ms, rowid FROM revisions WHERE space_id=? AND entry_id=? AND id=?
+            """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(id.clone())])?
+        if anchor.is_empty() { fail .Missing }
+        boundary = "AND (created_ms, rowid) < (?, ?)"
+        params.push(anchor[0][0].clone())
+        params.push(anchor[0][1].clone())
+    }
+    params.push(.Integer(limit + 1))
+    let rows = db.query("""
+        SELECT id, created_ms, author_id, schema_version, restored_from_revision_id
+        FROM revisions WHERE space_id=? AND entry_id=? $boundary
+        ORDER BY created_ms DESC, rowid DESC LIMIT ?
+        """, params)?
+    let items: Vec<RevisionSummary> = []
+    let next_cursor: Option<str> = .None
+    for row in rows {
+        if items.len() == limit.to_u64() {
+            next_cursor = .Some(items[items.len() - 1].revision_id.clone())
+            break
+        }
+        let id = text(row[0])?
+        items.push(RevisionSummary {
+            revision_id: id.clone(), created_at: integer(row[1])?, created_by: text(row[2])?,
+            schema_version: integer(row[3])?, restored_from_revision_id: optional(row[4])?,
+            is_draft: id == entry.draft_id, is_published: is_live_revision(entry, id),
+        })
+    }
+    RevisionPage { items, limit, next_cursor }
+}
+
+priv fn visible_revision(registry: sanguine.schema.Registry, rev: Revision, actions: Vec<str>) -> str
+    fails { Error } {
+    let .Some(schema) = registry.get(rev.type_key, rev.snapshot.schema_version) else { fail .InvalidDraft }
+    // Imported content may predate typed writes. Fail closed on unknown Part shapes.
+    schema.validate_persisted_json(rev.snapshot.content) catch { _ => fail .InvalidDraft }
+    schema.redact_unreadable_json(rev.snapshot.content, actions) catch { _ => fail .InvalidDraft }
+}
+
+pub fn revision_detail(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, entry_id: str, id: str) -> str
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let (entry, caps) = require_entry_permission_with_caps(mut db, actor, entry_id, "view_draft")?
+    let rev = revision(mut db, entry.key, id)?
+    let content = visible_revision(registry, rev, caps.actions)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("entry_id", entry_id)
+    w.field_str("revision_id", id)
+    w.field_i64("created_at", rev.snapshot.created_ms)
+    w.field_str("created_by", rev.snapshot.author_id)
+    w.field_i64("schema_version", rev.snapshot.schema_version)
+    w.field("restored_from_revision_id", rev.restored_from_revision_id)
+    w.field_bool("is_draft", id == entry.draft_id)
+    w.field_bool("is_published", is_live_revision(entry, id))
+    w.field_str("type_key", rev.type_key)
+    w.field_str("slug", rev.snapshot.slug)
+    w.field_str("title", rev.snapshot.title)
+    w.field_raw("content", content) catch { _ => fail .InvalidDraft }
+    w.end_object()
+    w.finish()
+}
+
+priv fn visible_snapshot(registry: sanguine.schema.Registry, rev: Revision, actions: Vec<str>)
+    -> sanguine.schema.VisibleSnapshot fails { Error } {
+    sanguine.schema.VisibleSnapshot {
+        id: rev.id.clone(), version: rev.snapshot.schema_version,
+        title: rev.snapshot.title.clone(), slug: rev.snapshot.slug.clone(),
+        content: visible_revision(registry, rev, actions)?,
+    }
+}
+
+pub fn revision_diff(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, entry_id: str, from_id: str, to_id: str) -> str
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let (entry, caps) = require_entry_permission_with_caps(mut db, actor, entry_id, "view_draft")?
+    let before = revision(mut db, entry.key, from_id)?
+    let after = revision(mut db, entry.key, to_id)?
+    let left = visible_snapshot(registry, before, caps.actions)?
+    let right = visible_snapshot(registry, after, caps.actions)?
+    sanguine.schema.compare_revisions(registry, entry.type_key, left, right) catch {
+        sanguine.schema.ValidationError { .. } | std.json.Bad { .. } => fail .InvalidDraft,
+    }
+}
+
+pub fn restore_revision(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    transforms: sanguine.schema.TransformRegistry, actor: sanguine.identity.Identity, entry_id: str,
+    source_id: str, expected: i64, request_id: str = "") -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.can_edit { fail Error.Forbidden }
+        let source = revision(mut tx, entry.key, source_id)?
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != expected { fail Error.Conflict }
+        let .Some(schema) = registry.latest(entry.type_key) else { fail unknown_schema_error() }
+        let old = source.snapshot
+        if source.type_key != entry.type_key || old.slug.len() > 128 { fail Error.InvalidDraft }
+        if !old.title.is_empty() && !valid_entry_title(old.title) { fail Error.InvalidDraft }
+        registry.validate_persisted_json(entry.type_key, old.schema_version, old.content)?
+        let upgraded = transforms.upgrade_json(registry, entry.type_key, old.schema_version, schema.version, old.content)?
+        let head = revision(mut tx, entry.key, entry.draft_id)?
+        let existing = if head.snapshot.schema_version == schema.version {
+            head.snapshot.content.clone()
+        } else {
+            transforms.upgrade_json(registry, entry.type_key, head.snapshot.schema_version,
+                schema.version, head.snapshot.content)?
+        }
+        let merged = schema.merge_restore(upgraded, existing, caps.actions)?
+        persist_managed_draft(mut tx, registry, actor, entry, caps, schema, merged,
+            old.slug, old.title, .Some(source.id.clone()), request_id)?
+    }?
+}

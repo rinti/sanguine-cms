@@ -438,13 +438,23 @@ test "upgrade from version 10 adds entries.title and revisions.title and backfil
                 """, [])?
         }?
 
-        assert apply(mut db, migrations())?.version >= 11
+        assert apply(mut db, migrations().slice(0, 11))?.version == 11
+        assert apply(mut db, migrations())?.version >= 12
         let root = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "root" })?
         assert root.title == ""
         let art = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "art" })?
         assert art.title == "Hello World"
         let art_rev = sanguine.entries.revision(mut db, art.key, art.draft_id)?
         assert art_rev.snapshot.title == "Hello World"
+        assert art_rev.restored_from_revision_id.is_none()
+        let restore = """
+            INSERT INTO revisions(space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content,restored_from_revision_id)
+            VALUES ('s','art','r4','article','hello','editor',20,1,'{}',?)
+            """
+        assert (try db.execute(restore, [.Text("r3")])) is .Err(.Constraint)
+        assert db.execute(restore, [.Text("r2")])? == 1
+        assert sanguine.entries.revision(mut db, art.key, "r4")?.restored_from_revision_id == .Some("r2")
+        assert (try db.execute("UPDATE revisions SET restored_from_revision_id=NULL WHERE id='r4'", [])) is .Err(.Constraint)
         let callout = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "callout" })?
         assert callout.title == ""
         assert (try db.execute("UPDATE revisions SET title = 'mutated' WHERE space_id='s' AND id='r2'", [])) is .Err(.Constraint)

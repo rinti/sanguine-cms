@@ -722,6 +722,113 @@
         }
       }
     },
+    "/v1/manage/entries/{id}/revisions": {
+      "get": {
+        "operationId": "listEntryRevisions",
+        "summary": "List revision history in reverse chronological order with live pointer markers",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+          {"name": "cursor", "in": "query", "required": false, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "responses": {
+          "200": {
+            "description": "List revision history in reverse chronological order with live pointer markers",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RevisionPage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/revisions/{rev_id}": {
+      "get": {
+        "operationId": "getEntryRevision",
+        "summary": "Read an immutable revision with unreadable fields omitted",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"name": "rev_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Read an immutable revision with unreadable fields omitted",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RevisionDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/revisions/diff": {
+      "get": {
+        "operationId": "diffEntryRevisions",
+        "summary": "Compare two visible revisions by stable Part ID and field path",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"name": "from", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"name": "to", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Compare two visible revisions by stable Part ID and field path",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RevisionDiff"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/revisions/{rev_id}/restore": {
+      "post": {
+        "operationId": "restoreEntryRevision",
+        "summary": "Restore a historical revision as a new draft using the latest schema",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"name": "rev_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RevisionRestore"}}}},
+        "responses": {
+          "200": {
+            "description": "Restore a historical revision as a new draft using the latest schema",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryDetail"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/publish": {
       "post": {
         "operationId": "publishEntry",
@@ -1289,6 +1396,104 @@
           "has_more": {"type": "boolean"}
         }
       },
+      "RevisionSummary": {
+        "type": "object",
+        "required": ["revision_id", "created_at", "created_by", "schema_version", "restored_from_revision_id", "is_draft", "is_published"],
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "created_at": {"type": "integer", "format": "int64", "description": "Unix milliseconds"},
+          "created_by": {"type": "string"},
+          "schema_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "restored_from_revision_id": {"type": ["string", "null"]},
+          "is_draft": {"type": "boolean"},
+          "is_published": {"type": "boolean"}
+        }
+      },
+      "RevisionPage": {
+        "type": "object",
+        "required": ["items", "limit", "next_cursor"],
+        "additionalProperties": false,
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/RevisionSummary"}},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "next_cursor": {"type": ["string", "null"]}
+        }
+      },
+      "RevisionDetail": {
+        "type": "object",
+        "required": ["revision_id", "created_at", "created_by", "schema_version", "restored_from_revision_id", "is_draft", "is_published", "entry_id", "type_key", "slug", "title", "content"],
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "created_at": {"type": "integer", "format": "int64", "description": "Unix milliseconds"},
+          "created_by": {"type": "string"},
+          "schema_version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "restored_from_revision_id": {"type": ["string", "null"]},
+          "is_draft": {"type": "boolean"},
+          "is_published": {"type": "boolean"},
+          "entry_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "type_key": {"type": "string"},
+          "slug": {"type": "string"},
+          "title": {"type": "string"},
+          "content": {"type": "object"}
+        }
+      },
+      "RevisionRestore": {
+        "type": "object",
+        "required": ["expected_version"],
+        "additionalProperties": false,
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1, "format": "int64"}
+        }
+      },
+      "PartPosition": {
+        "type": "object",
+        "required": ["part_id", "kind", "container", "index"],
+        "additionalProperties": false,
+        "properties": {
+          "part_id": {"type": "string"},
+          "kind": {"type": "string"},
+          "container": {"type": "string"},
+          "index": {"type": "integer", "minimum": 0}
+        }
+      },
+      "PartMove": {
+        "type": "object",
+        "required": ["part_id", "old_container", "old_index", "new_container", "new_index"],
+        "additionalProperties": false,
+        "properties": {
+          "part_id": {"type": "string"},
+          "old_container": {"type": "string"},
+          "old_index": {"type": "integer", "minimum": 0},
+          "new_container": {"type": "string"},
+          "new_index": {"type": "integer", "minimum": 0}
+        }
+      },
+      "FieldChange": {
+        "type": "object",
+        "required": ["path", "before", "after"],
+        "additionalProperties": false,
+        "properties": {
+          "part_id": {"type": "string"},
+          "path": {"type": "string", "description": "Path rooted at /title, /slug, /content or /parts/{part_id}"},
+          "before": {},
+          "after": {}
+        }
+      },
+      "RevisionDiff": {
+        "type": "object",
+        "required": ["from", "to", "added", "removed", "moved", "modified"],
+        "additionalProperties": false,
+        "properties": {
+          "from": {"type": "string", "minLength": 1, "maxLength": 128},
+          "to": {"type": "string", "minLength": 1, "maxLength": 128},
+          "added": {"type": "array", "items": {"$ref": "#/components/schemas/PartPosition"}},
+          "removed": {"type": "array", "items": {"$ref": "#/components/schemas/PartPosition"}},
+          "moved": {"type": "array", "items": {"$ref": "#/components/schemas/PartMove"}},
+          "modified": {"type": "array", "items": {"$ref": "#/components/schemas/FieldChange"}}
+        }
+      },
       "EntryDetail": {
         "type": "object",
         "required": [
@@ -1471,6 +1676,9 @@
                   "unprocessable_entity": 422,
                   "invalid_draft": 422,
                   "unknown_schema": 422,
+                  "missing_transform": 422,
+                  "downgrade_not_allowed": 422,
+                  "transform_cycle": 422,
                   "invalid_entry_ref": 422,
                   "disallowed_target_type": 422,
                   "non_reusable_target": 422,

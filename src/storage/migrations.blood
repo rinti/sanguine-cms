@@ -471,6 +471,22 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 12,
+            name: "revision history and restore provenance",
+            statements: [
+                "ALTER TABLE revisions ADD COLUMN restored_from_revision_id TEXT",
+                "CREATE INDEX revision_history ON revisions(space_id, entry_id, created_ms)",
+                """
+                CREATE TRIGGER check_restore_source BEFORE INSERT ON revisions
+                WHEN NEW.restored_from_revision_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM revisions WHERE space_id = NEW.space_id
+                    AND entry_id = NEW.entry_id AND id = NEW.restored_from_revision_id
+                )
+                BEGIN SELECT RAISE(ABORT, 'invalid restore source'); END
+                """,
+            ],
+        },
     ]
 }
 

@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 30);
+  assert.equal(toolsList.result.tools.length, 34);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -558,6 +558,33 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(withdrawn.payload.published_revision_id, null);
   assert.equal(withdrawn.payload.published_path, null);
   assert.equal(withdrawn.payload.draft_revision_id, summary.draft_revision_id);
+
+  const rev = { id: target.id, rev_id: target.revision_id };
+  const page = await client.callTool("sanguine_list_entry_revisions", { id: rev.id, limit: 1 });
+  assert.equal(page.payload.items[0].revision_id, summary.draft_revision_id);
+  const last = await client.callTool("sanguine_list_entry_revisions", { id: rev.id, cursor: page.payload.next_cursor });
+  assert.equal(last.payload.items[0].revision_id, rev.rev_id);
+  assert.equal(last.payload.next_cursor, null);
+  const old = await client.callTool("sanguine_get_entry_revision", rev);
+  assert.equal(old.payload.content.title, "News");
+  const pair = { id: rev.id, from: rev.rev_id, to: summary.draft_revision_id };
+  const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
+  assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
+  const templates = await client.request("resources/templates/list");
+  assert.equal(templates.result.resourceTemplates.length, 3);
+  const base = `sanguine://entries/${rev.id}/revisions`;
+  const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
+  assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
+  assert.deepEqual(await resource(`${base}/diff?from=${pair.from}&to=${pair.to}`), diff.payload);
+  assert.equal((await client.request("resources/read", { uri: `${base}/..` })).error.code, -32002);
+  const restored = await client.callTool("sanguine_restore_entry_revision", { ...rev, expected_version: 4 });
+  assert.equal(restored.payload.version, 5);
+  assert.equal(restored.payload.content.title, "News");
+  assert.equal((await resource(base)).items[0].restored_from_revision_id, rev.rev_id);
+  const staleRestore = await client.callTool("sanguine_restore_entry_revision", { ...rev, expected_version: 4 });
+  assert.equal(staleRestore.payload.error.status, 409);
+  const invalid = await client.callTool("sanguine_list_entry_revisions", { id: rev.id, limit: 101 });
+  assert.equal(invalid.payload.error.code, "invalid_arguments");
 
   const articleEntry = await client.callTool("sanguine_create_entry", {
     parent_id: sectionEntry.payload.id,

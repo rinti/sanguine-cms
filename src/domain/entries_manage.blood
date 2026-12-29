@@ -584,40 +584,61 @@ pub fn save_draft_managed(
             current_caps.actions,
             current_caps.can_edit,
         )?
-        let normalized_content = target_schema.normalize_value(merged_val)?
-        let draft = Draft {
-            slug: next_slug,
-            title: next_title,
-            author_id: actor.principal_id.clone(),
-            created_ms: sanguine.storage.now_ms(),
-            schema_version: next_schema_version,
-            content: normalized_content,
-        }
-        validate(draft, current.parent_id.is_none())?
-
-        let refs = registry.extract_references(current.type_key, draft.schema_version, draft.content)?
-        // Preserved references inside non-writable fields are checked structurally without requiring
-        // the editor to hold `view_draft` on hidden reference targets; writable references enforce live `view_draft`.
-        let writable_refs: Vec<sanguine.schema.ExtractedReference> = []
-        let preserved_refs: Vec<sanguine.schema.ExtractedReference> = []
-        for r in refs {
-            if target_schema.is_pointer_writable(r.field_path, current_caps.actions, current_caps.can_edit) {
-                writable_refs.push(r.clone())
-            } else {
-                preserved_refs.push(r.clone())
-            }
-        }
-        validate_extracted_references(mut tx, registry, current.key.space_id, writable_refs, .Some(actor.clone()))?
-        validate_extracted_references(mut tx, registry, current.key.space_id, preserved_refs, .None)?
-
-        let rev_id = new_id(mut tx)?
-        append_revision(mut tx, current.key, rev_id, current.type_key, draft)?
-        insert_entry_references(mut tx, current.key, rev_id, refs)?
-        advance_draft(mut tx, current, rev_id, draft.slug, draft.title)?
-        let saved = read(mut tx, current.key)?
-        record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?
-        build_entry_detail(mut tx, registry, actor, saved)?
+        persist_managed_draft(mut tx, registry, actor, current, current_caps, target_schema,
+            merged_val, next_slug, next_title, .None, request_id)?
     }?
+}
+
+// Both ordinary saves and restores enter here after the guarded field merge in the write transaction.
+priv fn persist_managed_draft(
+    mut tx: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    current: Entry,
+    current_caps: sanguine.policy.Capabilities,
+    target_schema: sanguine.schema.Schema,
+    merged_val: std.json.Value,
+    next_slug: str,
+    next_title: str,
+    restored_from: Option<str>,
+    request_id: str,
+) -> EntryDetail
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let normalized_content = target_schema.normalize_value(merged_val)?
+    let draft = Draft {
+        slug: next_slug.clone(),
+        title: next_title.clone(),
+        author_id: actor.principal_id.clone(),
+        created_ms: sanguine.storage.now_ms(),
+        schema_version: target_schema.version,
+        content: normalized_content,
+    }
+    validate(draft, current.parent_id.is_none())?
+
+    let refs = registry.extract_references(current.type_key, draft.schema_version, draft.content)?
+    // Preserved references inside non-writable fields are checked structurally without requiring
+    // the editor to hold `view_draft` on hidden reference targets; writable references enforce live `view_draft`.
+    let writable_refs: Vec<sanguine.schema.ExtractedReference> = []
+    let preserved_refs: Vec<sanguine.schema.ExtractedReference> = []
+    for r in refs {
+        if target_schema.is_pointer_writable(r.field_path, current_caps.actions, current_caps.can_edit) {
+            writable_refs.push(r.clone())
+        } else {
+            preserved_refs.push(r.clone())
+        }
+    }
+    validate_extracted_references(mut tx, registry, current.key.space_id, writable_refs, .Some(actor.clone()))?
+    validate_extracted_references(mut tx, registry, current.key.space_id, preserved_refs, .None)?
+
+    let rev_id = new_id(mut tx)?
+    append_revision(mut tx, current.key, rev_id, current.type_key, draft, restored_from)?
+    insert_entry_references(mut tx, current.key, rev_id, refs)?
+    advance_draft(mut tx, current, rev_id, draft.slug, draft.title)?
+    let saved = read(mut tx, current.key)?
+    let action = if restored_from.is_some() { "entry.restore" } else { "entry.save" }
+    record(mut tx, saved, action, draft.author_id, request_id, .None)?
+    build_entry_detail(mut tx, registry, actor, saved)?
 }
 
 /// Move or reorder an Entry under `input.destination_parent_id` at zero-based `input.position`,

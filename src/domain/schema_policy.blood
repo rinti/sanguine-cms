@@ -287,10 +287,11 @@ priv fn write_redacted_field_value(
     value: std.json.Value,
     actor_actions: Vec<str>,
     depth: u64,
+    writable_only: bool = false,
 ) {
     match field.kind {
         .Record(nested) => {
-            write_unreadable_redacted_record(mut w, nested, value, actor_actions, depth + 1)
+            write_unreadable_redacted_record(mut w, nested, value, actor_actions, depth + 1, writable_only)
         },
         .Composition(c) => {
             let .List { items } = value else {
@@ -314,7 +315,7 @@ priv fn write_redacted_field_value(
                 w.key("value")
                 match (find_part_kind(c.parts, k_str), lookup_object_field(item, "value")) {
                     (.Some(part_idx), .Some(v_val)) => {
-                        write_unreadable_redacted_record(mut w, c.parts[part_idx].fields, v_val, actor_actions, depth + 1)
+                        write_unreadable_redacted_record(mut w, c.parts[part_idx].fields, v_val, actor_actions, depth + 1, writable_only)
                     },
                     (_, .Some(v_val)) => write_canonical_value(mut w, v_val),
                     _ => {
@@ -336,6 +337,7 @@ priv fn write_unreadable_redacted_record(
     value: std.json.Value,
     actor_actions: Vec<str>,
     depth: u64,
+    writable_only: bool = false,
 ) {
     w.begin_object()
     if depth > MAX_NESTING_DEPTH {
@@ -343,10 +345,10 @@ priv fn write_unreadable_redacted_record(
         return
     }
     for field in fields {
-        if !field.can_read(actor_actions) { continue }
+        if !field.can_read(actor_actions) || (writable_only && !field.can_write(actor_actions, true)) { continue }
         let .Some(fv) = lookup_object_field(value, field.key) else { continue }
         w.key(field.key)
-        write_redacted_field_value(mut w, field, fv, actor_actions, depth)
+        write_redacted_field_value(mut w, field, fv, actor_actions, depth, writable_only)
     }
     w.end_object()
 }
@@ -454,19 +456,21 @@ pub fn Schema.redact_non_public_json(schema: Schema, raw: str) -> str fails { Va
 priv struct ExistingPart {
     priv kind: str,
     priv value: std.json.Value,
+    priv protected_values: bool,
 }
 
 priv fn collect_existing_parts_record(
     fields: Vec<Field>,
     value: std.json.Value,
     mut out: Map<str, ExistingPart>,
+    actions: Vec<str>,
     depth: u64,
 ) {
     if depth > MAX_NESTING_DEPTH { return }
     for field in fields {
         let .Some(fv) = lookup_object_field(value, field.key) else { continue }
         match field.kind {
-            .Record(nested) => collect_existing_parts_record(nested, fv, mut out, depth + 1),
+            .Record(nested) => collect_existing_parts_record(nested, fv, mut out, actions, depth + 1),
             .Composition(c) => {
                 let .List { items } = fv else { continue }
                 for i in 0..items.len() {
@@ -480,12 +484,15 @@ priv fn collect_existing_parts_record(
                         _ => "",
                     }
                     if lookup_object_field(item, "value") is .Some(v_val) {
-                        if !pid.is_empty() && !k_str.is_empty() {
-                            out.insert(pid.clone(), ExistingPart { kind: k_str.clone(), value: v_val.clone() })
+                        let .Some(idx) = find_part_kind(c.parts, k_str) else { continue }
+                        let part_fields = c.parts[idx].fields
+                        if !pid.is_empty() {
+                            out.insert(pid.clone(), ExistingPart {
+                                kind: k_str.clone(), value: v_val.clone(),
+                                protected_values: record_has_protected_values(part_fields, v_val, actions, true, true, depth + 1),
+                            })
                         }
-                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
-                            collect_existing_parts_record(c.parts[part_idx].fields, v_val, mut out, depth + 1)
-                        }
+                        collect_existing_parts_record(part_fields, v_val, mut out, actions, depth + 1)
                     }
                 }
             },
@@ -854,22 +861,45 @@ pub fn Schema.enforce_and_merge_writes(
     actor_actions: Vec<str>,
     base_can_edit: bool,
 ) -> std.json.Value fails { ValidationError, FieldPermissionError } {
+    merge_draft_input(schema, incoming_raw, existing_raw, actor_actions, .Edit(base_can_edit))?
+}
+
+/// Supply only editable historical values to the ordinary draft write policy.
+/// Both documents must already use this schema version.
+pub fn Schema.merge_restore(schema: Schema, upgraded: str, current: str, actions: Vec<str>)
+    -> std.json.Value fails { ValidationError, FieldPermissionError } {
+    let value = parse_json_strict(upgraded)?
+    let w = std.json.Writer.new()
+    write_unreadable_redacted_record(mut w, schema.fields, value, actions, 0, true)
+    merge_draft_input(schema, w.finish(), .Some(current.clone()), actions, .Restore)?
+}
+
+@derive(Copy)
+priv enum DraftWrite {
+    Edit(bool),
+    Restore,
+}
+
+priv fn merge_draft_input(schema: Schema, incoming_raw: str, existing_raw: Option<str>,
+    actor_actions: Vec<str>, mode: DraftWrite)
+    -> std.json.Value fails { ValidationError, FieldPermissionError } {
+    let base_can_edit = match mode { .Edit(allowed) => allowed, .Restore => true }
     let incoming_val = parse_json_strict(incoming_raw)?
     if !(incoming_val is .Object { .. }) {
         return incoming_val
     }
     let existing_opt: Option<std.json.Value> = match existing_raw {
         .Some(raw) => {
-            let parsed = try parse_json_strict(raw)
-            parsed.ok()
+            if mode is .Restore { .Some(parse_json_strict(raw)?) }
+            else { (try parse_json_strict(raw)).ok() }
         },
         .None => .None,
     }
     let existing_parts: Map<str, ExistingPart> = Map.new()
     if existing_opt is .Some(ev) {
-        collect_existing_parts_record(schema.fields, ev, mut existing_parts, 0)
+        collect_existing_parts_record(schema.fields, ev, mut existing_parts, actor_actions, 0)
     }
-    merge_record_writes(
+    let merged = merge_record_writes(
         schema.fields,
         incoming_val,
         existing_opt,
@@ -880,6 +910,20 @@ pub fn Schema.enforce_and_merge_writes(
         base_can_edit,
         true,
     )?
+    // A restore can implicitly remove a Part even when its container is writable.
+    if mode is .Restore {
+        let retained: Map<str, ExistingPart> = Map.new()
+        collect_existing_parts_record(schema.fields, merged, mut retained, actor_actions, 0)
+        for id in existing_parts.keys_view() {
+            let .Some(old) = existing_parts.get_view(id) else { continue }
+            if !old.protected_values { continue }
+            if retained.get_view(id) is .Some(part) {
+                if part.kind == old.kind && part.protected_values { continue }
+            }
+            fail field_forbidden("", "restore would remove protected Part fields")
+        }
+    }
+    merged
 }
 
 /// True when the field at RFC 6901 JSON Pointer `pointer` (relative to the content document,

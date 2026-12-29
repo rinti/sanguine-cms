@@ -1,0 +1,64 @@
+namespace sanguine.entries
+
+test "revision history orders tied timestamps and compares and restores protected Part values safely" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let registry = sanguine.schema.builtin_registry()?
+        let transforms = sanguine.schema.builtin_transforms()?
+        let (space, root_id, admin, editor, _) = setup_manage_space(mut db)?
+        let policy = grant_entry(mut db, admin, root_id, editor.principal_id, "view_draft", 1)?
+        let _ = grant_entry(mut db, admin, root_id, editor.principal_id, "edit_any", policy)?
+        let a = create_entry_managed(mut db, registry, admin, CreateEntryInput {
+            type_key: "page", slug: "first", title: "First",
+            content: r#"{"title":"Test","body":[{"id":"h","kind":"heading","value":{"level":2,"text":"H"}},{"id":"c","kind":"callout","value":{"tone":"info","text":"old","internal_note":"secret1"}}]}"#,
+        })?
+        let b = save_draft_managed(mut db, registry, admin, a.id, SaveDraftInput {
+            expected_version: 1,
+            content: r#"{"title":"Test","body":[{"id":"c","kind":"callout","value":{"tone":"info","text":"new","internal_note":"secret2"}},{"id":"h","kind":"heading","value":{"level":2,"text":"H"}}]}"#,
+        })?
+        let first = revision_history(mut db, editor, a.id, 1, .None)?
+        assert first.items[0].revision_id == b.draft_revision_id && first.items[0].is_draft
+        let last = revision_history(mut db, editor, a.id, 1, first.next_cursor)?
+        assert last.items[0].revision_id == a.draft_revision_id && last.next_cursor.is_none()
+        let diff = revision_diff(mut db, registry, editor, a.id, a.draft_revision_id, b.draft_revision_id)?
+        assert !diff.contains("secret") && !diff.contains("internal_note")
+        assert diff.contains("/parts/c/value/text") && diff.contains("old_index")
+        let detail = revision_detail(mut db, registry, editor, a.id, a.draft_revision_id)?
+        assert !detail.contains("secret")
+        let saved = restore_revision(mut db, registry, transforms, editor, a.id, a.draft_revision_id, 2)?
+        assert saved.version == 3 && !saved.content.contains("secret")
+        let restored = revision(mut db, Key { space_id: space, id: a.id.clone() }, saved.draft_revision_id)?
+        assert restored.snapshot.content.contains("secret2") && restored.snapshot.content.contains("old")
+        assert restored.restored_from_revision_id == .Some(a.draft_revision_id.clone())
+    }
+}
+
+test "revision restore requires every transform and preserves the published source across two upgrades" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let registry = sanguine.schema.builtin_registry()?
+        let (_, _, admin, _, _) = setup_manage_space(mut db)?
+        let a = create_entry_managed(mut db, registry, admin, CreateEntryInput {
+            type_key: "layout_page", slug: "gallery", title: "Gallery", schema_version: .Some(1),
+            content: r#"{"title":"Test","body":[{"id":"g","kind":"gallery","value":{"photos":[{"id":"img","kind":"image","value":{"url":"https://example.org/a.jpg","caption":"Sunrise"}}]}}]}"#,
+        })?
+        let live = change_publication(mut db, registry, admin, a.id, .Publish, 1, a.draft_revision_id)?
+        let counts = table_counts(mut db)?
+        let empty = sanguine.schema.TransformRegistry.new()
+        assert (try {
+            let _ = restore_revision(mut db, registry, empty, admin, a.id, a.draft_revision_id, 2)?
+            false
+        } catch { sanguine.schema.ValidationError { code, .. } => code == "missing_transform", _ => ? })
+        assert table_counts(mut db)? == counts
+        let restored = restore_revision(mut db, registry, sanguine.schema.builtin_transforms()?, admin, a.id, a.draft_revision_id, 2)?
+        assert restored.schema_version == 3 && restored.version == 3
+        assert restored.content.contains("source_url") && restored.content.contains("alt_text")
+        assert restored.content.contains("Sunrise") && restored.content.contains("img")
+        assert restored.published_revision_id == live.published_revision_id
+        let saved = table_counts(mut db)?
+        assert saved.audits == counts.audits + 1 && saved.outbox == counts.outbox + 1
+        assert saved.revisions == counts.revisions + 1
+    }
+}

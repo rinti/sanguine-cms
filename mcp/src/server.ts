@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { RESOURCES, TOOLS, type ToolDefinition } from "./catalog.js";
+import { RESOURCES, REVISION_TEMPLATES, TOOLS, type ToolDefinition } from "./catalog.js";
 import type { Config } from "./config.js";
 import type { SanguineHttpClient } from "./http.js";
 import { redactText, redactUnknown } from "./redact.js";
@@ -198,6 +198,14 @@ export class McpServer {
             return this.#err(requestId, ERR_INVALID_REQUEST, "Server not initialized");
           }
           return this.#handleResourcesList(requestId, params);
+        case "resources/templates/list":
+          if (!this.#initialized) {
+            return this.#err(requestId, ERR_INVALID_REQUEST, "Server not initialized");
+          }
+          if (params !== undefined && !isPlainObject(params)) {
+            return this.#err(requestId, ERR_INVALID_PARAMS, "resources/templates/list params must be an object");
+          }
+          return this.#ok(requestId, { resourceTemplates: REVISION_TEMPLATES });
         case "resources/read":
           if (!this.#initialized) {
             return this.#err(requestId, ERR_INVALID_REQUEST, "Server not initialized");
@@ -457,6 +465,15 @@ export class McpServer {
     const uri = params.uri;
     if (typeof uri !== "string" || uri.length === 0) {
       return this.#err(id, ERR_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'");
+    }
+
+    // Match only the advertised templates, excluding dot segments and encoded separators.
+    const revision = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/revisions(?:\/([A-Za-z0-9_-]{1,128})|\/diff\?from=([A-Za-z0-9_-]{1,128})&to=([A-Za-z0-9_-]{1,128}))?$/.exec(uri);
+    if (revision && revision[2] !== "diff") {
+      const [, entryId, revisionId, from, to] = revision;
+      const base = `/v1/manage/entries/${entryId}/revisions`;
+      const suffix = from ? `/diff?from=${from}&to=${to}` : revisionId ? `/${revisionId}` : "";
+      return this.#readApiResource(id, uri, base + suffix, "manage");
     }
 
     switch (uri) {

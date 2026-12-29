@@ -1,0 +1,141 @@
+namespace sanguine.schema
+
+// Containers inside Parts use their parent's stable ID. A parent move therefore
+// changes one location, without moving or modifying all of its descendants.
+@derive(std.Json)
+priv struct PartPosition {
+    part_id: str,
+    kind: str,
+    container: str,
+    index: u64,
+}
+
+priv struct DiffIndex {
+    positions: Map<str, PartPosition>,
+    fields: Map<str, Map<str, str>>,
+}
+
+priv fn index_record(mut index: DiffIndex, fields: Vec<Field>, value: std.json.Value,
+    base: str, mut leaves: Map<str, str>) {
+    for field in fields {
+        let .Some(v) = lookup_object_field(value, field.key) else { continue }
+        let path = pointer_push(base, field.key)
+        match field.kind {
+            .Record(children) => {
+                leaves.insert(path.clone(), "{}")
+                index_record(mut index, children, v, path, mut leaves)
+            },
+            .Composition(c) => {
+                let .List { items } = v else { continue }
+                leaves.insert(path.clone(), "[]")
+                for i in 0..items.len() {
+                    let part = items.get(i)
+                    let .Some(std.json.Value.Str { value: id }) = lookup_object_field(part, "id") else { continue }
+                    let .Some(std.json.Value.Str { value: kind }) = lookup_object_field(part, "kind") else { continue }
+                    let .Some(k) = find_part_kind(c.parts, kind) else { continue }
+                    let .Some(body) = lookup_object_field(part, "value") else { continue }
+                    index.positions.insert(id.clone(), PartPosition {
+                        part_id: id.clone(), kind: kind.clone(), container: path.clone(), index: i,
+                    })
+                    let child: Map<str, str> = Map.new()
+                    let root = pointer_push("/parts", id)
+                    child.insert("$root/kind", std.json.encode(kind))
+                    index_record(mut index, c.parts[k].fields, body, "$root/value", mut child)
+                    index.fields.insert(id.clone(), child)
+                }
+            },
+            _ => leaves.insert(path, canonical_json_str(v)),
+        }
+    }
+}
+
+pub struct VisibleSnapshot {
+    pub id: str,
+    pub version: i64,
+    pub title: str,
+    pub slug: str,
+    pub content: str,
+}
+
+priv fn diff_index(registry: Registry, type_key: str, snapshot: VisibleSnapshot) -> DiffIndex fails { ValidationError } {
+    let .Some(schema) = registry.get(type_key, snapshot.version) else {
+        fail single_error("unknown_schema", "", "revision schema unavailable")
+    }
+    let index = DiffIndex { positions: Map.new(), fields: Map.new() }
+    let leaves: Map<str, str> = Map.new()
+    leaves.insert("/title", std.json.encode(snapshot.title))
+    leaves.insert("/slug", std.json.encode(snapshot.slug))
+    index_record(mut index, schema.fields, parse_json_strict(snapshot.content)?, "/content", mut leaves)
+    index.fields.insert("", leaves)
+    index
+}
+
+priv fn write_field_change(mut w: std.json.Writer, id: str, path: str, values: (str, str)) fails { std.json.Bad } {
+    let (old, next) = values
+    w.begin_object()
+    if !id.is_empty() { w.field_str("part_id", id) }
+    w.field_str("path", path)
+    w.field_raw("before", old)?
+    w.field_raw("after", next)?
+    w.end_object()
+}
+
+/// Compare only permission-filtered snapshots. Parts present on just one side
+/// have a structural event, never a second set of per-field modifications.
+pub fn compare_revisions(registry: Registry, type_key: str, before: VisibleSnapshot, after: VisibleSnapshot)
+    -> str fails { ValidationError, std.json.Bad } {
+    let a = diff_index(registry, type_key, before)?
+    let b = diff_index(registry, type_key, after)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("from", before.id)
+    w.field_str("to", after.id)
+    w.key("added")
+    w.begin_array()
+    for id in b.positions.keys_view() {
+        if a.positions.contains(id) { continue }
+        if b.positions.get_view(id) is .Some(pos) { w.raw(std.json.encode(pos))? }
+    }
+    w.end_array()
+    w.key("removed")
+    w.begin_array()
+    for id in a.positions.keys_view() {
+        if b.positions.contains(id) { continue }
+        if a.positions.get_view(id) is .Some(pos) { w.raw(std.json.encode(pos))? }
+    }
+    w.end_array()
+    w.key("moved")
+    w.begin_array()
+    for id in a.positions.keys_view() {
+        let .Some(old) = a.positions.get_view(id) else { continue }
+        let .Some(next) = b.positions.get_view(id) else { continue }
+        if old.container == next.container && old.index == next.index { continue }
+        w.begin_object()
+        w.field_str("part_id", id)
+        w.field_str("old_container", old.container)
+        w.field_u64("old_index", old.index)
+        w.field_str("new_container", next.container)
+        w.field_u64("new_index", next.index)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("modified")
+    w.begin_array()
+    for id in a.fields.keys_view() {
+        let .Some(old) = a.fields.get_view(id) else { continue }
+        let .Some(next) = b.fields.get_view(id) else { continue }
+        for path in old.keys_view() {
+            let .Some(left) = old.lookup(path) else { continue }
+            let right = next.lookup(path) ?? "null"
+            if left != right { write_field_change(mut w, id, path, (left, right))? }
+        }
+        for path in next.keys_view() {
+            if old.contains(path) { continue }
+            let .Some(right) = next.lookup(path) else { continue }
+            write_field_change(mut w, id, path, ("null", right))?
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
