@@ -1,0 +1,124 @@
+namespace sanguine.entries
+
+pub const DELIVERY_MAX_DEPTH: u64 = 3
+priv const DELIVERY_MAX_TARGETS: u64 = 50
+priv const DELIVERY_MAX_BYTES: u64 = 1048576
+
+@derive(Copy, Eq, Show)
+pub enum DeliveryLimit { Targets, Bytes }
+
+/// Walk only eligible parent edges. UNION terminates corrupt loops and only
+/// chains reaching the Space root can join to their published revision.
+/// One bound JSON array avoids a host parameter per reference.
+priv fn public_batch(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, ids: Vec<str>, mut visible: Set<str>, retain: bool) -> Map<str, ResolvedEntry>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let result: Map<str, ResolvedEntry> = Map.new()
+    if ids.is_empty() { return result }
+    db.each_row("""
+        WITH RECURSIVE chain(target,id,parent_id) AS (
+            SELECT e.id,e.id,e.parent_id
+            FROM json_each(?2) j JOIN entries e ON e.space_id=?1 AND e.id=j.value
+            WHERE e.archived_at IS NULL AND e.restricted=0 AND e.published_id IS NOT NULL
+            UNION
+            SELECT c.target,p.id,p.parent_id FROM chain c
+            JOIN entries p ON p.space_id=?1 AND p.id=c.parent_id
+            WHERE p.archived_at IS NULL AND p.restricted=0
+              AND (p.published_id IS NOT NULL OR p.parent_id IS NULL)
+        )
+        SELECT e.id,e.locale,e.type_key,e.published_path,e.published_ms,
+               r.id,r.slug,r.title,r.schema_version,r.content
+        FROM chain c JOIN spaces s ON s.id=?1 AND s.root_id=c.id AND c.parent_id IS NULL
+        JOIN entries e ON e.space_id=?1 AND e.id=c.target
+        JOIN revisions r ON r.space_id=?1 AND r.entry_id=e.id AND r.id=e.published_id AND r.type_key=e.type_key
+        WHERE e.published_ms IS NOT NULL
+        """, [.Text(space.clone()), .Text(std.json.encode(ids))]) { move row =>
+        let id = text(row[0])?
+        if !sanguine.schema.valid_entry_id(id) { return }
+        let kind = text(row[2])?
+        let version = integer(row[8])?
+        let .Some(schema) = registry.get(kind, version) else { return }
+        let path = optional(row[3])?
+        if schema.routable() && path.is_none() { return }
+        let raw = text(row[9])?
+        schema.validate_persisted_json(raw) catch { sanguine.schema.ValidationError { .. } => return }
+        let _ = visible.insert(id.clone())
+        if retain {
+            result.insert(id.clone(), ResolvedEntry {
+                space_id: space.clone(), entry_id: id, locale: text(row[1])?, type_key: kind,
+                published_path: if schema.reusable { .None } else { path },
+                published_at_ms: .Some(integer(row[4])?), revision_id: text(row[5])?,
+                slug: text(row[6])?, title: text(row[7])?, schema_version: version,
+                reusable: schema.reusable, content: schema.redact_non_public_json(raw)?,
+            })
+        }
+    }?
+    result
+}
+
+/// Always look one hop beyond the requested depth for redaction. Stream and
+/// discard that hop, and any frontier too wide to retain before redaction.
+priv fn redact_level(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, mut level: Vec<ResolvedEntry>, visited: Set<str>, expand: bool) -> Map<str, ResolvedEntry>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let ids: Vec<str> = []
+    let seen = visited.clone()
+    for item in level {
+        for ref in registry.extract_references(item.type_key, item.schema_version, item.content)? {
+            if seen.insert(ref.target_entry_id.clone()) { ids.push(ref.target_entry_id.clone()) }
+        }
+    }
+    let visible = visited.clone()
+    let candidates = public_batch(mut db, registry, space, ids, mut visible, expand && ids.len() <= DELIVERY_MAX_TARGETS)?
+    for item in mut level {
+        let .Some(schema) = registry.get(item.type_key, item.schema_version) else { fail .InvalidValue }
+        item.content = schema.redact_references(item.content, visible)?
+    }
+    candidates
+}
+
+priv fn expand_public(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, mut roots: Vec<ResolvedEntry>, depth: u64) -> Vec<ResolvedEntry>
+    needs { sanguine.storage.SQLite } fails { Error, DeliveryLimit, sanguine.storage.Error, sanguine.schema.ValidationError } {
+    if depth > DELIVERY_MAX_DEPTH { fail .InvalidQuery }
+    let start_queries = db.query_count()
+    let visited: Set<str> = Set.new()
+    for item in roots { let _ = visited.insert(item.entry_id.clone()) }
+    let max_visited = visited.len() + DELIVERY_MAX_TARGETS
+    let level = std.mem.take(mut roots)
+    let included: Vec<ResolvedEntry> = []
+    let bytes: u64 = 0
+    for hop in 0..=depth {
+        let candidates = redact_level(mut db, registry, space, mut level, visited, hop < depth)?
+        let next: Vec<str> = []
+        for item in level {
+            bytes += item.content.len()
+            if bytes > DELIVERY_MAX_BYTES { fail .Bytes }
+            if hop == depth { continue }
+            // Redaction can remove a whole Part, including other visible links.
+            for ref in registry.extract_references(item.type_key, item.schema_version, item.content)? {
+                if visited.insert(ref.target_entry_id.clone()) {
+                    if visited.len() > max_visited { fail .Targets }
+                    next.push(ref.target_entry_id.clone())
+                }
+            }
+        }
+        if hop == 0 {
+            roots = std.mem.take(mut level)
+        } else {
+            for item in level { included.push(item.clone()) }
+        }
+        if next.is_empty() { break }
+        if candidates.len() == 0 {
+            let visible: Set<str> = Set.new()
+            candidates = public_batch(mut db, registry, space, next, mut visible, true)?
+        }
+        level = []
+        for id in next {
+            let .Some(item) = candidates.remove(id) else { fail .InvalidValue }
+            level.push(item)
+        }
+    }
+    if db.query_count() - start_queries > 2 * depth + 1 { fail .InvalidValue }
+    included
+}

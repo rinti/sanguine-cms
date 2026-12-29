@@ -94,9 +94,9 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | Tool | OpenAPI `operationId` | HTTP Route | Read-only | Destructive | Idempotent | Summary |
 | --- | --- | --- | --- | --- | --- | --- |
 | `sanguine_health` | `health` | `GET /v1/health` | `true` | `false` | `true` | Process liveness check (no credential required). |
-| `sanguine_list_published_entries` | `listPublishedEntries` | `GET /v1/delivery/entries` | `true` | `false` | `true` | Browse [published Entries](delivery.md#browse-published-entries) by type and parent, newest first. |
-| `sanguine_resolve_published_entry` | `resolvePublishedEntry` | `GET /v1/delivery/resolve` | `true` | `false` | `true` | Resolve a [published path](delivery.md#resolve-a-path) in the Space root locale. |
-| `sanguine_get_published_entry` | `getPublishedEntry` | `GET /v1/delivery/entries/{id}` | `true` | `false` | `true` | Supply only `id` to read [published JSON](delivery.md). Hidden and missing Entries return the same `404 not_found`. |
+| `sanguine_list_published_entries` | `listPublishedEntries` | `GET /v1/delivery/entries` | `true` | `false` | `true` | Browse [published Entries](delivery.md#browse-published-entries) by type and parent, newest first, with optional `expand` (0–3). |
+| `sanguine_resolve_published_entry` | `resolvePublishedEntry` | `GET /v1/delivery/resolve` | `true` | `false` | `true` | Resolve a [published path](delivery.md#resolve-a-path) in the Space root locale, with optional `expand` (0–3). |
+| `sanguine_get_published_entry` | `getPublishedEntry` | `GET /v1/delivery/entries/{id}` | `true` | `false` | `true` | Read [published JSON](delivery.md) by `id` with optional `expand` (0–3). Hidden and missing Entries return `404 not_found`. |
 | `sanguine_current_identity` | `currentIdentity` | `GET /v1/manage/me` | `true` | `false` | `true` | Read principal, Space, credential ID, scope and expiry. |
 | `sanguine_current_spaces` | `currentSpaces` | `GET /v1/manage/spaces` | `true` | `false` | `true` | List Space IDs bound to the `manage` credential. |
 | `sanguine_policy_directory` | `policyDirectory` | `POST /v1/manage/policy/directory` | `true` | `false` | `true` | Read policy `version` and paginated `principals`, `groups`, `members` and `grants` for a `scope` (`limit` 1–100, `offset` >= 0). |
@@ -156,7 +156,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
 
-### Browse and resolve published Entries
+### Browse, resolve and expand published Entries
 
 Use `SANGUINE_DELIVERY_TOKEN` for all three delivery tools. Call
 `sanguine_list_published_entries` with `{"type":"index","limit":2}`.
@@ -170,8 +170,18 @@ Pass an unencoded path to `sanguine_resolve_published_entry`. For example,
 `{"path":"guide//map/"}` looks up `/guide/map`. The result matches
 `sanguine_get_published_entry` for the published ID. A hidden or missing
 reservation returns `404 not_found`. Dot segments and control characters
-return `400 bad_request`. Unknown tool arguments fail locally with
-`invalid_arguments`.
+return `400 bad_request`.
+
+All three delivery tools accept optional integer `expand` from `0` to `3`
+(default `0`). Invisible references are redacted at every depth, including
+`expand: 0`. Values `1`–`3` add a deduplicated `included` map of up to 50
+additional visible targets (shared across the page on list calls) within
+the 1 MiB response cap, stopping cycles cleanly. Out-of-range `expand`
+values fail locally with `invalid_arguments` on tools (or `400 bad_request`
+on resource URIs). Exceeding target or byte caps returns `413` with
+`expansion_limit` (path `/expand`) or `response_too_large`. Unknown tool
+arguments fail locally with `invalid_arguments`. See
+[reference expansion](delivery.md#expand-references) for fixtures and limits.
 
 ### Read scoped audit history
 
@@ -295,9 +305,9 @@ Entry IDs and revision IDs. Delivery templates and tools use only
 `SANGUINE_DELIVERY_TOKEN`. If it is unset, they report `missing_credential`.
 The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 
-- `sanguine://delivery/entries{?type,parent_id,limit,cursor}` accepts the same filters and cursor as the list tool.
-- `sanguine://delivery/resolve{?path}` accepts a query-encoded path such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap`.
-- `sanguine://delivery/entries/{id}` returns the [public projection](delivery-example.json) in the service's Space.
+- `sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}` accepts the same filters, expansion depth and cursor as the list tool.
+- `sanguine://delivery/resolve{?path,expand}` accepts a query-encoded path and optional `expand` (0–3), such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap&expand=1`.
+- `sanguine://delivery/entries/{id}{?expand}` returns the [public projection](delivery-example.json) in the service's Space, with optional `expand` (0–3).
 - `sanguine://entries/{id}/reviews` returns the current draft review gate.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.
 - `sanguine://entries/{id}/schedules` returns the first 50 schedules by run time. Page with `sanguine_list_entry_schedules`.

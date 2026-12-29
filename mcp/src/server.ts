@@ -474,9 +474,9 @@ export class McpServer {
       return this.#readApiResource(id, uri, `/v1/delivery/${browse[1]}${browse[2] ?? ""}`, "delivery");
     }
     // Match only the advertised templates, excluding dot segments and encoded separators.
-    const published = /^sanguine:\/\/delivery\/entries\/([A-Za-z0-9_-]{1,128})$/.exec(uri);
+    const published = /^sanguine:\/\/delivery\/entries\/([A-Za-z0-9_-]{1,128})(\?[^#\s]*)?$/.exec(uri);
     if (published) {
-      return this.#readApiResource(id, uri, `/v1/delivery/entries/${published[1]}`, "delivery");
+      return this.#readApiResource(id, uri, `/v1/delivery/entries/${published[1]}${published[2] ?? ""}`, "delivery");
     }
     const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions|reviews)$/.exec(uri);
     if (entryResource) {

@@ -2,7 +2,7 @@ namespace sanguine.entries
 
 priv fn delivery_missing(mut db: sanguine.storage.Connection, reg: sanguine.schema.Registry, key: Key) -> bool
     needs { sanguine.storage.SQLite }
-    fails { Error, sanguine.storage.Error, sanguine.schema.ValidationError, std.json.Bad } {
+    fails { Error, DeliveryLimit, sanguine.storage.Error, sanguine.schema.ValidationError, std.json.Bad } {
     let _ = published_json(mut db, reg, key) catch { Error.Missing => return true, _ => ? }
     false
 }
@@ -144,5 +144,56 @@ test "delivery path lookup changes only when the new revision is published" {
             }
         }
         assert resolve_published(mut db, reg, space, "/new")?.contains(next.draft_revision_id)
+    }
+}
+
+test "delivery batches fifty reusable targets across a page and enforces a shared limit" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let parts: Vec<str> = []
+        let ids: Vec<str> = []
+        for i in 0..51 {
+            let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+                type_key: "callout", slug: "note-$i", title: "Note",
+                content: r#"{"tone":"info","heading":"Map","body":"Visit"}"#,
+            })?
+            let _ = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?
+            let id = item.id
+            parts.push("{\"id\":\"part$i\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"$id\"}}")
+            ids.push(id.clone())
+        }
+        let secret = std.sys.Random.bytes(32)?
+        let query = PublishedQuery { filters: PublishedFilters { type_key: "reusable_article" }, expand: 2 }
+        for i in 0..3 {
+            let body = if i == 2 { parts[50].clone() } else { std.text.join(parts.slice(0, 50), ",") }
+            let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+                type_key: "reusable_article", slug: "hub-$i", title: "Hub",
+                content: "{\"title\":\"Hub\",\"body\":[$body]}",
+            })?
+            let _ = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?
+            if i == 2 {
+                assert (try {
+                    let _ = browse_published(mut db, reg, space, query, secret)?
+                    false
+                } catch { DeliveryLimit.Targets => true, _ => ? })
+                break
+            }
+            let key = Key { space_id: space.clone(), id: item.id.clone() }
+            let start = db.query_count()
+            let detail = published_json(mut db, reg, key, 0)?
+            assert db.query_count() - start == 2
+            assert !detail.contains("\"included\"")
+            let before = db.query_count()
+            let page = db.snapshot { mut tx => browse_published(mut tx, reg, space, query, secret)? }?
+            // One page scan, one root batch, one shared target batch.
+            assert db.query_count() - before == 3
+            for j in 0..50 {
+                let id = ids[j]
+                assert page.split("\"$id\":{").len() == 2
+            }
+        }
     }
 }

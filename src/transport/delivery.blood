@@ -8,12 +8,26 @@ priv fn delivery_route(route: u32) -> bool {
     route == DELIVERY_ENTRY || route == DELIVERY_LIST || route == DELIVERY_RESOLVE
 }
 
-priv fn published_query(raw: [u8]) -> sanguine.entries.PublishedQuery fails { Fault } {
+priv fn published_request(route: u32, raw: [u8]) -> (sanguine.entries.PublishedQuery, str) fails { Fault } {
     let query = sanguine.entries.PublishedQuery {}
+    let path = ""
     let seen: Set<str> = Set.new()
     for pair in parse_query_str(raw)? {
         let (key, value) = pair
         if value.is_empty() || !seen.insert(key.clone()) { fail .BadRequest }
+        if key == "expand" {
+            for c in value.chars() {
+                if c < 48 || c > 57 { fail .BadRequest }
+            }
+            query.expand = std.num.parse_u64(value) catch { _ => fail .BadRequest }
+            if query.expand > sanguine.entries.DELIVERY_MAX_DEPTH { fail .BadRequest }
+            continue
+        }
+        if route == DELIVERY_RESOLVE && key == "path" {
+            path = published_path(value)?
+            continue
+        }
+        if route != DELIVERY_LIST { fail .BadRequest }
         match key {
             "type" => {
                 if !sanguine.schema.valid_key(value) { fail .BadRequest }
@@ -32,14 +46,12 @@ priv fn published_query(raw: [u8]) -> sanguine.entries.PublishedQuery fails { Fa
             _ => fail .BadRequest,
         }
     }
-    query
+    if route == DELIVERY_RESOLVE && path.is_empty() { fail .BadRequest }
+    (query, path)
 }
 
-priv fn published_path(raw: [u8]) -> str fails { Fault } {
-    let pairs = parse_query_str(raw)?
-    if pairs.len() != 1 { fail .BadRequest }
-    let (key, value) = pairs[0]
-    if key != "path" || value.is_empty() || value.len() > 2048 { fail .BadRequest }
+priv fn published_path(value: str) -> str fails { Fault } {
+    if value.len() > 2048 { fail .BadRequest }
     for c in value.chars() {
         if c < 32 || (c >= 127 && c <= 159) { fail .BadRequest }
     }
@@ -66,24 +78,24 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
     let body = try {
         db.snapshot { mut tx =>
             if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+            let (query, canonical) = published_request(req.route_id, req.query())?
             match req.route_id {
                 DELIVERY_LIST => {
-                    let query = published_query(req.query())?
                     sanguine.entries.browse_published(mut tx, registry, actor.space_id, query, cursor_key)?
                 },
                 DELIVERY_RESOLVE => {
-                    let canonical = published_path(req.query())?
-                    sanguine.entries.resolve_published(mut tx, registry, actor.space_id, canonical)?
+                    sanguine.entries.resolve_published(mut tx, registry, actor.space_id, canonical, query.expand)?
                 },
                 _ => {
-                    if !req.query().is_empty() { fail Fault.BadRequest }
                     let .Some(id) = req.param(0) else { fail Fault.NotFound }
                     let key = sanguine.entries.Key { space_id: actor.space_id.clone(), id: id.clone() }
-                    sanguine.entries.published_json(mut tx, registry, key)?
+                    sanguine.entries.published_json(mut tx, registry, key, query.expand)?
                 },
             }
         }?
     } catch {
+        sanguine.entries.DeliveryLimit.Targets => return problem_detail(413, "expansion_limit", "/expand"),
+        sanguine.entries.DeliveryLimit.Bytes => return problem_detail(413, "response_too_large"),
         Fault.Unauthorized => fail .Unauthorized,
         Fault.BadRequest | sanguine.entries.Error.InvalidQuery => fail .BadRequest,
         Fault.NotFound | sanguine.entries.Error.Missing => fail .NotFound,

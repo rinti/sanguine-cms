@@ -7,13 +7,14 @@
       "parameters": [
         {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
         {"in": "query", "name": "parent_id", "description": "Direct children only", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+        {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets across the page.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}},
         {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}},
         {"in": "query", "name": "cursor", "description": "Opaque next_cursor from the same running service, Space, type and parent filters", "schema": {"type": "string", "minLength": 1, "maxLength": 512}}
       ],
       "get": {
         "operationId": "listPublishedEntries",
         "summary": "Browse visible published Entries in the delivery Space",
-        "description": "Order by published_at_ms descending then id ascending. Apply detail visibility before paging. No body. Unknown, repeated or invalid arguments and invalid or mismatched cursors return 400.",
+        "description": "Order by published_at_ms descending then id ascending. Apply detail visibility and reference redaction before paging. Optional expand (0 to 3) adds an included map of up to 50 additional visible targets across the page within the 1,048,576-byte response cap. No body. Unknown, repeated or invalid arguments and invalid or mismatched cursors return 400.",
         "security": [{"deliveryBearer": []}],
         "responses": {
           "200": {
@@ -25,6 +26,7 @@
           "401": {"$ref": "#/components/responses/Error"},
           "403": {"$ref": "#/components/responses/Error"},
           "405": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/DeliveryLimit"},
           "429": {"$ref": "#/components/responses/Error"},
           "500": {"$ref": "#/components/responses/Error"},
           "default": {"$ref": "#/components/responses/Error"}
@@ -39,18 +41,19 @@
     },
     "/v1/delivery/resolve": {
       "parameters": [
-        {"in": "query", "name": "path", "required": true, "example": "guide//", "description": "Decoded and normalized paths each allow 1 to 2048 UTF-8 bytes. Add a leading slash, collapse repeated slashes and remove trailing slashes except at root. For example, guide// resolves to /guide. Reject dot segments, controls, surrounding segment whitespace, backslash, percent, question mark and hash.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}}
+        {"in": "query", "name": "path", "required": true, "example": "guide//", "description": "Decoded and normalized paths each allow 1 to 2048 UTF-8 bytes. Add a leading slash, collapse repeated slashes and remove trailing slashes except at root. For example, guide// resolves to /guide. Reject dot segments, controls, surrounding segment whitespace, backslash, percent, question mark and hash.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}},
+        {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}}
       ],
       "get": {
         "operationId": "resolvePublishedEntry",
         "summary": "Read the visible published reservation for a canonical path",
-        "description": "Use the delivery Space root locale without fallback. Apply detail visibility in the same snapshot. No body. Invalid, repeated or unknown query parameters return 400.",
+        "description": "Use the delivery Space root locale without fallback. Apply detail visibility, reference redaction and optional expand (0 to 3, up to 50 targets and 1,048,576 bytes) in the same snapshot. No body. Invalid, repeated or unknown query parameters return 400.",
         "security": [{"deliveryBearer": []}],
         "responses": {
           "200": {
-            "description": "Published JSON with public fields only",
+            "description": "Published JSON with public fields only and optional included map when expand > 0",
             "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntry"}, "example": {"id": "article", "space_id": "site", "type": "index", "schema_version": 1, "slug": "guide", "path": "/guide", "title": "Field guide", "published_at_ms": 1000, "revision_id": "first", "content": {}}}}
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryResponse"}, "example": {"id": "article", "space_id": "site", "type": "index", "schema_version": 1, "slug": "guide", "path": "/guide", "title": "Field guide", "published_at_ms": 1000, "revision_id": "first", "content": {}}}}
           },
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
@@ -61,6 +64,7 @@
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}, "example": {"error": {"code": "not_found", "path": ""}}}}
           },
           "405": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/DeliveryLimit"},
           "429": {"$ref": "#/components/responses/Error"},
           "500": {"$ref": "#/components/responses/Error"},
           "default": {"$ref": "#/components/responses/Error"}
@@ -75,18 +79,19 @@
     },
     "/v1/delivery/entries/{id}": {
       "parameters": [
-        {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+        {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}}
       ],
       "get": {
         "operationId": "getPublishedEntry",
         "summary": "Read the current public revision in the delivery service's Space",
-        "description": "Accepts no body or query parameters. Checks the published pointer, ancestor visibility and field policy in one snapshot. Management credentials cannot access this operation.",
+        "description": "Accepts no body and only the optional expand query parameter (0 to 3, default 0). Checks the published pointer, ancestor visibility, field policy, reference redaction and optional expansion (up to 50 targets and 1,048,576 bytes) in one snapshot. Management credentials cannot access this operation.",
         "security": [{"deliveryBearer": []}],
         "responses": {
           "200": {
-            "description": "Published JSON with public fields only",
+            "description": "Published JSON with public fields only and optional included map when expand > 0",
             "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntry"}}}
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryResponse"}}}
           },
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
@@ -97,6 +102,7 @@
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}, "example": {"error": {"code": "not_found", "path": ""}}}}
           },
           "405": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/DeliveryLimit"},
           "429": {"$ref": "#/components/responses/Error"},
           "500": {"$ref": "#/components/responses/Error"},
           "default": {"$ref": "#/components/responses/Error"}
@@ -1827,16 +1833,51 @@
             "example": {"error": {"code": "invalid_utf8", "path": ""}}
           }
         }
+      },
+      "DeliveryLimit": {
+        "description": "Expansion target limit (expansion_limit at /expand) or 1,048,576-byte serialized response limit (response_too_large) exceeded",
+        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+        "content": {
+          "application/json": {
+            "schema": {"$ref": "#/components/schemas/Failure"},
+            "example": {"error": {"code": "expansion_limit", "path": "/expand"}}
+          }
+        }
       }
     },
     "schemas": {
+      "PublicIncludedMap": {
+        "type": "object",
+        "description": "Deduplicated map of visible expanded target Entries keyed by Entry ID. Included when expand > 0; omits roots already in the primary payload.",
+        "maxProperties": 50,
+        "additionalProperties": {"$ref": "#/components/schemas/PublicEntry"}
+      },
       "PublicEntryPage": {
         "type": "object",
         "additionalProperties": false,
         "required": ["items", "next_cursor"],
         "properties": {
           "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/PublicEntry"}},
-          "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512, "description": "Null when no more visible results exist in this snapshot"}
+          "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512, "description": "Null when no more visible results exist in this snapshot"},
+          "included": {"$ref": "#/components/schemas/PublicIncludedMap"}
+        }
+      },
+      "PublicEntryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "type": {"type": "string", "description": "Registered content type key"},
+          "schema_version": {"type": "integer", "minimum": 1},
+          "slug": {"type": "string"},
+          "path": {"type": ["string", "null"], "description": "Reserved public path, null for reusable Entries"},
+          "title": {"type": "string"},
+          "published_at_ms": {"type": "integer", "format": "int64", "description": "UTC Unix milliseconds of this publication"},
+          "revision_id": {"type": "string"},
+          "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references"},
+          "included": {"$ref": "#/components/schemas/PublicIncludedMap"}
         }
       },
       "PublicEntry": {

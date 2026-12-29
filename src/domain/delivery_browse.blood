@@ -8,6 +8,7 @@ pub struct PublishedFilters {
 
 pub struct PublishedQuery {
     pub filters: PublishedFilters = PublishedFilters {},
+    pub expand: u64 = 0,
     pub limit: u64 = 20,
     pub cursor: Option<str> = .None,
 }
@@ -51,19 +52,15 @@ priv fn published_boundary(secret: [u8], space: str, filters: PublishedFilters, 
 pub fn browse_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     space: str, query: PublishedQuery, secret: [u8]) -> str
     needs { sanguine.storage.SQLite, sanguine.identity.Digest }
-    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
+    fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
     if query.limit < 1 || query.limit > 100 { fail .InvalidQuery }
     let scan = PublishedBoundary { time: std.i64.MAX, id: "" }
     if query.cursor is .Some(token) {
         scan = published_boundary(secret, space, query.filters, token)?
     }
     let last = scan.clone()
-    let count: u64 = 0
+    let items: Vec<ResolvedEntry> = []
     let next_cursor: Option<str> = .None
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.key("items")
-    w.begin_array()
     loop {
         let rows = db.query("""
             SELECT published_ms,id FROM entries
@@ -75,36 +72,40 @@ pub fn browse_published(mut db: sanguine.storage.Connection, registry: sanguine.
             .Text(space.clone()), .Text(query.filters.type_key.clone()), .Text(query.filters.parent_id.clone()),
             .Integer(scan.time), .Text(scan.id.clone()),
         ])?
+        let ids: Vec<str> = []
+        for row in rows { ids.push(text(row[1])?) }
+        let visible: Set<str> = Set.new()
+        let batch = public_batch(mut db, registry, space, ids, mut visible, true)?
         for row in rows {
             scan = PublishedBoundary { time: integer(row[0])?, id: text(row[1])? }
-            let key = Key { space_id: space.clone(), id: scan.id.clone() }
-            let item = read_published(mut db, registry, key) catch {
-                Error.Missing => continue,
-                _ => ?,
-            }
-            if count == query.limit {
+            let .Some(item) = batch.remove(scan.id) else { continue }
+            if items.len() == query.limit {
                 next_cursor = .Some(published_cursor(secret, space, query.filters, last)?)
                 break
             }
-            write_public(item, mut w)?
+            items.push(item)
             last = scan.clone()
-            count += 1
         }
         if rows.len() < 101 || next_cursor.is_some() { break }
     }
+    let included = expand_public(mut db, registry, space, mut items, query.expand)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    for item in items { write_public(item, mut w)? }
     w.end_array()
     w.field("next_cursor", next_cursor)
-    w.end_object()
-    w.finish()
+    finish_delivery(move w, query.expand, included)?
 }
 
 /// Reservations are unique per Space and locale. Use the root locale with
 /// no fallback, and check the same public projection as the detail route.
 pub fn resolve_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    space: str, path: str) -> str needs { sanguine.storage.SQLite }
-    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
+    space: str, path: str, depth: u64 = 0) -> str needs { sanguine.storage.SQLite }
+    fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
     let root_key = root(mut db, space)?
     let container = read(mut db, root_key)?
     let .Some(owner) = reservation(mut db, space, container.locale, path)? else { fail .Missing }
-    published_json(mut db, registry, owner.key)?
+    published_json(mut db, registry, owner.key, depth)?
 }

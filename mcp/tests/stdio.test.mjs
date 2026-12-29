@@ -1315,7 +1315,7 @@ test("delivery tool and resource use only the service token and return the publi
     id: e.id, expected_version: e.version, revision_id: e.draft_revision_id,
   });
   const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
-  assert.ok(templates.some((r) => r.uriTemplate === uri("{id}")));
+  assert.ok(templates.some((r) => r.uriTemplate === `${uri("{id}")}{?expand}`));
   await missing("absent");
   const atlas = await publish(await call("create_entry", {
     type_key: "article", title: "Atlas", slug: "atlas",
@@ -1451,4 +1451,119 @@ test("delivery browse and resolve share the public projection and validate conti
   await publish(edit);
   await call(resolve, { path: old.path }, "not_found");
   assert.deepEqual(await call(resolve, { path: "atlas" }), await call("get_published_entry", { id: live.id }));
+});
+
+test("delivery expansion deduplicates targets, stops cycles, redacts hidden IDs and enforces limits", async (t) => {
+  const srv = await setupServer(t);
+  const service = srv.manage("provision", "--kind", "service", "--name", "Expander");
+  const client = new StdioMcpClient({
+    ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: srv.issue(srv.owner).token,
+    SANGUINE_DELIVERY_TOKEN: srv.issue(service, "delivery").token,
+  }, srv.secrets);
+  t.after(() => client.close());
+  await client.initialize();
+  const call = async (name, args, expectedError, expectedStatus) => {
+    const { isError, payload } = await client.callTool(`sanguine_${name}`, args);
+    assert.equal(isError, !!expectedError, JSON.stringify(payload.error));
+    if (expectedError) {
+      assert.equal(payload.error.code, expectedError);
+      if (expectedStatus !== undefined) assert.equal(payload.error.status, expectedStatus);
+    }
+    return payload;
+  };
+  const resource = async (suffix) => {
+    const reply = await client.request("resources/read", { uri: `sanguine://delivery/${suffix}` });
+    assert.equal(reply.error, undefined, JSON.stringify(reply.error));
+    return JSON.parse(reply.result.contents[0].text);
+  };
+  const publish = (e) => call("publish_entry", {
+    id: e.id, expected_version: e.version, revision_id: e.draft_revision_id,
+  });
+  const linked = (slug, fields = {}) => call("create_entry", {
+    type_key: "linked_article", title: slug, slug, content: { title: slug, ...fields },
+  }).then(publish);
+
+  const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
+  for (const tmpl of [
+    "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}",
+    "sanguine://delivery/resolve{?path,expand}",
+    "sanguine://delivery/entries/{id}{?expand}",
+  ]) {
+    assert.ok(templates.some((r) => r.uriTemplate === tmpl), tmpl);
+  }
+
+  const hidden = await call("create_entry", {
+    type_key: "article", title: "Hidden", slug: "hidden",
+    content: { title: "Hidden", category: "guide", reading_minutes: 3, featured: false, author: { name: "Staff" } },
+  }).then(publish);
+  const leaf = await call("create_entry", {
+    type_key: "article", title: "Leaf", slug: "leaf",
+    content: {
+      title: "Leaf", category: "guide", reading_minutes: 4, featured: false,
+      author: { name: "Staff", internal_email: "hidden@example.invalid" }, internal_notes: "secret",
+    },
+  }).then(publish);
+  let a = await linked("start");
+  const c = await linked("end", { featured: leaf.id, related: [hidden.id] });
+  const b = await linked("middle", { related: [a.id, c.id] });
+  const editedA = await call("save_entry_draft", {
+    id: a.id, expected_version: a.version,
+    content: { title: "start", featured: a.id, related: [b.id, hidden.id] },
+  });
+  a = await publish(editedA);
+
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(srv.dbPath);
+  t.after(() => db.close());
+  db.prepare("UPDATE entries SET restricted=1 WHERE space_id=? AND id=?").run(srv.space, hidden.id);
+
+  const base = await call("get_published_entry", { id: a.id });
+  assert.equal("included" in base, false);
+  assert.deepEqual(await call("get_published_entry", { id: a.id, expand: 0 }), base);
+  assert.ok(!JSON.stringify(base).includes(hidden.id));
+
+  const pubB = await call("get_published_entry", { id: b.id });
+  const pubC = await call("get_published_entry", { id: c.id });
+  const pubLeaf = await call("get_published_entry", { id: leaf.id });
+  const depth2 = await call("get_published_entry", { id: a.id, expand: 2 });
+  assert.deepEqual(depth2, { ...base, included: { [b.id]: pubB, [c.id]: pubC } });
+  assert.ok(!JSON.stringify(depth2).includes(hidden.id));
+  assert.deepEqual(await resource(`entries/${a.id}?expand=2`), depth2);
+  assert.deepEqual(await call("resolve_published_entry", { path: "start", expand: 2 }), depth2);
+  assert.deepEqual(await resource("resolve?path=start&expand=2"), depth2);
+
+  const depth3 = await call("get_published_entry", { id: a.id, expand: 3 });
+  assert.deepEqual(depth3.included, { [b.id]: pubB, [c.id]: pubC, [leaf.id]: pubLeaf });
+  assert.ok(!JSON.stringify(depth3).includes("secret"));
+
+  const page = await call("list_published_entries", { type: "linked_article", expand: 3 });
+  assert.equal(page.items.length, 3);
+  assert.deepEqual(page.included, { [leaf.id]: pubLeaf });
+  assert.deepEqual(await resource("entries?type=linked_article&expand=3"), page);
+
+  for (const bad of [-1, 4, 1.5]) {
+    await call("get_published_entry", { id: a.id, expand: bad }, "invalid_arguments");
+    await call("resolve_published_entry", { path: "start", expand: bad }, "invalid_arguments");
+    await call("list_published_entries", { expand: bad }, "invalid_arguments");
+  }
+  const badRes = await client.request("resources/read", { uri: `sanguine://delivery/entries/${a.id}?expand=4` });
+  assert.equal(badRes.error.data.error.status, 400);
+  assert.equal(badRes.error.data.error.code, "bad_request");
+
+  const tips = [];
+  for (let i = 0; i < 51; i += 1) {
+    tips.push((await call("create_entry", {
+      type_key: "callout", title: `Tip ${i}`, slug: `tip-${i}`,
+      content: { tone: "info", heading: "Note", body: "Hello" },
+    }).then(publish)).id);
+  }
+  const heavy = await call("create_entry", {
+    type_key: "reusable_article", title: "Heavy", slug: "heavy",
+    content: {
+      title: "Heavy", featured_callout: tips[50],
+      body: tips.slice(0, 50).map((target_id, i) => ({ id: `p${i}`, kind: "reusable_ref", value: { target_id } })),
+    },
+  }).then(publish);
+  const over = await call("get_published_entry", { id: heavy.id, expand: 1 }, "expansion_limit", 413);
+  assert.equal(over.error.path, "/expand");
 });

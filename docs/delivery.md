@@ -6,9 +6,9 @@ and returns the same status and headers without a body.
 
 | Route | Result |
 | --- | --- |
-| `/v1/delivery/entries/{id}` | One published Entry by ID. No query parameters. |
-| [`/v1/delivery/entries`](#browse-published-entries) | A page of published Entries. |
-| [`/v1/delivery/resolve?path=/guide`](#resolve-a-path) | One published Entry by path. |
+| `/v1/delivery/entries/{id}` | One published Entry by ID. Optional `expand` (`0`–`3`). |
+| [`/v1/delivery/entries`](#browse-published-entries) | A page of published Entries. Optional `type`, `parent_id`, `expand`, `limit`, `cursor`. |
+| [`/v1/delivery/resolve?path=/guide`](#resolve-a-path) | One published Entry by path. Optional `expand` (`0`–`3`). |
 
 The service returns JSON and leaves rendering to the client.
 
@@ -59,14 +59,117 @@ MCP tests substitute generated IDs and the actual publication time.
   rich-text link retains its inline children.
 
 The handler rechecks the credential inside a read-only SQLite snapshot.
-The [delivery module](../src/domain/delivery.blood) uses
-`sanguine.entries.read_published` and the public resolver in that same
-snapshot for the published pointer, revision, ancestors and references.
-Nested snapshot calls reuse the outer transaction. The Space root may
-remain unpublished as a container. Every other ancestor must be published.
-Restrictions and archival apply at every level, including the root.
-A request already reading its snapshot can finish after a concurrent
+The [delivery module](../src/domain/delivery.blood) and
+[link expander](../src/domain/delivery_links.blood) read the published
+pointer, revision, ancestors and batched reference visibility in that same
+snapshot. Nested snapshot calls reuse the outer transaction. The Space root
+may remain unpublished as a container. Every other ancestor must be
+published. Restrictions and archival apply at every level, including the
+root. A request already reading its snapshot can finish after a concurrent
 change. The next request sees the committed change.
+
+## Expand references
+
+All three delivery endpoints accept an optional `?expand=<depth>` query
+parameter (`0` to `3`, default `0`). Pass ASCII digits only. Negative,
+non-integer, repeated, or over-limit values return `400` with
+`{"error":{"code":"bad_request","path":""}}`.
+
+Reference redaction runs at every depth, including `expand=0`:
+
+- Every `entry_ref` field, reusable-Entry Part (`reusable_ref`), and
+  `rich_text` `entry_link` node pointing to an unpublished, withdrawn,
+  archived, restricted, cross-Space, or hidden-ancestor target loses its
+  target ID before serialization.
+- Optional `entry_ref` fields are omitted, `entry_ref` lists drop invisible
+  IDs, Parts whose required reference is invisible (including `reusable_ref`
+  and `ref_card`) are omitted along with any nested links inside them, and
+  invisible `rich_text` `entry_link` nodes retain only their inline children.
+- Visibility is checked one hop beyond the requested `expand` depth so links
+  inside the final expanded hop are redacted without over-fetching.
+
+When `expand > 0`, the handler walks public schema fields (`entry_ref`,
+nested Composition Parts, reusable-Entry Parts, and `rich_text`
+`entry_link` nodes) remaining after redaction, batching SQLite visibility
+and payload lookups one depth level at a time inside the same snapshot to
+avoid N+1 queries.
+
+The response adds a top-level `included` map (`{ "<entry_id>": <PublicEntry> }`):
+
+- At `expand=0` (or when omitted), `included` is omitted to keep the default
+  wire shape unchanged.
+- At `expand > 0`, `included` is always present (`{}` when no additional
+  visible targets are referenced).
+- Every value in `included` uses strictly the shared public projection.
+  Shared targets are deduplicated, roots already present in the primary
+  payload (`id` on detail/resolve or `items` on browse) are excluded from
+  `included`, and direct or indirect cycles (`A -> A`, `A -> B -> A`)
+  terminate cleanly.
+
+Hard limits apply to every delivery request:
+
+| Limit | Cap | Failure |
+| --- | --- | --- |
+| Expansion depth | `3` hops | `400` `{"error":{"code":"bad_request","path":""}}` |
+| Unique expanded targets | `50` additional Entries per request (shared across a browse page) | `413` `{"error":{"code":"expansion_limit","path":"/expand"}}` |
+| Serialized response size | `1,048,576` UTF-8 bytes (1 MiB, including envelope and map keys) | `413` `{"error":{"code":"response_too_large","path":""}}` |
+
+Default (`expand=0`) fixture for `GET /v1/delivery/entries/guide` (see
+[delivery-example.json](delivery-example.json) for a multi-level Composition
+fixture):
+
+```json
+{
+  "id": "guide",
+  "space_id": "site",
+  "type": "linked_article",
+  "schema_version": 2,
+  "slug": "guide",
+  "path": "/guide",
+  "title": "Field guide",
+  "published_at_ms": 1000,
+  "revision_id": "rev1",
+  "content": {
+    "title": "Field guide",
+    "featured": "atlas"
+  }
+}
+```
+
+Expanded (`expand=1`) fixture for `GET /v1/delivery/entries/guide?expand=1`
+when `atlas` is a visible published Entry in the same Space:
+
+```json
+{
+  "id": "guide",
+  "space_id": "site",
+  "type": "linked_article",
+  "schema_version": 2,
+  "slug": "guide",
+  "path": "/guide",
+  "title": "Field guide",
+  "published_at_ms": 1000,
+  "revision_id": "rev1",
+  "content": {
+    "title": "Field guide",
+    "featured": "atlas"
+  },
+  "included": {
+    "atlas": {
+      "id": "atlas",
+      "space_id": "site",
+      "type": "linked_article",
+      "schema_version": 2,
+      "slug": "atlas",
+      "path": "/atlas",
+      "title": "Atlas",
+      "published_at_ms": 900,
+      "revision_id": "rev0",
+      "content": {"title": "Atlas"}
+    }
+  }
+}
+```
 
 ## Browse published Entries
 
@@ -93,16 +196,19 @@ All parameters are optional and may appear once.
 | --- | --- |
 | `type` | Exact schema key, 1–64 lowercase ASCII letters, digits, underscores or hyphens. |
 | `parent_id` | Only direct children of this Entry. Accepts 1–128 printable ASCII characters without spaces. Omit to browse the whole Space. |
+| `expand` | Optional reference expansion depth from `0` to `3`. Defaults to `0`. |
 | `limit` | Page size from 1 to 100. Defaults to 20. |
 | `cursor` | Opaque continuation from the preceding response, up to 512 characters. |
 
 Sort by `published_at_ms` descending, then `id` ascending in binary order.
 Reusable Entries participate with `path: null`. A valid filter with no
-visible matches returns `{"items":[],"next_cursor":null}`. There is no
-total count. Hidden results never consume page slots or generate a cursor.
+visible matches returns `{"items":[],"next_cursor":null}` (or includes
+`"included":{}` when `expand > 0`). There is no total count. Hidden results
+never consume page slots or generate a cursor.
 
 Pass a non-null `next_cursor` back as `cursor` with the same Space, `type`
-and `parent_id`. You may change `limit`. Each page reads a fresh snapshot.
+and `parent_id`. You may change `limit` or `expand`. Each page reads a fresh
+snapshot.
 If the content changes, a new publication ahead of your cursor requires
 a new traversal. The cursor continues after the last returned sort key,
 even if that Entry has since been withdrawn.
@@ -151,6 +257,7 @@ persisted content or a routable Entry without a reserved path.
 | 401 | Missing, invalid, expired or revoked credential, or a disabled service |
 | 403 | Wrong scope, wrong principal kind or an Origin header |
 | 405 | Unsupported method on a delivery route |
+| 413 | Expansion target cap (`expansion_limit` at `/expand`) or 1 MiB response cap (`response_too_large`) exceeded |
 | 429 | Shared authentication failure budget exhausted |
 | 500 | Internal failure, including unavailable storage |
 
@@ -188,8 +295,15 @@ with local_server() as server:
     editor = auth(owner, "manage")
     editor["Content-Type"] = "application/json"
     reader = auth(service, "delivery")
+    atlas = server.request("POST", "/v1/manage/entries", json.dumps({
+        "type_key": "linked_article", "slug": "atlas", "title": "Atlas", "content": {"title": "Atlas"}
+    }).encode(), editor).json()
+    assert server.request("POST", f"/v1/manage/entries/{atlas['id']}/publish", json.dumps({
+        "expected_version": atlas["version"], "revision_id": atlas["draft_revision_id"]
+    }).encode(), editor).status == 200
     draft = server.request("POST", "/v1/manage/entries", json.dumps({
-        "type_key": "index", "slug": "guide", "title": "Field guide", "content": {}
+        "type_key": "linked_article", "slug": "guide", "title": "Field guide",
+        "content": {"title": "Field guide", "featured": atlas["id"]}
     }).encode(), editor).json()
     path = "/v1/delivery/entries/" + draft["id"]
     assert server.request("GET", path, headers=reader).status == 404
@@ -199,15 +313,19 @@ with local_server() as server:
     assert live.status == 200
     reply = server.request("GET", path, headers=reader)
     assert reply.status == 200 and reply.json()["revision_id"] == draft["draft_revision_id"]
+    assert "included" not in reply.json()
     assert server.request("HEAD", path, headers=reader).body == b""
-    page = server.request("GET", "/v1/delivery/entries?type=index&limit=1", headers=reader)
-    assert page.json() == {"items": [reply.json()], "next_cursor": None}
-    resolved = server.request("GET", "/v1/delivery/resolve?path=guide%2F%2F", headers=reader)
-    assert resolved.body == reply.body
-    print(json.dumps(page.json()))
+    expanded = server.request("GET", path + "?expand=1", headers=reader)
+    assert atlas["id"] in expanded.json()["included"]
+    page = server.request("GET", "/v1/delivery/entries?type=linked_article&limit=1&expand=1", headers=reader)
+    assert page.json()["items"] == [reply.json()] and page.json()["included"] == expanded.json()["included"]
+    resolved = server.request("GET", "/v1/delivery/resolve?path=guide%2F%2F&expand=1", headers=reader)
+    assert resolved.body == expanded.body
+    print(json.dumps(expanded.json()))
 PY
 ```
 
 Run `blood test`, `python3 -B tests/test_delivery.py`,
-`python3 -B tests/test_delivery_browse.py` and
+`python3 -B tests/test_delivery_browse.py`,
+`python3 -B tests/test_delivery_links.py` and
 `(cd mcp && npm test)` for the regression suite.

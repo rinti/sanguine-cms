@@ -5,16 +5,27 @@ namespace sanguine.entries
 pub fn read_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     key: Key) -> ResolvedEntry needs { sanguine.storage.SQLite }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
-    let doc = resolve(mut db, registry, key, ResolveOptions {
-        context: .Public, require_published_ancestors: true,
-    })?
-    doc.root
+    db.snapshot { mut tx =>
+        let roots = public_root(mut tx, registry, key)?
+        let visited: Set<str> = Set.new()
+        let _ = visited.insert(key.id.clone())
+        let _ = redact_level(mut tx, registry, key.space_id, mut roots, visited, false)?
+        roots[0].clone()
+    }?
+}
+
+priv fn public_root(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key) -> Vec<ResolvedEntry> needs { sanguine.storage.SQLite }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let visible: Set<str> = Set.new()
+    let batch = public_batch(mut db, registry, key.space_id, [key.id.clone()], mut visible, true)?
+    let .Some(item) = batch.remove(key.id) else { fail .Missing }
+    [item]
 }
 
 /// Write only the public wire fields. Callers can embed this object in a
 /// larger document without re-encoding content or serializing resolver state.
-priv fn write_public(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.json.Bad } {
-    w.begin_object()
+priv fn write_public_fields(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.json.Bad } {
     w.field_str("id", entry.entry_id)
     w.field_str("space_id", entry.space_id)
     w.field_str("type", entry.type_key)
@@ -31,16 +42,40 @@ priv fn write_public(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.j
     }
     w.field_str("revision_id", entry.revision_id)
     w.field_raw("content", entry.content)?
+}
+
+priv fn write_public(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.json.Bad } {
+    w.begin_object()
+    write_public_fields(entry, mut w)?
     w.end_object()
 }
 
-/// Keep the public serializer paired with the strict resolver. An authorized
-/// editorial preview can contain private fields and must never be serialized here.
+priv fn finish_delivery(move w: std.json.Writer, depth: u64, included: Vec<ResolvedEntry>) -> str
+    fails { std.json.Bad, DeliveryLimit } {
+    if depth > 0 {
+        w.key("included")
+        w.begin_object()
+        for item in included {
+            w.key(item.entry_id)
+            write_public(item, mut w)?
+        }
+        w.end_object()
+    }
+    w.end_object()
+    let body = w.finish()
+    if body.len() > DELIVERY_MAX_BYTES { fail .Bytes }
+    body
+}
+
 pub fn published_json(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    key: Key) -> str needs { sanguine.storage.SQLite }
-    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
-    let entry = read_published(mut db, registry, key)?
-    let w = std.json.Writer.new()
-    write_public(entry, mut w)?
-    w.finish()
+    key: Key, depth: u64 = 0) -> str needs { sanguine.storage.SQLite }
+    fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
+    db.snapshot { mut tx =>
+        let roots = public_root(mut tx, registry, key)?
+        let included = expand_public(mut tx, registry, key.space_id, mut roots, depth)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_public_fields(roots[0], mut w)?
+        finish_delivery(move w, depth, included)?
+    }?
 }

@@ -98,14 +98,21 @@ test "delivery scope is disjoint from management and identity" {
 }
 
 test "delivery query parsing rejects ambiguous parameters and normalizes decoded paths once" {
-    assert published_query("")?.limit == 20
-    assert published_query("limit=100&type=linked_article")?.limit == 100
+    let (defaults, _) = published_request(DELIVERY_LIST, "")?
+    assert defaults.limit == 20 && defaults.expand == 0
+    let (query, _) = published_request(DELIVERY_LIST, "limit=100&type=linked_article&expand=3")?
+    assert query.limit == 100 && query.expand == 3
     for raw in ["extra=x", "type=article&type=page", "limit=0", "limit=101", "cursor=", "parent_id="] {
-        assert (try published_query(raw)) is .Err(.BadRequest)
+        assert (try published_request(DELIVERY_LIST, raw)) is .Err(.BadRequest)
     }
-    assert published_path("path=guide%2F%2Fmap/")? == "/guide/map"
-    assert published_path("path=///")? == "/"
+    let (resolve, path) = published_request(DELIVERY_RESOLVE, "expand=2&path=guide%2F%2Fmap/")?
+    assert path == "/guide/map" && resolve.expand == 2
+    let (_, root) = published_request(DELIVERY_RESOLVE, "path=///")?
+    assert root == "/"
+    for raw in ["expand=", "expand=-1", "expand=4", "expand=2.0", "expand=0&expand=0", "type=index"] {
+        assert (try published_request(DELIVERY_ENTRY, raw)) is .Err(.BadRequest)
+    }
     for raw in ["", "path=", "path=x&path=x", "path=x&extra=y", "path=%2e%2e/x", "path=%00", "path=%252e%252e"] {
-        assert (try published_path(raw)) is .Err(.BadRequest)
+        assert (try published_request(DELIVERY_RESOLVE, raw)) is .Err(.BadRequest)
     }
 }

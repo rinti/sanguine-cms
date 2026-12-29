@@ -53,6 +53,7 @@ pub linear struct Connection {
     priv handle: Handle,
     priv writing: bool = false,
     priv reading: bool = false,
+    priv queries: u64 = 0,
 }
 
 priv const READ_ONLY: i32 = 1
@@ -135,11 +136,22 @@ pub fn Connection.execute(mut db: Connection, sql: str, params: Vec<Value>) -> i
 
 /// Return owned values. Bound result sizes in the caller's SQL.
 pub fn Connection.query(mut db: Connection, sql: str, params: Vec<Value>) -> Vec<Vec<Value>> needs { SQLite } fails { Error } {
+    let rows: Vec<Vec<Value>> = []
+    db.each_row(sql, params) { move row => rows.push(move row) }?
+    rows
+}
+
+/// Count query statements without retaining any SQL or parameters.
+pub fn Connection.query_count(db: Connection) -> u64 { db.queries }
+
+/// Stream one owned row at a time for queries with potentially large payloads.
+pub fn Connection.each_row(mut db: Connection, sql: str, params: Vec<Value>,
+    visit: (move Vec<Value>) -> () fails E) needs { SQLite } fails { Error, E } {
+    db.queries += 1
     let stmt = prepare(db, sql, params)?
     defer { let _ = SQLite.finalize(stmt) }
     let count = SQLite.columns(stmt).to_u64()
     if count == 0 { fail .InvalidStatement }
-    let rows: Vec<Vec<Value>> = []
     loop {
         let code = SQLite.step(stmt)
         if code == DONE { break }
@@ -148,9 +160,8 @@ pub fn Connection.query(mut db: Connection, sql: str, params: Vec<Value>) -> Vec
         for i in 0..count {
             row.push(column(stmt, i.to_i32())?)
         }
-        rows.push(move row)
+        visit(move row)?
     }
-    rows
 }
 
 pub fn Connection.in_transaction(db: Connection) -> bool { db.writing }
