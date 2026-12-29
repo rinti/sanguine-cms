@@ -1,0 +1,581 @@
+namespace sanguine.schema
+
+priv fn make_draft(slug: str, version: i64, content: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft {
+        slug: slug.clone(),
+        author_id: "editor",
+        created_ms: 1700000000000,
+        schema_version: version,
+        content: content.clone(),
+    }
+}
+
+priv fn valid_article_json() -> str {
+    r#"{"title":"Spring Release 雪","summary":"Short teaser","canonical_slug":"spring-release_1","source_url":"https://example.com/releases/1?lang=en#top","reading_minutes":4,"featured":true,"category":"release","author":{"name":"Ada Lovelace","bio":"Writer","website":"https://ada.example.org"}}"#
+}
+
+priv fn table_counts(mut db: sanguine.storage.Connection) -> (i64, i64, i64, i64)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let entries_rows = db.query("SELECT count(*) FROM entries", [])?
+    let rev_rows = db.query("SELECT count(*) FROM revisions", [])?
+    let audit_rows = db.query("SELECT count(*) FROM audit_events", [])?
+    let outbox_rows = db.query("SELECT count(*) FROM outbox", [])?
+    let .Integer(e) = entries_rows[0][0] else { fail .InvalidValue }
+    let .Integer(r) = rev_rows[0][0] else { fail .InvalidValue }
+    let .Integer(a) = audit_rows[0][0] else { fail .InvalidValue }
+    let .Integer(o) = outbox_rows[0][0] else { fail .InvalidValue }
+    (e, r, a, o)
+}
+
+priv fn nested_record_schema(depth: u64) -> Schema {
+    let inner = Field {
+        key: "leaf",
+        label: "Leaf",
+        required: true,
+        kind: .Text(TextConstraints { min_length: .Some(1) }),
+    }
+    let current = inner
+    for i in 0..depth {
+        current = Field {
+            key: "level_${i}",
+            label: "Level ${i}",
+            required: true,
+            kind: .Record([current]),
+        }
+    }
+    Schema {
+        type_key: "deep_doc",
+        version: 1,
+        label: "Deep Doc",
+        fields: [current],
+    }
+}
+
+test "canonical schema JSON round-trips and is independent of registration order" {
+    let reg_a = Registry.new()
+    reg_a.register(index_v1())?
+    reg_a.register(article_v1())?
+
+    let article_v2 = Schema {
+        type_key: "article",
+        version: 2,
+        label: "Article v2",
+        help: "Adds optional subtitle.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+            },
+            Field {
+                key: "subtitle",
+                label: "Subtitle",
+                required: false,
+                kind: .Text(TextConstraints { max_length: .Some(200) }),
+            },
+        ],
+    }
+    reg_a.register(article_v2)?
+
+    let reg_b = Registry.new()
+    reg_b.register(article_v2)?
+    reg_b.register(index_v1())?
+    reg_b.register(article_v1())?
+
+    let json_a = reg_a.to_json()
+    let json_b = reg_b.to_json()
+    assert json_a == json_b
+
+    // Verify canonical sorting: (article, 1), (article, 2), (index, 1).
+    let list = reg_b.list()
+    assert list.len() == 3
+    assert list[0].type_key == "article" && list[0].version == 1
+    assert list[1].type_key == "article" && list[1].version == 2
+    assert list[2].type_key == "index" && list[2].version == 1
+    assert reg_b.versions("article") == [1, 2]
+    let .Some(latest_article) = reg_b.latest("article") else { assert false; return }
+    assert latest_article.version == 2
+
+    // Full Registry JSON round-trip.
+    let parsed_reg = Registry.from_json(json_a)?
+    assert parsed_reg == reg_a
+    assert parsed_reg.to_json() == json_a
+
+    // Single Schema JSON round-trip.
+    let article_json = article_v1().to_json()
+    let parsed_article = Schema.from_json(article_json)?
+    assert parsed_article == article_v1()
+    assert parsed_article.to_json() == article_json
+}
+
+test "round-trip schema JSON and valid article revision through temporary SQLite with historical versions" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("schemas.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+
+        let reg = sample_registry()?
+        let article_v2 = Schema {
+            type_key: "article",
+            version: 2,
+            label: "Article v2",
+            help: "Simplified second schema version.",
+            fields: [
+                Field {
+                    key: "headline",
+                    label: "Headline",
+                    required: true,
+                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(120) }),
+                },
+                Field {
+                    key: "featured",
+                    label: "Featured",
+                    required: true,
+                    default: default_boolean(false),
+                    kind: .Boolean,
+                },
+            ],
+        }
+        reg.register(article_v2)?
+
+        // Round-trip the registry through its canonical JSON description before using it.
+        let reloaded_reg = Registry.from_json(reg.to_json())?
+        assert reloaded_reg == reg
+
+        let (entry_v1, entry_v2) = {
+            let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            let home = sanguine.entries.create_space_typed(
+                mut db, reloaded_reg, "en", "index", make_draft("", 1, r#"{"title":"Home"}"#),
+            )?
+            let created = sanguine.entries.create_typed(
+                mut db, reloaded_reg, home.key, "en", "article", make_draft("spring", 1, valid_article_json()),
+            )?
+            let upgraded = sanguine.entries.save_typed(
+                mut db, reloaded_reg, created.key, created.version,
+                make_draft("spring-v2", 2, r#"{"headline":"Spring v2","featured":false}"#),
+            )?
+            (created, upgraded)
+        }
+
+        // Reopen read-only and verify both revisions carry type_key + schema_version and remain valid.
+        let db = sanguine.storage.Connection.open(path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let rev1 = sanguine.entries.revision(mut db, entry_v1.key, entry_v1.draft_id)?
+        assert rev1.type_key == "article"
+        assert rev1.snapshot.schema_version == 1
+        assert rev1.snapshot.content == valid_article_json()
+        reloaded_reg.validate_json(rev1.type_key, rev1.snapshot.schema_version, rev1.snapshot.content)?
+
+        let rev2 = sanguine.entries.revision(mut db, entry_v2.key, entry_v2.draft_id)?
+        assert rev2.type_key == "article"
+        assert rev2.snapshot.schema_version == 2
+        assert rev2.snapshot.content == r#"{"headline":"Spring v2","featured":false}"#
+        reloaded_reg.validate_json(rev2.type_key, rev2.snapshot.schema_version, rev2.snapshot.content)?
+
+        // Cross-version validation fails as expected (v1 payload is not valid v2).
+        let cross = try reloaded_reg.validate_json(rev1.type_key, 2, rev1.snapshot.content)
+        assert cross is .Err(_)
+    }
+}
+
+test "registration rejects invalid keys, versions, conflicting duplicates, bad bounds, bad enums, depth, and bad defaults" {
+    let reg = Registry.new()
+    reg.register(article_v1())?
+
+    // Conflicting duplicate registration (different schema under same key+version) leaves original untouched.
+    let conflicting = Schema {
+        type_key: "article",
+        version: 1,
+        label: "Other Article",
+        fields: [],
+    }
+    let dup_diff = try reg.register(conflicting)
+    assert dup_diff is .Err(.DuplicateSchema { type_key: "article", version: 1 })
+    assert reg.get("article", 1) == .Some(article_v1())
+
+    // Identical duplicate registration is also rejected.
+    let dup_same = try reg.register(article_v1())
+    assert dup_same is .Err(.DuplicateSchema { type_key: "article", version: 1 })
+
+    // Invalid type_key slugs.
+    for bad_key in ["", "Article", "my article", "a/b", "a.b", "a~b", "x\ny"] {
+        let s = Schema { type_key: bad_key.clone(), version: 1, label: "Bad", fields: [] }
+        assert (try reg.register(s)) is .Err(.InvalidTypeKey { .. })
+    }
+
+    // Invalid versions.
+    let bad_versions: Vec<i64> = [0, -1, -99]
+    for bad_ver in bad_versions {
+        let s = Schema { type_key: "note", version: bad_ver, label: "Note", fields: [] }
+        assert (try reg.register(s)) is .Err(.InvalidVersion { .. })
+    }
+
+    // Duplicate field keys at top level.
+    let dup_top = Schema {
+        type_key: "dup_top",
+        version: 1,
+        label: "Dup Top",
+        fields: [
+            Field { key: "title", label: "Title", kind: .Text(TextConstraints {}) },
+            Field { key: "title", label: "Title Again", kind: .Boolean },
+        ],
+    }
+    let dup_top_err = try reg.register(dup_top)
+    assert dup_top_err is .Err(.DuplicateFieldKey { path: "/title" })
+
+    // Duplicate field keys inside a nested record.
+    let dup_nested = Schema {
+        type_key: "dup_nested",
+        version: 1,
+        label: "Dup Nested",
+        fields: [
+            Field {
+                key: "author",
+                label: "Author",
+                kind: .Record([
+                    Field { key: "name", label: "Name", kind: .Text(TextConstraints {}) },
+                    Field { key: "name", label: "Name 2", kind: .Text(TextConstraints {}) },
+                ]),
+            },
+        ],
+    }
+    let dup_nested_err = try reg.register(dup_nested)
+    assert dup_nested_err is .Err(.DuplicateFieldKey { path: "/author/name" })
+
+    // Impossible bounds: negative lengths, min_length > max_length, integer min > max.
+    let bad_bounds: Vec<Field> = [
+        Field { key: "a", label: "A", kind: .Text(TextConstraints { min_length: .Some(-1) }) },
+        Field { key: "b", label: "B", kind: .Text(TextConstraints { max_length: .Some(-5) }) },
+        Field { key: "c", label: "C", kind: .Text(TextConstraints { min_length: .Some(10), max_length: .Some(5) }) },
+        Field { key: "d", label: "D", kind: .Text(TextConstraints { max_length: .Some(0), format: .Slug }) },
+        Field { key: "e", label: "E", kind: .Integer(IntegerConstraints { min: .Some(10), max: .Some(9) }) },
+    ]
+    for f in bad_bounds {
+        let s = Schema { type_key: "bounds_test", version: 1, label: "Bounds", fields: [f.clone()] }
+        assert (try reg.register(s)) is .Err(.InvalidBounds { .. })
+    }
+
+    // Invalid enum definitions: empty, duplicate, empty string option.
+    let empty_enum = Schema {
+        type_key: "enum_test",
+        version: 1,
+        label: "Enum",
+        fields: [Field { key: "status", label: "Status", kind: .Enum(EnumConstraints { values: [] }) }],
+    }
+    assert (try reg.register(empty_enum)) is .Err(.EmptyEnum { path: "/status" })
+
+    let dup_enum = Schema {
+        type_key: "enum_test",
+        version: 1,
+        label: "Enum",
+        fields: [Field { key: "status", label: "Status", kind: .Enum(EnumConstraints { values: ["a", "b", "a"] }) }],
+    }
+    assert (try reg.register(dup_enum)) is .Err(.DuplicateEnumValue { path: "/status", value: "a" })
+
+    let blank_enum = Schema {
+        type_key: "enum_test",
+        version: 1,
+        label: "Enum",
+        fields: [Field { key: "status", label: "Status", kind: .Enum(EnumConstraints { values: [""] }) }],
+    }
+    assert (try reg.register(blank_enum)) is .Err(.InvalidEnumValue { path: "/status", value: "" })
+
+    // Bounded record nesting depth: exact limit succeeds, limit + 1 fails.
+    let ok_deep = nested_record_schema(MAX_RECORD_DEPTH)
+    reg.register(ok_deep)?
+    let too_deep = Schema { version: 2, ..nested_record_schema(MAX_RECORD_DEPTH + 1) }
+    assert (try reg.register(too_deep)) is .Err(.MaxDepthExceeded { .. })
+
+    // Defaults failing their own field constraints.
+    let bad_defaults: Vec<Field> = [
+        Field { key: "t1", label: "T1", default: .Some(std.json.Value.Null), kind: .Text(TextConstraints {}) },
+        Field { key: "t2", label: "T2", default: default_text(""), kind: .Text(TextConstraints { min_length: .Some(1) }) },
+        Field { key: "t3", label: "T3", default: default_text("Bad Slug"), kind: .Text(TextConstraints { format: .Slug }) },
+        Field { key: "t4", label: "T4", default: default_text("javascript:alert(1)"), kind: .Text(TextConstraints { format: .Url }) },
+        Field { key: "i1", label: "I1", default: default_integer(0), kind: .Integer(IntegerConstraints { min: .Some(1) }) },
+        Field { key: "i2", label: "I2", default: default_boolean(false), kind: .Integer(IntegerConstraints {}) },
+        Field { key: "b1", label: "B1", default: default_integer(0), kind: .Boolean },
+        Field { key: "e1", label: "E1", default: default_text("unknown"), kind: .Enum(EnumConstraints { values: ["a", "b"] }) },
+        Field {
+            key: "r1",
+            label: "R1",
+            default: .Some(std.json.Value.parse(r#"{"name":"Ada","extra":1}"#)?),
+            kind: .Record([
+                Field { key: "name", label: "Name", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) },
+            ]),
+        },
+    ]
+    for f in bad_defaults {
+        let s = Schema { type_key: "default_test", version: 1, label: "Defaults", fields: [f.clone()] }
+        assert (try reg.register(s)) is .Err(.InvalidDefault { .. })
+    }
+}
+
+test "write validation explicitly distinguishes missing, null, false, 0, and empty string" {
+    let schema = Schema {
+        type_key: "distinction",
+        version: 1,
+        label: "Distinction",
+        fields: [
+            Field { key: "req_text_any", label: "Required Plain", required: true, kind: .Text(TextConstraints {}) },
+            Field { key: "req_text_nonempty", label: "Required Nonempty", required: true, kind: .Text(TextConstraints { min_length: .Some(1) }) },
+            Field { key: "opt_text", label: "Optional Text", required: false, kind: .Text(TextConstraints { min_length: .Some(1) }) },
+            Field { key: "req_int", label: "Required Int", required: true, kind: .Integer(IntegerConstraints { min: .Some(0), max: .Some(10) }) },
+            Field { key: "opt_int", label: "Optional Int", required: false, kind: .Integer(IntegerConstraints { min: .Some(1) }) },
+            Field { key: "req_bool", label: "Required Bool", required: true, kind: .Boolean },
+            Field { key: "opt_bool", label: "Optional Bool", required: false, kind: .Boolean },
+            Field { key: "opt_slug", label: "Optional Slug", required: false, kind: .Text(TextConstraints { format: .Slug }) },
+            Field { key: "opt_enum", label: "Optional Enum", required: false, kind: .Enum(EnumConstraints { values: ["one", "two"] }) },
+        ],
+    }
+
+    // Valid baseline using empty string "" (when min_length allows 0), 0, and false on required fields,
+    // while omitting all optional fields.
+    schema.validate_json(r#"{"req_text_any":"","req_text_nonempty":"x","req_int":0,"req_bool":false}"#)?
+
+    // Missing required fields -> missing_required (NOT null_not_allowed).
+    let missing_err = try schema.validate_json(r#"{}"#)
+    let .Err(e_missing) = missing_err else { assert false; return }
+    assert e_missing.code == "missing_required"
+    assert e_missing.path == "/req_text_any"
+    assert e_missing.issues.len() == 4
+    assert e_missing.issues[0].code == "missing_required" && e_missing.issues[0].path == "/req_text_any"
+    assert e_missing.issues[1].code == "missing_required" && e_missing.issues[1].path == "/req_text_nonempty"
+    assert e_missing.issues[2].code == "missing_required" && e_missing.issues[2].path == "/req_int"
+    assert e_missing.issues[3].code == "missing_required" && e_missing.issues[3].path == "/req_bool"
+
+    // JSON null on required AND optional fields -> null_not_allowed (distinct from missing_required).
+    let null_err = try schema.validate_json(
+        r#"{"req_text_any":null,"req_text_nonempty":null,"opt_text":null,"req_int":null,"opt_int":null,"req_bool":null,"opt_bool":null}"#,
+    )
+    let .Err(e_null) = null_err else { assert false; return }
+    assert e_null.code == "null_not_allowed"
+    assert e_null.path == "/req_text_any"
+    assert e_null.issues.len() == 7
+    for issue in e_null.issues {
+        assert issue.code == "null_not_allowed"
+    }
+
+    // Empty string "" on min_length=1 (required & optional), slug, enum -> specific constraint errors, never treated as missing.
+    let empty_err = try schema.validate_json(
+        r#"{"req_text_any":"","req_text_nonempty":"","opt_text":"","req_int":0,"req_bool":false,"opt_slug":"","opt_enum":""}"#,
+    )
+    let .Err(e_empty) = empty_err else { assert false; return }
+    assert e_empty.issues.len() == 4
+    assert e_empty.issues[0].code == "too_short" && e_empty.issues[0].path == "/req_text_nonempty"
+    assert e_empty.issues[1].code == "too_short" && e_empty.issues[1].path == "/opt_text"
+    assert e_empty.issues[2].code == "invalid_format" && e_empty.issues[2].path == "/opt_slug"
+    assert e_empty.issues[3].code == "invalid_enum_value" && e_empty.issues[3].path == "/opt_enum"
+
+    // 0 on optional int with min=1 -> out_of_range (never treated as missing).
+    let zero_range = try schema.validate_json(
+        r#"{"req_text_any":"","req_text_nonempty":"x","req_int":0,"opt_int":0,"req_bool":false}"#,
+    )
+    let .Err(e_zero) = zero_range else { assert false; return }
+    assert e_zero.code == "out_of_range" && e_zero.path == "/opt_int"
+
+    // Cross-type confusion: false for int/text, 0 for bool/text, "" for int/bool -> invalid_type.
+    let cross_err = try schema.validate_json(
+        r#"{"req_text_any":false,"req_text_nonempty":0,"req_int":false,"req_bool":0,"opt_int":"","opt_bool":""}"#,
+    )
+    let .Err(e_cross) = cross_err else { assert false; return }
+    assert e_cross.issues.len() == 6
+    for issue in e_cross.issues {
+        assert issue.code == "invalid_type"
+    }
+}
+
+test "UTF-8 scalar counts, URL/slug formats, 64-bit integer bounds, duplicate keys, and RFC 6901 JSON Pointers" {
+    let reg = sample_registry()?
+
+    // UTF-8 scalar counts: "雪" is 3 bytes / 1 scalar; "😀" is 4 bytes / 1 scalar.
+    let utf8_schema = Schema {
+        type_key: "utf8_check",
+        version: 1,
+        label: "UTF8",
+        fields: [
+            Field { key: "one", label: "One", required: true, kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(1) }) },
+            Field { key: "big", label: "Big", required: true, kind: .Integer(IntegerConstraints { min: .Some(std.i64.MIN), max: .Some(std.i64.MAX) }) },
+        ],
+    }
+    utf8_schema.validate_json(r#"{"one":"雪","big":9223372036854775807}"#)?
+    utf8_schema.validate_json(r#"{"one":"😀","big":-9223372036854775808}"#)?
+
+    let too_long = try utf8_schema.validate_json(r#"{"one":"雪雪","big":0}"#)
+    let .Err(e_long) = too_long else { assert false; return }
+    assert e_long.code == "too_long" && e_long.path == "/one"
+
+    // Integer overflow vs float/exponent.
+    let overflow = try utf8_schema.validate_json(r#"{"one":"a","big":9223372036854775808}"#)
+    let .Err(e_ov) = overflow else { assert false; return }
+    assert e_ov.code == "out_of_range" && e_ov.path == "/big"
+
+    let float_val = try utf8_schema.validate_json(r#"{"one":"a","big":1.5}"#)
+    let .Err(e_fl) = float_val else { assert false; return }
+    assert e_fl.code == "invalid_type" && e_fl.path == "/big"
+
+    let exp_val = try utf8_schema.validate_json(r#"{"one":"a","big":1e2}"#)
+    let .Err(e_ex) = exp_val else { assert false; return }
+    assert e_ex.code == "invalid_type" && e_ex.path == "/big"
+
+    // Exact nested RFC 6901 JSON Pointer paths including ~ and / escaping on unknown extra properties.
+    let nested_err = try reg.validate_json(
+        "article",
+        1,
+        r#"{"title":"Ok","reading_minutes":5,"featured":false,"category":"news","author":{"name":"","website":"javascript:alert(1)","extra/key~1":true},"top~extra/x":1}"#,
+    )
+    let .Err(e_nested) = nested_err else { assert false; return }
+    assert e_nested.issues.len() == 4
+    assert e_nested.issues[0].code == "too_short" && e_nested.issues[0].path == "/author/name"
+    assert e_nested.issues[1].code == "invalid_format" && e_nested.issues[1].path == "/author/website"
+    assert e_nested.issues[2].code == "unknown_property" && e_nested.issues[2].path == "/author/extra~1key~01"
+    assert e_nested.issues[3].code == "unknown_property" && e_nested.issues[3].path == "/top~0extra~1x"
+
+    // Duplicate JSON keys rejected with exact pointer.
+    let dup_key = try reg.validate_json(
+        "article",
+        1,
+        r#"{"title":"First","title":"Second","reading_minutes":5,"featured":false,"category":"news","author":{"name":"Ada"}}"#,
+    )
+    let .Err(e_dup) = dup_key else { assert false; return }
+    assert e_dup.code == "duplicate_property" && e_dup.path == "/title"
+
+    // Strict URL validation rejects unsafe schemes, relative URLs, userinfo, whitespace, bad ports, backslashes.
+    for bad_url in [
+        "",
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "/relative/path",
+        "//example.com",
+        "HTTP://example.com",
+        "https://",
+        "https://user@example.com",
+        "https://example.com/a b",
+        "https://example.com\\evil",
+        "https://example.com:0",
+        "https://example.com:70000",
+    ] {
+        assert !valid_url(bad_url)
+    }
+    for good_url in [
+        "https://example.com",
+        "http://localhost:8080/a/b?k=v#top",
+        "https://[::1]:8443/path",
+        "https://sub-1.example.org/docs/v1",
+    ] {
+        assert valid_url(good_url)
+    }
+
+    // Unknown type / unknown version / malformed JSON / non-object root.
+    let unk_type = try reg.validate_json("unknown_type", 1, "{}")
+    let .Err(e_ut) = unk_type else { assert false; return }
+    assert e_ut.code == "unknown_schema" && e_ut.path == ""
+
+    let unk_ver = try reg.validate_json("article", 99, valid_article_json())
+    let .Err(e_uv) = unk_ver else { assert false; return }
+    assert e_uv.code == "unknown_schema" && e_uv.path == ""
+
+    let bad_json = try reg.validate_json("article", 1, "{bad")
+    let .Err(e_bj) = bad_json else { assert false; return }
+    assert e_bj.code == "malformed_json" && e_bj.path == ""
+
+    let trailing_json = try reg.validate_json("article", 1, "{} {}")
+    let .Err(e_tj) = trailing_json else { assert false; return }
+    assert e_tj.code == "malformed_json" && e_tj.path == ""
+
+    let non_obj = try reg.validate_json("article", 1, "[]")
+    let .Err(e_no) = non_obj else { assert false; return }
+    assert e_no.code == "invalid_type" && e_no.path == ""
+}
+
+test "rejected typed writes leave prior revision and all SQLite tables unchanged" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("atomic.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = sample_registry()?
+        let home = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index", make_draft("", 1, "{}"),
+        )?
+        let article = sanguine.entries.create_typed(
+            mut db, reg, home.key, "en", "article", make_draft("intro", 1, valid_article_json()),
+        )?
+        let before_counts = table_counts(mut db)?
+        let before_rev = sanguine.entries.revision(mut db, article.key, article.draft_id)?
+
+        // Rejected create with unknown type.
+        assert try {
+            let _ = sanguine.entries.create_typed(
+                mut db, reg, home.key, "en", "mystery", make_draft("m", 1, "{}"),
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_schema" && path == "",
+            _ => ?,
+        }
+
+        // Rejected save with nested missing required /author/name.
+        assert try {
+            let _ = sanguine.entries.save_typed(
+                mut db, reg, article.key, article.version,
+                make_draft("intro-2", 1, r#"{"title":"Updated","reading_minutes":3,"featured":false,"category":"news","author":{}}"#),
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "missing_required" && path == "/author/name",
+            _ => ?,
+        }
+
+        // Rejected save with unknown extra property at /author/role.
+        assert try {
+            let _ = sanguine.entries.save_typed(
+                mut db, reg, article.key, article.version,
+                make_draft("intro-3", 1, r#"{"title":"Updated","reading_minutes":3,"featured":false,"category":"news","author":{"name":"Ada","role":"admin"}}"#),
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_property" && path == "/author/role",
+            _ => ?,
+        }
+
+        // Rejected save with JSON null on optional field /summary.
+        assert try {
+            let _ = sanguine.entries.save_typed(
+                mut db, reg, article.key, article.version,
+                make_draft("intro-4", 1, r#"{"title":"Updated","summary":null,"reading_minutes":3,"featured":false,"category":"news","author":{"name":"Ada"}}"#),
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "null_not_allowed" && path == "/summary",
+            _ => ?,
+        }
+
+        // Rejected save with unregistered schema version 2.
+        assert try {
+            let _ = sanguine.entries.save_typed(
+                mut db, reg, article.key, article.version,
+                make_draft("intro-5", 2, valid_article_json()),
+            )?
+            false
+        } catch {
+            ValidationError { code, path, .. } => code == "unknown_schema" && path == "",
+            _ => ?,
+        }
+
+        // Verify zero side effects across entries, revisions, audit_events, and outbox.
+        assert table_counts(mut db)? == before_counts
+        assert sanguine.entries.read(mut db, article.key)? == article
+        assert sanguine.entries.revision(mut db, article.key, article.draft_id)? == before_rev
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

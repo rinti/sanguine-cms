@@ -1,0 +1,161 @@
+# Versioned content schemas
+
+Sanguine validates Entry revisions against immutable, versioned schema
+definitions registered in `sanguine.schema` (`src/domain/schema.blood`). Follow
+the [build instructions](../README.md#build-from-a-clean-checkout) from the
+repository root, then run the self-contained in-memory example:
+
+```sh
+blood run sanguine.example.schema.main
+```
+
+```text
+registered=2 article_versions=1
+schemas {"schemas":[...]}
+revision article@v1 {"title":"Welcome to Sanguine","summary":"Typed editorial content.","reading_minutes":4,"featured":true,"category":"guide","author":{"name":"Ada Lovelace","website":"https://ada.example.org"}}
+```
+
+## Schema definitions and immutability
+
+Schemas are keyed by `(type_key, version)`:
+
+- `type_key`: normalized slug containing only ASCII lowercase letters (`a`-`z`),
+  digits (`0`-`9`), `_`, and `-`, 1 to 64 bytes long.
+- `version`: positive signed 64-bit integer (`>= 1`).
+- `label`: required non-empty trimmed display label without ASCII control
+  characters.
+- `help`: optional descriptive text without ASCII control characters.
+- `fields`: ordered list of field definitions.
+
+Once registered in a `Registry`, a `(type_key, version)` definition is
+immutable. Registering another definition under the same `(type_key, version)`
+fails with `RegisterError.DuplicateSchema` and leaves the existing definition
+unchanged. Older versions remain registered alongside newer versions so
+historical revisions can always be read and validated under their original
+schema version.
+
+## Field kinds and constraints
+
+Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
+`required`, optional `default` (`Option<std.json.Value>`), and `kind`:
+
+| Kind | Constraints | Rules |
+| --- | --- | --- |
+| `text` | `min_length`, `max_length`, `format` (`plain`, `slug`, `url`) | Lengths count UTF-8 Unicode scalar values (for example `雪` and `😀` each count as `1`). `slug` requires non-empty `[a-z0-9_-]`. `url` uses a regex-free check requiring lowercase `http://` or `https://`, a valid non-empty host (hostname or bracketed IPv6) with optional port `1`–`65535`, and no userinfo (`@`), whitespace, control characters, or backslashes. |
+| `integer` | `min`, `max` | Exact signed 64-bit JSON integers (`i64::MIN`..=`i64::MAX`). Fractions (`1.5`), scientific notation (`1e2`), booleans, and strings are rejected as `invalid_type`; out-of-range integer literals are rejected as `out_of_range`. |
+| `boolean` | none | Accepts JSON `true` or `false` only. |
+| `enum` | `values` | Non-empty list of unique, non-empty string values without ASCII control characters. |
+| `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_RECORD_DEPTH = 8` (top-level Entry fields are depth `0`; each nested `record` increments depth by `1`). |
+
+### Registration rejections
+
+`Registry.register` (and `Schema.validate_definition`) rejects:
+
+- Invalid `type_key`, `version < 1`, invalid `label`/`help`, or invalid field `key`.
+- Conflicting or duplicate `(type_key, version)` registrations (`duplicate_schema`).
+- Duplicate field keys within the top-level schema or any nested `record` (`duplicate_field_key`).
+- Impossible bounds: negative `min_length`/`max_length`, `min_length > max_length`, `max_length == 0` with `slug`/`url` format, or integer `min > max` (`invalid_bounds`).
+- Empty `enum` value lists (`empty_enum`), duplicate enum values (`duplicate_enum_value`), or blank/control enum options (`invalid_enum_value`).
+- Nested `record` depth exceeding `MAX_RECORD_DEPTH` (`max_depth_exceeded`).
+- Any `default` value that fails its own field's kind or constraints, including `null` defaults or invalid nested records (`invalid_default`).
+
+## Canonical schema JSON description
+
+`Registry.to_json()` and `Schema.to_json()` emit deterministic, compact RFC 8259
+JSON suitable for client code generation and authenticated schema discovery:
+
+- Registered schemas are sorted canonically by `(type_key ASC, version ASC)`,
+  independently of registration order.
+- Every emitted JSON object writes its keys in strict ASCII lexicographical
+  order (`constraints`, `default` if present, `help`, `key`, `kind`, `label`,
+  `required`; and `fields`, `help`, `label`, `type_key`, `version`).
+- Field arrays inside records and `values` arrays inside enums preserve their
+  declared order.
+- `Registry.from_json` and `Schema.from_json` validate and round-trip canonical
+  descriptions back into immutable in-memory definitions.
+
+## Write validation semantics
+
+Write validation runs before any SQLite mutation via `Registry.validate_json`,
+`Schema.validate_json`, or the typed Entry operations
+(`sanguine.entries.create_space_typed`, `create_typed`, `save_typed`).
+
+Missing fields, JSON `null`, `false`, `0`, and `""` are never conflated:
+
+| Input value | Required field | Optional field |
+| --- | --- | --- |
+| Property omitted (missing) | Rejected: `missing_required` | Accepted |
+| JSON `null` | Rejected: `null_not_allowed` | Rejected: `null_not_allowed` |
+| `false` | Accepted for `boolean`; `invalid_type` otherwise | Accepted for `boolean`; `invalid_type` otherwise |
+| `0` | Accepted for `integer` within `[min, max]`; `out_of_range` or `invalid_type` otherwise | Accepted for `integer` within `[min, max]`; `out_of_range` or `invalid_type` otherwise |
+| `""` | Accepted for `plain` `text` when `min_length` is unset or `0`; `too_short`, `invalid_format`, `invalid_enum_value`, or `invalid_type` otherwise | Same constraint checks as required (never treated as missing) |
+
+`default` values are validated at registration and exposed in the canonical
+schema JSON description for clients; write validation does not synthesize
+omitted required fields.
+
+Unknown extra properties on the root object or any nested `record` are always
+rejected (`unknown_property`), as are duplicate keys in the same JSON object
+(`duplicate_property`).
+
+### Validation error codes and RFC 6901 JSON Pointers
+
+Failed writes return a `ValidationError` containing the first issue's `code`,
+`path`, and `message` plus the full deterministically ordered `issues` list.
+Paths follow RFC 6901 JSON Pointer syntax (`""` for the root document,
+`"/author/name"` for nested fields, and `~0`/`~1` escaping for literal `~` and
+`/` in unknown property names). Messages never echo private field values.
+
+| Code | Meaning |
+| --- | --- |
+| `unknown_schema` | `(type_key, schema_version)` is not registered |
+| `malformed_json` | Payload contains NUL bytes, invalid JSON, or trailing tokens |
+| `invalid_type` | JSON kind does not match the field kind (or non-integer number for `integer`) |
+| `missing_required` | Required property is absent |
+| `null_not_allowed` | Property is present with JSON `null` |
+| `unknown_property` | Extra property is not declared in the schema record |
+| `duplicate_property` | Same JSON key appears more than once in one object |
+| `too_short` | Text UTF-8 scalar count is less than `min_length` |
+| `too_long` | Text UTF-8 scalar count exceeds `max_length` |
+| `invalid_format` | Text does not satisfy `slug` or `url` rules |
+| `out_of_range` | Integer is outside `[min, max]` or signed 64-bit bounds |
+| `invalid_enum_value` | String is not in the enum's allowed `values` |
+
+## Persistence and migration 8
+
+Migration 8 (`revision type key`) adds a non-empty `type_key` column to
+`revisions`, backfills existing revisions from their owning `entries` row,
+re-installs the `immutable_revision` update trigger, and adds
+`check_revision_type_key` to enforce that every inserted revision records its
+Entry's exact `type_key`. Run `./sanguine migrate` on a version 7 store before
+opening it.
+
+Every revision persists both `type_key` and `schema_version` (`Revision.type_key`
+and `Revision.snapshot.schema_version`). Because `save_typed` validates inside
+the SQLite transaction before appending a revision or writing audit/outbox rows,
+any rejected write leaves the prior revision, Entry version, and all SQLite
+tables unchanged.
+
+## Sample `article` v1 schema
+
+`sanguine.schema.article_v1()` (included in `sanguine.schema.sample_registry()`)
+defines a version 1 `article` schema with `title`, optional `summary`, optional
+`canonical_slug` (`slug`), optional `source_url` (`url`), `reading_minutes`
+(`integer`, `0`–`240`, default `5`), `featured` (`boolean`, default `false`),
+`category` (`enum`: `news`, `guide`, `release`, default `"news"`), and a nested
+`author` `record` (`name`, optional `bio`, optional `website` URL). See
+[`src/examples/schema.blood`](../src/examples/schema.blood) for a complete
+round-trip example.
+
+## Verification
+
+Run the schema and migration test suites from the repository root:
+
+```sh
+blood test src/domain/schema_tests.blood
+blood test src/storage/migrations_tests.blood
+blood run sanguine.example.schema.main
+blood check
+blood lint
+blood build -o ./sanguine
+```

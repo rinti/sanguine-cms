@@ -10,6 +10,7 @@ Start with the [build and configuration instructions](../README.md). Run command
 - [Check a local installation](local-check.md) covers configuration and a disposable SQLite database.
 - [Storage and migrations](../README.md#sqlite) describes the storage boundary. The database commands are documented in the root README.
 - [Spaces, Entries and revisions](entries.md) covers the domain API, conflict handling and public path reservations.
+- [Versioned content schemas](schemas.md) covers the schema registry, field constraints, canonical JSON descriptions, write validation and migration 8.
 - [Audit events and durable jobs](events.md) covers atomic writes, worker leases, retries and local failure inspection.
 - [Private media library](media.md) covers `SANGUINE_MEDIA_DIR`, bounded streaming uploads, magic-byte sniffing, folder permissions, authorized downloads, focal points and bounded on-demand image variants.
 - [Security model and audit record](security.md) covers the threat model, verified security invariants across HTTP, identity, policy, SQLite, media, MCP and browser admin, remediated findings, verification commands and deployment limits.

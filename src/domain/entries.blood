@@ -47,6 +47,7 @@ pub struct Draft {
 pub struct Revision {
     pub key: Key,
     pub id: str,
+    pub type_key: str,
     pub snapshot: Draft,
 }
 
@@ -124,7 +125,44 @@ pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft:
         if current.version != expected { fail Error.Conflict }
         validate(draft, current.parent_id.is_none())?
         let id = new_id(mut tx)?
-        append_revision(mut tx, key, id, draft)?
+        append_revision(mut tx, key, id, current.type_key, draft)?
+        advance_draft(mut tx, current, id, draft.slug)?
+        let saved = read(mut tx, key)?
+        record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?
+        saved
+    }?
+}
+
+/// Create a Space and its sole root Entry after validating `draft.content` against the schema registry.
+pub fn create_space_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    locale: str, type_key: str, draft: Draft, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    registry.validate_json(type_key, draft.schema_version, draft.content)?
+    create_space(mut db, locale, type_key, draft, request_id)?
+}
+
+/// Append a child Entry after validating `draft.content` against the schema registry.
+pub fn create_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    parent: Key, locale: str, type_key: str, draft: Draft, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    registry.validate_json(type_key, draft.schema_version, draft.content)?
+    create(mut db, parent, locale, type_key, draft, request_id)?
+}
+
+/// Save a new immutable draft revision after validating `draft.content` against the Entry's registered schema.
+pub fn save_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, expected: i64, draft: Draft, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.version != expected { fail Error.Conflict }
+        registry.validate_json(current.type_key, draft.schema_version, draft.content)?
+        validate(draft, current.parent_id.is_none())?
+        let id = new_id(mut tx)?
+        append_revision(mut tx, key, id, current.type_key, draft)?
         advance_draft(mut tx, current, id, draft.slug)?
         let saved = read(mut tx, key)?
         record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?

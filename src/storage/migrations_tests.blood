@@ -281,3 +281,34 @@ test "version 6 upgrade adds normalized focal point columns and backfills image 
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "version 7 upgrade adds revision type_key, backfills history, and enforces immutability and match" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 7))?
+        let root = legacy_space(mut db)?
+        db.transaction { mut tx =>
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','art','root',0,'art','en','article',1,'r2')
+                """, [])?
+            let _ = tx.execute("INSERT INTO revisions VALUES ('s','art','r2','art','editor',10,1,'{}')", [])?
+        }?
+        assert apply(mut db, migrations())?.version >= 8
+        let root_rev = sanguine.entries.revision(mut db, root.key, root.draft_id)?
+        assert root_rev.type_key == "index"
+        let art_rev = sanguine.entries.revision(mut db, sanguine.entries.Key { space_id: "s", id: "art" }, "r2")?
+        assert art_rev.type_key == "article"
+        assert (try db.execute("UPDATE revisions SET type_key='other' WHERE space_id='s' AND id='r2'", [])) is .Err(.Constraint)
+        assert (try db.execute("""
+            INSERT INTO revisions (space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+            VALUES ('s','art','r3','wrong','art','editor',11,1,'{}')
+            """, [])) is .Err(.Constraint)
+        assert (try db.execute("""
+            INSERT INTO revisions (space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+            VALUES ('s','art','r4','','art','editor',11,1,'{}')
+            """, [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

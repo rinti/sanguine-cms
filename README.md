@@ -85,7 +85,7 @@ subshell.
 `migrate` creates a missing file and applies all pending migrations in one
 transaction. Repeating it on a current database leaves the history unchanged.
 `status` opens an existing file read-only. Both print the installed and latest
-versions, for example `schema=6 latest=6 state=current`. An empty file reports
+versions, for example `schema=8 latest=8 state=current`. An empty file reports
 `state=pending`. A missing file on `status`, an inconsistent history, a newer
 schema or a database error produces a diagnostic on stderr and exit code 1.
 
@@ -132,6 +132,13 @@ idempotency keys and terminal failure inspection.
 Migration 6 adds Space-scoped media folders and private assets with bounded
 streaming uploads, magic-byte sniffing, and authorized downloads. See the
 [private media guide](docs/media.md).
+
+## Versioned content schemas
+
+Migration 8 persists `type_key` alongside `schema_version` on every revision,
+and `sanguine.schema` provides an immutable versioned schema registry with
+canonical JSON descriptions and structured write validation. See the
+[schema guide](docs/schemas.md).
 
 ## Module boundaries
 

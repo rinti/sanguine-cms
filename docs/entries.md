@@ -1,10 +1,11 @@
 # Spaces, Entries and revisions
 
 Follow the [build instructions](../README.md#build-from-a-clean-checkout)
-from the repository root. Migration 2 adds `spaces`, `entries` and `revisions`. Run `./sanguine migrate`
-on a version 1 store before opening it. Try the
-[Blood example](../src/examples/entries.blood) in a fresh in-memory store.
-It ignores `SANGUINE_DB_PATH`.
+from the repository root. Migration 2 adds `spaces`, `entries` and `revisions`,
+and migration 8 persists `type_key` on every revision row alongside
+`schema_version`. Run `./sanguine migrate` on an older store before opening it.
+Try the [Blood example](../src/examples/entries.blood) in a fresh in-memory
+store. It ignores `SANGUINE_DB_PATH`.
 
 ```sh
 blood run sanguine.example.main
@@ -32,7 +33,7 @@ errors with `?` to roll back the entire operation.
 | `root(space_id)`, `read(key)` | Returns the root key or current editorial Entry. A key combines the Space ID and Entry ID. |
 | `create(parent_key, locale, type_key, draft)` | Appends a child with version 1 and an initial revision. Sibling slugs are unique per locale. |
 | `save(key, expected, draft)` | Appends a revision and advances the working slug, draft ID and version. |
-| `revision(key, revision_id)` | Returns that Entry’s exact historical snapshot, including its slug, author ID, Unix timestamp in milliseconds, positive schema version and original JSON text. |
+| `revision(key, revision_id)` | Returns that Entry’s exact historical snapshot, including its persisted `type_key`, slug, author ID, Unix timestamp in milliseconds, positive schema version and original JSON text. |
 | `reorder(key, expected, position)`, `move_to(key, expected, parent_key, position)` | Places a subtree at its final zero-based sibling index. Shifted siblings also advance their versions. Descendants keep their links. |
 | `reserve(key, expected, revision_id)` | Pins the current draft ID and reserves its public path using the parent’s published path. The root reserves `/`. |
 | `reservation(space_id, locale, path)` | Returns only the reserved Entry key and published revision ID, or none. |
@@ -52,9 +53,10 @@ content to another parent or changing a path with published children is
 blocked. Tree placement is independent of content history.
 
 These are trusted domain operations. The reservation functions provide
-storage for a future publication service. They do not check permissions,
-schema-specific rules or delivery visibility. Keep them behind those checks
-when adding HTTP handlers.
+storage for a future publication service. For schema-validated Entry writes
+(`create_space_typed`, `create_typed`, `save_typed`), see the
+[versioned content schemas guide](schemas.md). Keep these operations behind
+permission and visibility checks when adding HTTP handlers.
 
 ## Verification
 

@@ -48,16 +48,16 @@ pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
 pub fn revision(mut db: sanguine.storage.Connection, key: Key, id: str) -> Revision
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT slug, author_id, created_ms, schema_version, content
+        SELECT type_key, slug, author_id, created_ms, schema_version, content
         FROM revisions WHERE space_id = ? AND entry_id = ? AND id = ?
         """, [.Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone())])?
     if rows.is_empty() { fail .Missing }
     let row = rows[0]
     Revision {
-        key: key.clone(), id: id.clone(),
+        key: key.clone(), id: id.clone(), type_key: text(row[0])?,
         snapshot: Draft {
-            slug: text(row[0])?, author_id: text(row[1])?, created_ms: integer(row[2])?,
-            schema_version: integer(row[3])?, content: text(row[4])?,
+            slug: text(row[1])?, author_id: text(row[2])?, created_ms: integer(row[3])?,
+            schema_version: integer(row[4])?, content: text(row[5])?,
         },
     }
 }
@@ -106,18 +106,19 @@ priv fn insert_entry(mut db: sanguine.storage.Connection, key: Key, parent: Opti
         sanguine.storage.Error.Constraint => fail slug_failure(mut db, key, parent, locale, draft.slug)?,
         _ => ?,
     }
-    append_revision(mut db, key, id, draft)?
+    append_revision(mut db, key, id, type_key, draft)?
     read(mut db, key)?
 }
 
-priv fn append_revision(mut db: sanguine.storage.Connection, key: Key, id: str, draft: Draft)
+priv fn append_revision(mut db: sanguine.storage.Connection, key: Key, id: str, type_key: str, draft: Draft)
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
     let _ = db.execute("""
-        INSERT INTO revisions (space_id, entry_id, id, slug, author_id, created_ms, schema_version, content)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO revisions (space_id, entry_id, id, type_key, slug, author_id, created_ms, schema_version, content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, [
-        .Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone()), .Text(draft.slug.clone()),
-        .Text(draft.author_id.clone()), .Integer(draft.created_ms), .Integer(draft.schema_version), .Text(draft.content.clone()),
+        .Text(key.space_id.clone()), .Text(key.id.clone()), .Text(id.clone()), .Text(type_key.clone()),
+        .Text(draft.slug.clone()), .Text(draft.author_id.clone()), .Integer(draft.created_ms),
+        .Integer(draft.schema_version), .Text(draft.content.clone()),
     ])?
 }
 

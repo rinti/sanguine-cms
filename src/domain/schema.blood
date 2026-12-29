@@ -1,0 +1,1211 @@
+namespace sanguine.schema
+
+/// Maximum nesting depth for nested `record` fields. Top-level schema fields sit at depth 0;
+/// a `record` field at depth 0 holds children at depth 1, up to this bound inclusive.
+pub const MAX_RECORD_DEPTH: u64 = 8
+
+/// Maximum length in bytes for `type_key` and field `key` identifiers.
+pub const MAX_KEY_LEN: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum TextFormat {
+    Plain,
+    Slug,
+    Url,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextConstraints {
+    pub min_length: Option<i64> = .None,
+    pub max_length: Option<i64> = .None,
+    pub format: TextFormat = .Plain,
+}
+
+@derive(Copy, Eq, Show)
+pub struct IntegerConstraints {
+    pub min: Option<i64> = .None,
+    pub max: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct EnumConstraints {
+    pub values: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub enum FieldKind {
+    Text(TextConstraints),
+    Integer(IntegerConstraints),
+    Boolean,
+    Enum(EnumConstraints),
+    Record(Vec<Field>),
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub key: str,
+    pub label: str,
+    pub help: str = "",
+    pub required: bool = false,
+    pub default: Option<std.json.Value> = .None,
+    pub kind: FieldKind,
+}
+
+@derive(Eq, Show)
+pub struct Schema {
+    pub type_key: str,
+    pub version: i64,
+    pub label: str,
+    pub help: str = "",
+    pub fields: Vec<Field>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ValidationIssue {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ValidationError {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+    pub issues: Vec<ValidationIssue>,
+}
+
+@derive(Eq, Show)
+pub enum RegisterError {
+    InvalidTypeKey { key: str },
+    InvalidVersion { version: i64 },
+    InvalidLabel { path: str },
+    InvalidHelp { path: str },
+    InvalidFieldKey { path: str, key: str },
+    DuplicateSchema { type_key: str, version: i64 },
+    DuplicateFieldKey { path: str },
+    InvalidBounds { path: str, reason: str },
+    EmptyEnum { path: str },
+    DuplicateEnumValue { path: str, value: str },
+    InvalidEnumValue { path: str, value: str },
+    MaxDepthExceeded { path: str, limit: u64 },
+    InvalidDefault { path: str, error: ValidationIssue },
+}
+
+pub fn RegisterError.code(err: RegisterError) -> str {
+    match err {
+        .InvalidTypeKey { .. } => "invalid_type_key",
+        .InvalidVersion { .. } => "invalid_version",
+        .InvalidLabel { .. } => "invalid_label",
+        .InvalidHelp { .. } => "invalid_help",
+        .InvalidFieldKey { .. } => "invalid_field_key",
+        .DuplicateSchema { .. } => "duplicate_schema",
+        .DuplicateFieldKey { .. } => "duplicate_field_key",
+        .InvalidBounds { .. } => "invalid_bounds",
+        .EmptyEnum { .. } => "empty_enum",
+        .DuplicateEnumValue { .. } => "duplicate_enum_value",
+        .InvalidEnumValue { .. } => "invalid_enum_value",
+        .MaxDepthExceeded { .. } => "max_depth_exceeded",
+        .InvalidDefault { .. } => "invalid_default",
+    }
+}
+
+pub fn RegisterError.path(err: RegisterError) -> str {
+    match err {
+        .InvalidTypeKey { .. } | .InvalidVersion { .. } | .DuplicateSchema { .. } => "",
+        .InvalidLabel { path } | .InvalidHelp { path } | .InvalidFieldKey { path, .. } |
+        .DuplicateFieldKey { path } | .InvalidBounds { path, .. } | .EmptyEnum { path } |
+        .DuplicateEnumValue { path, .. } | .InvalidEnumValue { path, .. } |
+        .MaxDepthExceeded { path, .. } | .InvalidDefault { path, .. } => path.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct Registry {
+    priv schemas: Vec<Schema>,
+}
+
+/// Escape one reference token per RFC 6901 (`~` -> `~0`, `/` -> `~1`) and append it to `base`.
+pub fn pointer_push(base: str, token: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(base.len() + token.len() + 1)
+    out.push_str(base)
+    out.push_byte(47) // '/'
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b == 126 { // '~'
+            out.push_str("~0")
+        } else if b == 47 { // '/'
+            out.push_str("~1")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "$base/$token" }
+}
+
+pub fn default_text(value: str) -> Option<std.json.Value> {
+    .Some(std.json.Value.Str { value: value.clone() })
+}
+
+pub fn default_integer(value: i64) -> Option<std.json.Value> {
+    .Some(std.json.Value.from_i64(value))
+}
+
+pub fn default_boolean(value: bool) -> Option<std.json.Value> {
+    .Some(std.json.Value.Bool { value })
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn is_ascii_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+/// Normalized slug: non-empty ASCII lowercase, digits, `_`, `-`.
+pub fn valid_slug(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_lower(b) || is_ascii_digit(b) || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_key(s: str) -> bool {
+    s.len() <= MAX_KEY_LEN && valid_slug(s)
+}
+
+priv fn valid_label(s: str) -> bool {
+    if s.is_empty() || s.trim() != s { return false }
+    for c in s.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_help(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn valid_enum_option(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+priv fn scalar_len(s: str) -> i64 {
+    let count: i64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn valid_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let value: u64 = 0
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if !is_ascii_digit(b) { return false }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    value >= 1 && value <= 65535
+}
+
+priv fn valid_hostname(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.byte(0) == 46 || host.byte(host.len() - 1) == 46 { return false }
+    let label_len: u64 = 0
+    let prev: u8 = 0
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == 46 { // '.'
+            if label_len == 0 || prev == 45 { return false }
+            label_len = 0
+            prev = b
+            continue
+        }
+        let ok = is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b) || b == 45
+        if !ok { return false }
+        if label_len == 0 && b == 45 { return false }
+        label_len += 1
+        if label_len > 63 { return false }
+        prev = b
+    }
+    label_len > 0 && prev != 45
+}
+
+priv fn valid_ipv6_host(inner: str) -> bool {
+    if inner.is_empty() || inner.len() > 45 { return false }
+    let colons: u64 = 0
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == 58 { // ':'
+            colons += 1
+        } else if !is_ascii_hex(b) && b != 46 {
+            return false
+        }
+    }
+    colons >= 1
+}
+
+/// Regex-free strict `http://` or `https://` URL validator with non-empty host.
+pub fn valid_url(s: str) -> bool {
+    let prefix_len: u64 = if s.starts_with("https://") {
+        8
+    } else if s.starts_with("http://") {
+        7
+    } else {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == 92 { return false }
+    }
+    let auth_end: u64 = s.len()
+    for i in prefix_len..s.len() {
+        let b = s.byte(i)
+        if b == 47 || b == 63 || b == 35 { // '/', '?', '#'
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= prefix_len { return false }
+    let auth = s[prefix_len..auth_end]
+    if auth.contains("@") { return false }
+    if auth.byte(0) == 91 { // '['
+        let close = auth.find("]") ?? return false
+        if close <= 1 { return false }
+        if !valid_ipv6_host(auth[1..close]) { return false }
+        let after = close + 1
+        if after == auth.len() { return true }
+        if auth.byte(after) != 58 { return false }
+        return valid_port(auth[after + 1..auth.len()])
+    }
+    let colon = auth.find(":") ?? return valid_hostname(auth)
+    let rest = auth[colon + 1..auth.len()]
+    if rest.contains(":") { return false }
+    valid_hostname(auth[0..colon]) && valid_port(rest)
+}
+
+priv fn format_name(format: TextFormat) -> str {
+    match format {
+        .Plain => "plain",
+        .Slug => "slug",
+        .Url => "url",
+    }
+}
+
+priv fn parse_format(name: str) -> Option<TextFormat> {
+    if name == "plain" { return .Some(.Plain) }
+    if name == "slug" { return .Some(.Slug) }
+    if name == "url" { return .Some(.Url) }
+    .None
+}
+
+priv fn kind_name(kind: FieldKind) -> str {
+    match kind {
+        .Text(_) => "text",
+        .Integer(_) => "integer",
+        .Boolean => "boolean",
+        .Enum(_) => "enum",
+        .Record(_) => "record",
+    }
+}
+
+priv fn single_error(code: str, path: str, message: str) -> ValidationError {
+    let issue = ValidationIssue { code: code.clone(), path: path.clone(), message: message.clone() }
+    ValidationError { code: code.clone(), path: path.clone(), message: message.clone(), issues: [issue] }
+}
+
+priv fn finalize_issues(issues: Vec<ValidationIssue>) fails { ValidationError } {
+    if issues.is_empty() { return }
+    let first = issues[0].clone()
+    fail ValidationError {
+        code: first.code,
+        path: first.path,
+        message: first.message,
+        issues: issues.clone(),
+    }
+}
+
+priv fn is_integer_syntax(text: str) -> bool {
+    if text.is_empty() { return false }
+    let start: u64 = if text.byte(0) == 45 { 1 } else { 0 }
+    if start >= text.len() { return false }
+    for i in start..text.len() {
+        if !is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn validate_record_value(fields: Vec<Field>, value: std.json.Value, base_path: str, mut issues: Vec<ValidationIssue>) {
+    let .Object { keys, values } = value else {
+        issues.push(ValidationIssue {
+            code: "invalid_type",
+            path: base_path.clone(),
+            message: "expected JSON object",
+        })
+        return
+    }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..fields.len() {
+        known.insert(fields[i].key.clone(), i)
+    }
+    // Index incoming object entries, flagging duplicate keys and unknown properties.
+    let present: Map<str, u64> = Map.new()
+    let duplicates: Vec<str> = []
+    let unknowns: Vec<str> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if present.contains(k) {
+            if !duplicates.contains(k) { duplicates.push(k.clone()) }
+        } else {
+            present.insert(k.clone(), i)
+            if !known.contains(k) {
+                unknowns.push(k.clone())
+            }
+        }
+    }
+    // Validate declared fields in deterministic schema order.
+    for field in fields {
+        let field_path = pointer_push(base_path, field.key)
+        match present.lookup(field.key) {
+            .None => {
+                if field.required {
+                    issues.push(ValidationIssue {
+                        code: "missing_required",
+                        path: field_path,
+                        message: "required field is missing",
+                    })
+                }
+            },
+            .Some(idx) => {
+                validate_field_value(field, values.get(idx), field_path, mut issues)
+            },
+        }
+    }
+    // Report duplicate and unknown keys in sorted order for deterministic output.
+    duplicates.sort()
+    for dup in duplicates {
+        issues.push(ValidationIssue {
+            code: "duplicate_property",
+            path: pointer_push(base_path, dup),
+            message: "duplicate property in JSON object",
+        })
+    }
+    unknowns.sort()
+    for extra in unknowns {
+        issues.push(ValidationIssue {
+            code: "unknown_property",
+            path: pointer_push(base_path, extra),
+            message: "unknown property is not defined in schema",
+        })
+    }
+}
+
+priv fn validate_field_value(field: Field, value: std.json.Value, path: str, mut issues: Vec<ValidationIssue>) {
+    if value is .Null {
+        issues.push(ValidationIssue {
+            code: "null_not_allowed",
+            path: path.clone(),
+            message: "null value is not allowed",
+        })
+        return
+    }
+    match field.kind {
+        .Text(constraints) => {
+            let .Str { value: text } = value else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: path.clone(),
+                    message: "expected string",
+                })
+                return
+            }
+            let n = scalar_len(text)
+            if constraints.min_length is .Some(min) {
+                if n < min {
+                    issues.push(ValidationIssue {
+                        code: "too_short",
+                        path: path.clone(),
+                        message: "text length is below minimum",
+                    })
+                }
+            }
+            if constraints.max_length is .Some(max) {
+                if n > max {
+                    issues.push(ValidationIssue {
+                        code: "too_long",
+                        path: path.clone(),
+                        message: "text length exceeds maximum",
+                    })
+                }
+            }
+            match constraints.format {
+                .Plain => (),
+                .Slug => {
+                    if !valid_slug(text) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_format",
+                            path: path.clone(),
+                            message: "text must be a normalized slug",
+                        })
+                    }
+                },
+                .Url => {
+                    if !valid_url(text) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_format",
+                            path: path.clone(),
+                            message: "text must be a valid http or https URL",
+                        })
+                    }
+                },
+            }
+        },
+        .Integer(constraints) => {
+            let .Number { value: num } = value else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: path.clone(),
+                    message: "expected integer",
+                })
+                return
+            }
+            match value.as_i64() {
+                .Some(n) => {
+                    if constraints.min is .Some(lo) {
+                        if n < lo {
+                            issues.push(ValidationIssue {
+                                code: "out_of_range",
+                                path: path.clone(),
+                                message: "integer is below minimum",
+                            })
+                            return
+                        }
+                    }
+                    if constraints.max is .Some(hi) {
+                        if n > hi {
+                            issues.push(ValidationIssue {
+                                code: "out_of_range",
+                                path: path.clone(),
+                                message: "integer exceeds maximum",
+                            })
+                        }
+                    }
+                },
+                .None => {
+                    if is_integer_syntax(num.text) {
+                        issues.push(ValidationIssue {
+                            code: "out_of_range",
+                            path: path.clone(),
+                            message: "integer is outside signed 64-bit bounds",
+                        })
+                    } else {
+                        issues.push(ValidationIssue {
+                            code: "invalid_type",
+                            path: path.clone(),
+                            message: "expected integer",
+                        })
+                    }
+                },
+            }
+        },
+        .Boolean => {
+            if !(value is .Bool { .. }) {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: path.clone(),
+                    message: "expected boolean",
+                })
+            }
+        },
+        .Enum(constraints) => {
+            let .Str { value: text } = value else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: path.clone(),
+                    message: "expected string enum value",
+                })
+                return
+            }
+            if !constraints.values.contains(text) {
+                issues.push(ValidationIssue {
+                    code: "invalid_enum_value",
+                    path: path.clone(),
+                    message: "value is not an allowed enum option",
+                })
+            }
+        },
+        .Record(nested) => {
+            validate_record_value(nested, value, path, mut issues)
+        },
+    }
+}
+
+priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fails { RegisterError } {
+    if depth > MAX_RECORD_DEPTH {
+        fail .MaxDepthExceeded { path: base_path.clone(), limit: MAX_RECORD_DEPTH }
+    }
+    let seen: Set<str> = Set.new()
+    for field in fields {
+        let path = pointer_push(base_path, field.key)
+        if !valid_key(field.key) {
+            fail .InvalidFieldKey { path, key: field.key.clone() }
+        }
+        if !seen.insert(field.key.clone()) {
+            fail .DuplicateFieldKey { path }
+        }
+        if !valid_label(field.label) {
+            fail .InvalidLabel { path }
+        }
+        if !valid_help(field.help) {
+            fail .InvalidHelp { path }
+        }
+        match field.kind {
+            .Text(c) => {
+                if c.min_length is .Some(lo) {
+                    if lo < 0 {
+                        fail .InvalidBounds { path: path.clone(), reason: "negative min_length" }
+                    }
+                }
+                if c.max_length is .Some(hi) {
+                    if hi < 0 {
+                        fail .InvalidBounds { path: path.clone(), reason: "negative max_length" }
+                    }
+                }
+                if c.min_length is .Some(lo) {
+                    if c.max_length is .Some(hi) {
+                        if lo > hi {
+                            fail .InvalidBounds { path: path.clone(), reason: "min_length exceeds max_length" }
+                        }
+                    }
+                }
+                if c.max_length is .Some(hi) {
+                    if hi == 0 && !(c.format is .Plain) {
+                        fail .InvalidBounds { path: path.clone(), reason: "max_length 0 is incompatible with non-plain format" }
+                    }
+                }
+            },
+            .Integer(c) => {
+                if c.min is .Some(lo) {
+                    if c.max is .Some(hi) {
+                        if lo > hi {
+                            fail .InvalidBounds { path: path.clone(), reason: "min exceeds max" }
+                        }
+                    }
+                }
+            },
+            .Boolean => (),
+            .Enum(c) => {
+                if c.values.is_empty() {
+                    fail .EmptyEnum { path: path.clone() }
+                }
+                let unique: Set<str> = Set.new()
+                for opt in c.values {
+                    if !valid_enum_option(opt) {
+                        fail .InvalidEnumValue { path: path.clone(), value: opt.clone() }
+                    }
+                    if !unique.insert(opt.clone()) {
+                        fail .DuplicateEnumValue { path: path.clone(), value: opt.clone() }
+                    }
+                }
+            },
+            .Record(nested) => {
+                validate_field_list(nested, path, depth + 1)?
+            },
+        }
+        if field.default is .Some(default_val) {
+            let default_issues: Vec<ValidationIssue> = []
+            validate_field_value(field, default_val, path, mut default_issues)
+            if !default_issues.is_empty() {
+                fail .InvalidDefault { path, error: default_issues[0].clone() }
+            }
+        }
+    }
+}
+
+pub fn Schema.validate_definition(schema: Schema) fails { RegisterError } {
+    if !valid_key(schema.type_key) {
+        fail .InvalidTypeKey { key: schema.type_key.clone() }
+    }
+    if schema.version < 1 {
+        fail .InvalidVersion { version: schema.version }
+    }
+    if !valid_label(schema.label) {
+        fail .InvalidLabel { path: "" }
+    }
+    if !valid_help(schema.help) {
+        fail .InvalidHelp { path: "" }
+    }
+    validate_field_list(schema.fields, "", 0)?
+}
+
+pub fn Schema.validate_value(schema: Schema, value: std.json.Value) fails { ValidationError } {
+    let issues: Vec<ValidationIssue> = []
+    validate_record_value(schema.fields, value, "", mut issues)
+    finalize_issues(issues)?
+}
+
+priv fn parse_json_strict(raw: str) -> std.json.Value fails { ValidationError } {
+    if raw.contains("\0") {
+        fail single_error("malformed_json", "", "JSON payload contains NUL byte")
+    }
+    std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail single_error("malformed_json", "", "content is not valid JSON"),
+    }
+}
+
+pub fn Schema.validate_json(schema: Schema, raw: str) fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.validate_value(value)?
+}
+
+// Canonical JSON serialization:
+// - Object keys are emitted in strict ASCII lexicographical order.
+// - Schemas in a Registry are sorted by (type_key ascending, version ascending).
+// - Field order within records and enum value order are preserved as declared.
+priv fn write_canonical_value(mut w: std.json.Writer, value: std.json.Value) {
+    match value {
+        .Null => w.null(),
+        .Bool { value: b } => w.bool(b),
+        .Number { value: n } => {
+            w.raw(n.text) catch { std.json.Bad { .. } => w.null() }
+        },
+        .Str { value: s } => w.str(s),
+        .List { items } => {
+            w.begin_array()
+            for i in 0..items.len() {
+                write_canonical_value(mut w, items.get(i))
+            }
+            w.end_array()
+        },
+        .Object { keys, values } => {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            let order: Vec<u64> = []
+            for i in 0..count { order.push(i) }
+            order.sort_by { a, b =>
+                let ka = keys.get(a)
+                let kb = keys.get(b)
+                if ka < kb {
+                    Ordering.Less
+                } else if ka > kb {
+                    Ordering.Greater
+                } else if a < b {
+                    Ordering.Less
+                } else if a > b {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            w.begin_object()
+            for idx in order {
+                w.key(keys.get(idx))
+                write_canonical_value(mut w, values.get(idx))
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_field(mut w: std.json.Writer, field: Field) {
+    w.begin_object()
+    w.key("constraints")
+    w.begin_object()
+    match field.kind {
+        .Text(c) => {
+            w.field_str("format", format_name(c.format))
+            if c.max_length is .Some(hi) { w.field_i64("max_length", hi) }
+            if c.min_length is .Some(lo) { w.field_i64("min_length", lo) }
+        },
+        .Integer(c) => {
+            if c.max is .Some(hi) { w.field_i64("max", hi) }
+            if c.min is .Some(lo) { w.field_i64("min", lo) }
+        },
+        .Boolean => (),
+        .Enum(c) => {
+            w.key("values")
+            w.begin_array()
+            for v in c.values { w.str(v) }
+            w.end_array()
+        },
+        .Record(nested) => {
+            w.key("fields")
+            w.begin_array()
+            for child in nested { write_field(mut w, child) }
+            w.end_array()
+        },
+    }
+    w.end_object()
+    if field.default is .Some(val) {
+        w.key("default")
+        write_canonical_value(mut w, val)
+    }
+    w.field_str("help", field.help)
+    w.field_str("key", field.key)
+    w.field_str("kind", kind_name(field.kind))
+    w.field_str("label", field.label)
+    w.field_bool("required", field.required)
+    w.end_object()
+}
+
+priv fn write_schema(mut w: std.json.Writer, schema: Schema) {
+    w.begin_object()
+    w.key("fields")
+    w.begin_array()
+    for field in schema.fields { write_field(mut w, field) }
+    w.end_array()
+    w.field_str("help", schema.help)
+    w.field_str("label", schema.label)
+    w.field_str("type_key", schema.type_key)
+    w.field_i64("version", schema.version)
+    w.end_object()
+}
+
+pub fn Schema.to_json(schema: Schema) -> str {
+    let w = std.json.Writer.new()
+    write_schema(mut w, schema)
+    w.finish()
+}
+
+priv fn object_map(value: std.json.Value, path: str) -> Map<str, std.json.Value> fails { ValidationError } {
+    let .Object { keys, values } = value else {
+        fail single_error("invalid_type", path, "expected JSON object")
+    }
+    let out: Map<str, std.json.Value> = Map.new()
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if out.contains(k) {
+            fail single_error("duplicate_property", pointer_push(path, k), "duplicate property in JSON object")
+        }
+        out.insert(k.clone(), values.get(i).clone())
+    }
+    out
+}
+
+priv fn reject_extra_keys(obj: Map<str, std.json.Value>, allowed: Vec<str>, path: str) fails { ValidationError } {
+    let extras: Vec<str> = []
+    for k in obj.keys_view() {
+        if !allowed.contains(k) { extras.push(k.clone()) }
+    }
+    if !extras.is_empty() {
+        extras.sort()
+        fail single_error("unknown_property", pointer_push(path, extras[0]), "unknown property in schema JSON")
+    }
+}
+
+priv fn req_str(obj: Map<str, std.json.Value>, key: str, base: str) -> str fails { ValidationError } {
+    let path = pointer_push(base, key)
+    let .Some(val) = obj.lookup(key) else {
+        fail single_error("missing_required", path, "required string is missing")
+    }
+    let .Str { value } = val else {
+        fail single_error("invalid_type", path, "expected string")
+    }
+    value
+}
+
+priv fn req_i64(obj: Map<str, std.json.Value>, key: str, base: str) -> i64 fails { ValidationError } {
+    let path = pointer_push(base, key)
+    let .Some(val) = obj.lookup(key) else {
+        fail single_error("missing_required", path, "required integer is missing")
+    }
+    let .Some(n) = val.as_i64() else {
+        fail single_error("invalid_type", path, "expected signed 64-bit integer")
+    }
+    n
+}
+
+priv fn opt_i64(obj: Map<str, std.json.Value>, key: str, base: str) -> Option<i64> fails { ValidationError } {
+    let .Some(val) = obj.lookup(key) else { return .None }
+    let path = pointer_push(base, key)
+    let .Some(n) = val.as_i64() else {
+        fail single_error("invalid_type", path, "expected signed 64-bit integer")
+    }
+    .Some(n)
+}
+
+priv fn req_bool(obj: Map<str, std.json.Value>, key: str, base: str) -> bool fails { ValidationError } {
+    let path = pointer_push(base, key)
+    let .Some(val) = obj.lookup(key) else {
+        fail single_error("missing_required", path, "required boolean is missing")
+    }
+    let .Bool { value } = val else {
+        fail single_error("invalid_type", path, "expected boolean")
+    }
+    value
+}
+
+priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field fails { ValidationError } {
+    if depth > MAX_RECORD_DEPTH {
+        fail single_error("max_depth_exceeded", path, "nested record exceeds maximum depth")
+    }
+    let obj = object_map(value, path)?
+    reject_extra_keys(obj, ["constraints", "default", "help", "key", "kind", "label", "required"], path)?
+    let key = req_str(obj, "key", path)?
+    let label = req_str(obj, "label", path)?
+    let help = match obj.lookup("help") {
+        .None => "",
+        .Some(v) => {
+            let .Str { value: s } = v else {
+                fail single_error("invalid_type", pointer_push(path, "help"), "expected string")
+            }
+            s
+        },
+    }
+    let required = req_bool(obj, "required", path)?
+    let default = obj.lookup("default")
+    let kind_str = req_str(obj, "kind", path)?
+    let c_path = pointer_push(path, "constraints")
+    let .Some(c_val) = obj.lookup("constraints") else {
+        fail single_error("missing_required", c_path, "required constraints object is missing")
+    }
+    let c_obj = object_map(c_val, c_path)?
+    let kind: FieldKind = if kind_str == "text" {
+        reject_extra_keys(c_obj, ["format", "max_length", "min_length"], c_path)?
+        let fmt_str = match c_obj.lookup("format") {
+            .None => "plain",
+            .Some(v) => {
+                let .Str { value: s } = v else {
+                    fail single_error("invalid_type", pointer_push(c_path, "format"), "expected string")
+                }
+                s
+            },
+        }
+        let .Some(format) = parse_format(fmt_str) else {
+            fail single_error("invalid_enum_value", pointer_push(c_path, "format"), "unknown text format")
+        }
+        .Text(TextConstraints {
+            min_length: opt_i64(c_obj, "min_length", c_path)?,
+            max_length: opt_i64(c_obj, "max_length", c_path)?,
+            format,
+        })
+    } else if kind_str == "integer" {
+        reject_extra_keys(c_obj, ["max", "min"], c_path)?
+        .Integer(IntegerConstraints {
+            min: opt_i64(c_obj, "min", c_path)?,
+            max: opt_i64(c_obj, "max", c_path)?,
+        })
+    } else if kind_str == "boolean" {
+        reject_extra_keys(c_obj, [], c_path)?
+        .Boolean
+    } else if kind_str == "enum" {
+        reject_extra_keys(c_obj, ["values"], c_path)?
+        let v_path = pointer_push(c_path, "values")
+        let .Some(v_val) = c_obj.lookup("values") else {
+            fail single_error("missing_required", v_path, "required enum values array is missing")
+        }
+        let .List { items } = v_val else {
+            fail single_error("invalid_type", v_path, "expected array of strings")
+        }
+        let vals: Vec<str> = []
+        for i in 0..items.len() {
+            let .Str { value: s } = items.get(i) else {
+                fail single_error("invalid_type", pointer_push(v_path, std.text.show(i)), "expected string")
+            }
+            vals.push(s.clone())
+        }
+        .Enum(EnumConstraints { values: vals })
+    } else if kind_str == "record" {
+        reject_extra_keys(c_obj, ["fields"], c_path)?
+        let f_path = pointer_push(c_path, "fields")
+        let .Some(f_val) = c_obj.lookup("fields") else {
+            fail single_error("missing_required", f_path, "required nested fields array is missing")
+        }
+        let .List { items } = f_val else {
+            fail single_error("invalid_type", f_path, "expected array of fields")
+        }
+        let nested: Vec<Field> = []
+        for i in 0..items.len() {
+            nested.push(parse_field_json(items.get(i), pointer_push(f_path, std.text.show(i)), depth + 1)?)
+        }
+        .Record(nested)
+    } else {
+        fail single_error("invalid_enum_value", pointer_push(path, "kind"), "unknown field kind")
+    }
+    Field { key, label, help, required, default, kind }
+}
+
+priv fn parse_schema_value(value: std.json.Value, path: str) -> Schema fails { ValidationError, RegisterError } {
+    let obj = object_map(value, path)?
+    reject_extra_keys(obj, ["fields", "help", "label", "type_key", "version"], path)?
+    let type_key = req_str(obj, "type_key", path)?
+    let version = req_i64(obj, "version", path)?
+    let label = req_str(obj, "label", path)?
+    let help = match obj.lookup("help") {
+        .None => "",
+        .Some(v) => {
+            let .Str { value: s } = v else {
+                fail single_error("invalid_type", pointer_push(path, "help"), "expected string")
+            }
+            s
+        },
+    }
+    let f_path = pointer_push(path, "fields")
+    let .Some(f_val) = obj.lookup("fields") else {
+        fail single_error("missing_required", f_path, "required fields array is missing")
+    }
+    let .List { items } = f_val else {
+        fail single_error("invalid_type", f_path, "expected array of fields")
+    }
+    let fields: Vec<Field> = []
+    for i in 0..items.len() {
+        fields.push(parse_field_json(items.get(i), pointer_push(f_path, std.text.show(i)), 0)?)
+    }
+    let schema = Schema { type_key, version, label, help, fields }
+    schema.validate_definition()?
+    schema
+}
+
+pub fn Schema.from_json(raw: str) -> Schema fails { ValidationError, RegisterError } {
+    let value = parse_json_strict(raw)?
+    parse_schema_value(value, "")?
+}
+
+pub fn Registry.new() -> Registry {
+    Registry { schemas: [] }
+}
+
+pub fn Registry.len(reg: Registry) -> u64 {
+    reg.schemas.len()
+}
+
+pub fn Registry.list(reg: Registry) -> Vec<Schema> {
+    reg.schemas.clone()
+}
+
+priv fn compare_schema(a: Schema, b: Schema) -> Ordering {
+    if a.type_key < b.type_key {
+        Ordering.Less
+    } else if a.type_key > b.type_key {
+        Ordering.Greater
+    } else if a.version < b.version {
+        Ordering.Less
+    } else if a.version > b.version {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Register an immutable `(type_key, version)` definition. Rejects invalid definitions and
+/// any duplicate registration claiming the same `(type_key, version)`.
+pub fn Registry.register(mut reg: Registry, schema: Schema) fails { RegisterError } {
+    schema.validate_definition()?
+    for existing in reg.schemas {
+        if existing.type_key == schema.type_key && existing.version == schema.version {
+            fail .DuplicateSchema {
+                type_key: schema.type_key.clone(),
+                version: schema.version,
+            }
+        }
+    }
+    reg.schemas.push(schema.clone())
+    reg.schemas.sort_by { a, b => compare_schema(a, b) }
+}
+
+pub fn Registry.get(reg: Registry, type_key: str, version: i64) -> Option<Schema> {
+    for schema in reg.schemas {
+        if schema.type_key == type_key && schema.version == version {
+            return .Some(schema.clone())
+        }
+    }
+    .None
+}
+
+pub fn Registry.latest(reg: Registry, type_key: str) -> Option<Schema> {
+    let found: Option<Schema> = .None
+    for schema in reg.schemas {
+        if schema.type_key == type_key {
+            found = .Some(schema.clone())
+        }
+    }
+    found
+}
+
+pub fn Registry.versions(reg: Registry, type_key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for schema in reg.schemas {
+        if schema.type_key == type_key {
+            out.push(schema.version)
+        }
+    }
+    out
+}
+
+pub fn Registry.validate_value(reg: Registry, type_key: str, version: i64, value: std.json.Value) fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.validate_value(value)?
+}
+
+pub fn Registry.validate_json(reg: Registry, type_key: str, version: i64, raw: str) fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.validate_json(raw)?
+}
+
+/// Emit a deterministic, canonically ordered JSON description of all registered schemas.
+pub fn Registry.to_json(reg: Registry) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("schemas")
+    w.begin_array()
+    for schema in reg.schemas {
+        write_schema(mut w, schema)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn Registry.from_json(raw: str) -> Registry fails { ValidationError, RegisterError } {
+    let value = parse_json_strict(raw)?
+    let obj = object_map(value, "")?
+    reject_extra_keys(obj, ["schemas"], "")?
+    let .Some(list_val) = obj.lookup("schemas") else {
+        fail single_error("missing_required", "/schemas", "required schemas array is missing")
+    }
+    let .List { items } = list_val else {
+        fail single_error("invalid_type", "/schemas", "expected array of schemas")
+    }
+    let reg = Registry.new()
+    for i in 0..items.len() {
+        let schema = parse_schema_value(items.get(i), pointer_push("/schemas", std.text.show(i)))?
+        reg.register(schema)?
+    }
+    reg
+}
+
+/// Sample root container schema (`index`, v1) for Space roots and section folders.
+pub fn index_v1() -> Schema {
+    Schema {
+        type_key: "index",
+        version: 1,
+        label: "Index",
+        help: "Container Entry organizing child Entries.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Optional section heading.",
+                required: false,
+                kind: .Text(TextConstraints { max_length: .Some(160) }),
+            },
+        ],
+    }
+}
+
+/// Sample `article` schema definition (v1) exercising every supported field kind and constraint.
+pub fn article_v1() -> Schema {
+    Schema {
+        type_key: "article",
+        version: 1,
+        label: "Article",
+        help: "Structured editorial article.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Headline shown to readers.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "summary",
+                label: "Summary",
+                help: "Optional short teaser text.",
+                required: false,
+                kind: .Text(TextConstraints { max_length: .Some(320), format: .Plain }),
+            },
+            Field {
+                key: "canonical_slug",
+                label: "Canonical Slug",
+                help: "Optional normalized slug identifier.",
+                required: false,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(64), format: .Slug }),
+            },
+            Field {
+                key: "source_url",
+                label: "Source URL",
+                help: "Optional external reference URL.",
+                required: false,
+                kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
+            },
+            Field {
+                key: "reading_minutes",
+                label: "Reading Minutes",
+                help: "Estimated reading duration in minutes.",
+                required: true,
+                default: default_integer(5),
+                kind: .Integer(IntegerConstraints { min: .Some(0), max: .Some(240) }),
+            },
+            Field {
+                key: "featured",
+                label: "Featured",
+                help: "Highlight this article in editorial feeds.",
+                required: true,
+                default: default_boolean(false),
+                kind: .Boolean,
+            },
+            Field {
+                key: "category",
+                label: "Category",
+                help: "Primary editorial classification.",
+                required: true,
+                default: default_text("news"),
+                kind: .Enum(EnumConstraints { values: ["news", "guide", "release"] }),
+            },
+            Field {
+                key: "author",
+                label: "Author",
+                help: "Nested byline details.",
+                required: true,
+                kind: .Record([
+                    Field {
+                        key: "name",
+                        label: "Name",
+                        help: "Author display name.",
+                        required: true,
+                        kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(120), format: .Plain }),
+                    },
+                    Field {
+                        key: "bio",
+                        label: "Bio",
+                        help: "Optional short biography.",
+                        required: false,
+                        kind: .Text(TextConstraints { max_length: .Some(500), format: .Plain }),
+                    },
+                    Field {
+                        key: "website",
+                        label: "Website",
+                        help: "Optional author website URL.",
+                        required: false,
+                        kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
+                    },
+                ]),
+            },
+        ],
+    }
+}
+
+/// Build a registry pre-populated with the sample `index` (v1) and `article` (v1) schemas.
+pub fn sample_registry() -> Registry fails { RegisterError } {
+    let reg = Registry.new()
+    reg.register(index_v1())?
+    reg.register(article_v1())?
+    reg
+}

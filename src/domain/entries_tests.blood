@@ -199,8 +199,8 @@ test "two editors read the same version, only the winner appends a revision" {
             .Text(b.draft_id.clone()), .Text(a.key.space_id.clone()), .Text(a.key.id.clone()),
         ])) is .Err(.Constraint)
         assert (try other.execute("""
-            INSERT OR REPLACE INTO revisions
-            SELECT space_id, entry_id, id, slug, author_id, created_ms, schema_version, '{}'
+            INSERT OR REPLACE INTO revisions (space_id, entry_id, id, type_key, slug, author_id, created_ms, schema_version, content)
+            SELECT space_id, entry_id, id, type_key, slug, author_id, created_ms, schema_version, '{}'
             FROM revisions WHERE space_id = ? AND id = ?
             """, [.Text(a.key.space_id.clone()), .Text(a.draft_id.clone())])) is .Err(.Constraint)
         assert revision(mut db, a.key, a.draft_id)?.snapshot == draft("a")

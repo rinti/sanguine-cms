@@ -258,7 +258,8 @@ function accessFixture({ db, space, user, manage }) {
     for (const [id, parent] of [["news", root_id], ["story", "news"]]) {
       store.prepare(`INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
         VALUES(?,?,?,0,?,'en','article',1,?)`).run(space, id, parent, id, id)
-      store.prepare("INSERT INTO revisions VALUES(?,?,?,?,?,0,1,'{}')").run(space, id, id, id, editor)
+      store.prepare(`INSERT INTO revisions (space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+        VALUES(?,?,?,'article',?,?,0,1,'{}')`).run(space, id, id, id, editor)
     }
     store.prepare("INSERT INTO asset_folders VALUES(?,?,NULL)").run(space, "photos")
     store.exec("COMMIT")

@@ -32,7 +32,8 @@ class Policy(IdentityFixture):
                 for key, parent, pos in [("a", root, 0), ("b", root, 1), ("c", root, 2), ("d", "b", 0)]:
                     db.execute("""INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
                                   VALUES (?,?,?,?,?,'en','article',1,?)""", (space, key, parent, pos, key, key))
-                    db.execute("INSERT INTO revisions VALUES (?,?,?,?,?,0,1,'{}')",
+                    db.execute("""INSERT INTO revisions (space_id,id,entry_id,type_key,slug,author_id,created_ms,schema_version,content)
+                                  VALUES (?,?,?,'article',?,?,0,1,'{}')""",
                                (space, key, key, key, self.editor if space == self.space else self.foreign))
                 for key, parent in [("f", None), ("g", "f"), ("h", None)]:
                     db.execute("INSERT INTO asset_folders VALUES (?,?,?)", (space, key, parent))

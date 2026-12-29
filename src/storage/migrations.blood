@@ -330,6 +330,32 @@ priv fn migrations() -> Vec<Migration> {
                 "UPDATE assets SET focal_x = 0.5, focal_y = 0.5 WHERE mime_type LIKE 'image/%' AND focal_x IS NULL AND focal_y IS NULL",
             ],
         },
+        Migration {
+            version: 8,
+            name: "revision type key",
+            statements: [
+                "DROP TRIGGER immutable_revision",
+                "ALTER TABLE revisions ADD COLUMN type_key TEXT NOT NULL DEFAULT ''",
+                """
+                UPDATE revisions
+                SET type_key = (
+                    SELECT e.type_key FROM entries e
+                    WHERE e.space_id = revisions.space_id AND e.id = revisions.entry_id
+                )
+                WHERE type_key = ''
+                """,
+                """
+                CREATE TRIGGER immutable_revision BEFORE UPDATE ON revisions
+                BEGIN SELECT RAISE(ABORT, 'immutable revision'); END
+                """,
+                """
+                CREATE TRIGGER check_revision_type_key BEFORE INSERT ON revisions
+                WHEN length(NEW.type_key) = 0
+                  OR NEW.type_key <> (SELECT e.type_key FROM entries e WHERE e.space_id = NEW.space_id AND e.id = NEW.entry_id)
+                BEGIN SELECT RAISE(ABORT, 'invalid revision type_key'); END
+                """,
+            ],
+        },
     ]
 }
 

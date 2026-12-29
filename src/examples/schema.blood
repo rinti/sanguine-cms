@@ -1,0 +1,57 @@
+namespace sanguine.example.schema
+
+/// Run with blood run sanguine.example.schema.main. Uses an isolated in-memory store.
+pub fn main() needs { std.sys.Stdio }
+    fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error, sanguine.schema.RegisterError, sanguine.schema.ValidationError } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test } {
+        let registry = sanguine.schema.sample_registry()?
+        let catalog_json = registry.to_json()
+        let reloaded = sanguine.schema.Registry.from_json(catalog_json)?
+        let listed = reloaded.list()
+        let article_versions = reloaded.versions("article")
+        let .Some(latest_article) = reloaded.latest("article") else {
+            fail sanguine.entries.Error.Missing
+        }
+        let article_schema = sanguine.schema.Schema.from_json(latest_article.to_json())?
+
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let home = sanguine.entries.create_space_typed(
+            mut db,
+            reloaded,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "", author_id: "editor", created_ms: 1700000000000,
+                schema_version: 1, content: r#"{"title":"Editorial"}"#,
+            },
+        )?
+        let article = sanguine.entries.create_typed(
+            mut db,
+            reloaded,
+            home.key,
+            "en",
+            article_schema.type_key,
+            sanguine.entries.Draft {
+                slug: "welcome", author_id: "editor", created_ms: 1700000000001,
+                schema_version: article_schema.version,
+                content: r#"{"title":"Welcome to Sanguine","reading_minutes":3,"featured":false,"category":"news","author":{"name":"Ada Lovelace"}}"#,
+            },
+        )?
+        let updated = sanguine.entries.save_typed(
+            mut db,
+            reloaded,
+            article.key,
+            article.version,
+            sanguine.entries.Draft {
+                slug: "welcome", author_id: "editor", created_ms: 1700000000002,
+                schema_version: article_schema.version,
+                content: r#"{"title":"Welcome to Sanguine","summary":"Typed editorial content.","reading_minutes":4,"featured":true,"category":"guide","author":{"name":"Ada Lovelace","website":"https://ada.example.org"}}"#,
+            },
+        )?
+        let rev = sanguine.entries.revision(mut db, updated.key, updated.draft_id)?
+        std.sys.Stdio.write_out(
+            "registered=${listed.len()} article_versions=${article_versions.len()}\nschemas $catalog_json\nrevision ${rev.type_key}@v${rev.snapshot.schema_version} ${rev.snapshot.content}\n",
+        )?
+    }
+}
