@@ -17,7 +17,7 @@ pruning or audit HTTP route.
 
 | Actions | Target and context |
 | --- | --- |
-| `space.create`, `entry.create`, `entry.save`, `entry.reserve` | Root or affected Entry and its exact draft revision. A reservation records a storage change and does not authorize public delivery. |
+| `space.create`, `entry.create`, `entry.save`, `entry.schema_upgrade`, `entry.reserve` | Root or affected Entry and its exact draft revision. Schema upgrades append a new draft revision without mutating history or published pointers. A reservation records a storage change and does not authorize public delivery. |
 | `entry.move`, `entry.reorder` | Moved Entry, working revision and both parent IDs. Sibling shifts are part of the same event. Unchanged placement emits nothing. |
 | `principal.provision`, `principal.disable`, `credential.issue`, `credential.rotate`, `credential.revoke` | Affected principal. Rotation is one change. |
 | `group.create`, `group.delete`, `membership.add`, `membership.remove` | Group and policy scope, plus the member principal for membership changes. |

@@ -23,6 +23,8 @@ priv enum Command {
     Identity(AccessCommand),
     /// Claim, settle or inspect Space outbox jobs locally.
     Jobs(JobCommand),
+    /// Migrate Space Entry drafts across registered schema versions locally.
+    Schema(SchemaCommand),
     /// Show command usage.
     Help,
     /// Print the Sanguine version.
@@ -63,7 +65,7 @@ priv fn execute(command: Command) -> u8
             std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Long))?
         },
         .Version => std.sys.Stdio.write_out("$VERSION\n")?,
-        .Config | .Serve | .Migrate | .Status | .Identity(_) | .Jobs(_) => {
+        .Config | .Serve | .Migrate | .Status | .Identity(_) | .Jobs(_) | .Schema(_) => {
             let cfg = config.load() catch {
                 config.Invalid { message } => {
                     std.sys.Stdio.eprintln("sanguine: $message")
@@ -72,6 +74,7 @@ priv fn execute(command: Command) -> u8
             }
             if command is .Identity(action) { return administer(cfg.db_path, action)? }
             if command is .Jobs(action) { return run_jobs(cfg.db_path, action)? }
+            if command is .Schema(action) { return run_schema(cfg.db_path, action)? }
             if command is .Serve { return transport.serve(cfg) }
             if !(command is .Config) {
                 return database(cfg.db_path, command is .Migrate)?

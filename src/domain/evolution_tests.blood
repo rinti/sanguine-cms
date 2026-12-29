@@ -1,0 +1,871 @@
+namespace sanguine.schema
+
+priv fn identity_transform(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    .Ok(doc.clone())
+}
+
+priv fn broken_missing_field_transform(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    // Drops required `alt_text` from nested `image` Parts instead of renaming `caption`.
+    let nested: Vec<str> = ["left", "right", "items", "photos"]
+    let renamed = rename_nested_part_field(doc, "body", nested, "image", "caption", "wrong_key")
+    .Ok(renamed)
+}
+
+priv fn explicit_error_transform(_doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    .Err(ValidationError {
+        code: "incompatible_data",
+        path: "/body/0/value",
+        message: "legacy part cannot be upgraded automatically",
+        issues: [
+            ValidationIssue {
+                code: "incompatible_data",
+                path: "/body/0/value",
+                message: "legacy part cannot be upgraded automatically",
+            },
+        ],
+    })
+}
+
+priv fn rich_v1() -> Schema {
+    Schema {
+        type_key: "rich_note",
+        version: 1,
+        label: "Rich Note",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                kind: .RichText(RichTextConstraints.with_entry_links(["article"])),
+            },
+        ],
+    }
+}
+
+priv fn rich_v2() -> Schema {
+    Schema {
+        type_key: "rich_note",
+        version: 2,
+        label: "Rich Note",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+            },
+            Field {
+                key: "content",
+                label: "Content",
+                required: true,
+                kind: .RichText(RichTextConstraints {
+                    blocks: ["paragraph"],
+                    marks: ["strong"],
+                    links: false,
+                    entry_links: true,
+                    allowed_types: ["article"],
+                    max_depth: 4,
+                    max_chars: 100,
+                }),
+            },
+        ],
+    }
+}
+
+priv fn rich_v1_to_v2(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    .Ok(json_object_rename_key(doc, "body", "content"))
+}
+
+priv fn drop_ref_v1() -> Schema {
+    Schema {
+        type_key: "ref_holder",
+        version: 1,
+        label: "Reference Holder",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+            },
+            Field {
+                key: "target",
+                label: "Target",
+                required: false,
+                kind: .EntryRef(EntryRefConstraints { allowed_types: ["article"], multiple: false }),
+            },
+        ],
+    }
+}
+
+priv fn drop_ref_v2() -> Schema {
+    Schema {
+        type_key: "ref_holder",
+        version: 2,
+        label: "Reference Holder",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+            },
+        ],
+    }
+}
+
+priv fn drop_ref_v1_to_v2(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    .Ok(json_object_remove(doc, "target"))
+}
+
+priv fn collect_part_ids_in_list(list_val: std.json.Value, mut out: Vec<str>) {
+    let .List { items } = list_val else { return }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if json_object_get(item, "id") is .Some(std.json.Value.Str { value: pid }) {
+            out.push(pid)
+        }
+        if json_object_get(item, "value") is .Some(std.json.Value.Object { keys, values }) {
+            let count = std.num.min<u64>(keys.len(), values.len())
+            for j in 0..count {
+                let v = values.get(j)
+                if v is .List { .. } {
+                    collect_part_ids_in_list(v, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn evolution_collect_part_ids(raw: str, root_field: str) -> Vec<str> fails { ValidationError } {
+    let parsed = parse_json_strict(raw)?
+    let ids: Vec<str> = []
+    if json_object_get(parsed, root_field) is .Some(list_val) {
+        collect_part_ids_in_list(list_val, mut ids)
+    }
+    ids
+}
+
+test "transform registry rejects cycles, downgrades, non-adjacent hops, invalid keys, and duplicates" {
+    let reg = TransformRegistry.new()
+
+    // Invalid type key and invalid versions
+    let bad_key = try reg.register("Bad Key", 1, 2, identity_transform)
+    assert bad_key is .Err(TransformRegisterError.InvalidTypeKey { .. })
+    let bad_v0 = try reg.register("layout_page", 0, 1, identity_transform)
+    assert bad_v0 is .Err(TransformRegisterError.InvalidVersion { .. })
+    let bad_vmax = try reg.register("layout_page", std.i64.MAX, std.i64.MAX, identity_transform)
+    assert bad_vmax is .Err(TransformRegisterError.InvalidVersion { .. })
+
+    // Self-cycle and backward downgrade cycle
+    let self_cycle = try reg.register("layout_page", 2, 2, identity_transform)
+    assert self_cycle is .Err(TransformRegisterError.Cycle { .. })
+    assert (try reg.register("layout_page", 2, 1, identity_transform)) is .Err(TransformRegisterError.Cycle { .. })
+
+    // Non-adjacent jump (v1 -> v3)
+    let skip_hop = try reg.register("layout_page", 1, 3, identity_transform)
+    assert skip_hop is .Err(TransformRegisterError.NonAdjacentVersion { .. })
+
+    // Register valid adjacent hops out of order; verify deterministic chain and duplicate rejection
+    reg.register("layout_page", 2, 3, layout_page_v2_to_v3)?
+    reg.register("layout_page", 1, 2, layout_page_v1_to_v2)?
+    assert reg.len() == 2
+    assert reg.has_step("layout_page", 1)
+    assert reg.has_step("layout_page", 2)
+    assert !reg.has_step("layout_page", 3)
+    assert reg.can_upgrade("layout_page", 1, 3)
+    assert !reg.can_upgrade("layout_page", 1, 4)
+
+    let dup = try reg.register("layout_page", 1, 2, identity_transform)
+    assert dup is .Err(TransformRegisterError.DuplicateTransform { .. })
+
+    // Reverse edge after forward edge is also rejected as a cycle
+    let rev_cycle = try reg.register("layout_page", 2, 1, identity_transform)
+    assert rev_cycle is .Err(TransformRegisterError.Cycle { .. })
+
+    // Hop plan is strictly adjacent [1, 2]
+    let hops = reg.hops("layout_page", 1, 3)?
+    assert hops == [1, 2]
+    assert reg.hops("layout_page", 3, 3)? == []
+
+    // Missing hop produces structured missing_transform error
+    let missing = try reg.hops("layout_page", 1, 4)
+    assert missing is .Err(ValidationError { code: "missing_transform", path: "", .. })
+}
+
+test "multi-step nested Part rename across v1 -> v2 -> v3 preserves all Part IDs and validates history" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let reg = builtin_registry()?
+        let transforms = builtin_transforms()?
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let root = sanguine.entries.create_space_typed(
+            mut db,
+            reg,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "",
+                author_id: "editor",
+                created_ms: 100,
+                schema_version: 1,
+                content: r#"{"title":"Home"}"#,
+            },
+        )?
+        let root = sanguine.entries.publish_typed(mut db, reg, root.key, root.version, root.draft_id, "publisher", "r-pub")?
+
+        let v1_content = r#"{"title":"Showcase","body":[{"id":"cols_1","kind":"columns","value":{"left":[{"id":"sec_1","kind":"section","value":{"title":"Hero Section","items":[{"id":"gal_1","kind":"gallery","value":{"title":"Top Shots","photos":[{"id":"img_1","kind":"image","value":{"caption":"Sunrise over Alps","url":"https://cdn.example.org/sunrise.jpg"}},{"id":"img_2","kind":"image","value":{"caption":"Valley mist","url":"https://cdn.example.org/mist.jpg"}}]}},{"id":"par_1","kind":"paragraph","value":{"text":"Nested prose."}}]}}],"right":[{"id":"hd_1","kind":"heading","value":{"level":2,"text":"Aside"}}]}},{"id":"gal_top","kind":"gallery","value":{"photos":[{"id":"img_top","kind":"image","value":{"caption":"Cover photo","url":"https://cdn.example.org/cover.png"}}]}}]}"#
+
+        let page = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "layout_page",
+            sanguine.entries.Draft {
+                slug: "showcase",
+                author_id: "editor",
+                created_ms: 110,
+                schema_version: 1,
+                content: v1_content,
+            },
+        )?
+        let page = sanguine.entries.publish_typed(mut db, reg, page.key, page.version, page.draft_id, "publisher", "p-pub")?
+        let orig_pub_id = page.published_id ?? ""
+        let orig_pub_path = page.published_path ?? ""
+        assert !orig_pub_id.is_empty()
+        assert orig_pub_path == "/showcase"
+
+        let orig_part_ids = evolution_collect_part_ids(
+            sanguine.entries.revision(mut db, page.key, page.draft_id)?.snapshot.content,
+            "body",
+        )?
+        assert orig_part_ids == ["cols_1", "sec_1", "gal_1", "img_1", "img_2", "par_1", "hd_1", "gal_top", "img_top"]
+
+        // Capture SQLite counts before dry-run
+        let rev_count_before = db.query("SELECT count(*) FROM revisions", [])?[0][0]
+        let audit_count_before = db.query("SELECT count(*) FROM audit_events", [])?[0][0]
+        let outbox_count_before = db.query("SELECT count(*) FROM outbox", [])?[0][0]
+
+        // 1. Dry-run defaults to apply = false and leaves SQLite completely untouched
+        let dry = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+            },
+        )?
+        assert dry.mode == "dry_run"
+        assert dry.target_version == 3
+        assert dry.scanned == 1
+        assert dry.upgraded == 1
+        assert dry.already_current == 0
+        assert dry.skipped_conflict == 0
+        assert dry.failed == 0
+        assert db.query("SELECT count(*) FROM revisions", [])?[0][0] == rev_count_before
+        assert db.query("SELECT count(*) FROM audit_events", [])?[0][0] == audit_count_before
+        assert db.query("SELECT count(*) FROM outbox", [])?[0][0] == outbox_count_before
+        let still_v1 = sanguine.entries.read(mut db, page.key)?
+        assert still_v1.draft_id == orig_pub_id
+        assert still_v1.version == page.version
+
+        // 2. Apply v1 -> v2 -> v3
+        let applied = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                apply: true,
+                request_id: "upg-1",
+            },
+        )?
+        assert applied.mode == "apply"
+        assert applied.target_version == 3
+        assert applied.scanned == 1
+        assert applied.upgraded == 1
+        assert applied.already_current == 0
+        assert applied.skipped_conflict == 0
+        assert applied.failed == 0
+
+        let after = sanguine.entries.read(mut db, page.key)?
+        assert after.draft_id != orig_pub_id
+        assert after.version == page.version + 1
+        // Published pointer and path remain completely untouched
+        assert after.published_id == .Some(orig_pub_id.clone())
+        assert after.published_path == .Some(orig_pub_path.clone())
+
+        // New draft is v3, passes strict v3 persisted validation, and preserves every single Part ID
+        let v3_rev = sanguine.entries.revision(mut db, page.key, after.draft_id)?
+        assert v3_rev.snapshot.schema_version == 3
+        assert v3_rev.type_key == "layout_page"
+        reg.validate_persisted_json("layout_page", 3, v3_rev.snapshot.content)?
+        assert v3_rev.snapshot.content.contains("\"alt_text\":\"Sunrise over Alps\"")
+        assert v3_rev.snapshot.content.contains("\"source_url\":\"https://cdn.example.org/sunrise.jpg\"")
+        assert v3_rev.snapshot.content.contains("\"heading\":\"Hero Section\"")
+        assert !v3_rev.snapshot.content.contains("\"caption\"")
+        let v3_part_ids = evolution_collect_part_ids(v3_rev.snapshot.content, "body")?
+        assert v3_part_ids == orig_part_ids
+
+        // Historical v1 revision remains untouched and readable under v1
+        let v1_rev = sanguine.entries.revision(mut db, page.key, orig_pub_id)?
+        assert v1_rev.snapshot.schema_version == 1
+        reg.validate_persisted_json("layout_page", 1, v1_rev.snapshot.content)?
+        assert v1_rev.snapshot.content.contains("\"caption\":\"Sunrise over Alps\"")
+        assert v1_rev.snapshot.content.contains("\"title\":\"Hero Section\"")
+
+        // Audit + outbox event recorded atomically for the new revision
+        let events = db.query(
+            "SELECT action, target_id, revision_id, request_id FROM audit_events WHERE space_id = ? AND action = 'entry.schema_upgrade'",
+            [.Text(root.key.space_id.clone())],
+        )?
+        assert events.len() == 1
+        assert events[0][1] == sanguine.storage.Value.Text(page.key.id.clone())
+        assert events[0][2] == sanguine.storage.Value.Text(after.draft_id.clone())
+        assert events[0][3] == sanguine.storage.Value.Text("upg-1")
+        let outbox_rows = db.query(
+            "SELECT count(*) FROM outbox o JOIN audit_events a ON a.space_id = o.space_id AND a.event_id = o.event_id WHERE a.space_id = ? AND a.action = 'entry.schema_upgrade'",
+            [.Text(root.key.space_id.clone())],
+        )?
+        assert outbox_rows[0][0] == sanguine.storage.Value.Integer(1)
+
+        // 3. Re-running apply creates zero duplicate revisions
+        let rev_count_after_apply = db.query("SELECT count(*) FROM revisions", [])?[0][0]
+        let rerun = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                apply: true,
+            },
+        )?
+        assert rerun.scanned == 1
+        assert rerun.upgraded == 0
+        assert rerun.already_current == 1
+        assert rerun.skipped_conflict == 0
+        assert rerun.failed == 0
+        assert db.query("SELECT count(*) FROM revisions", [])?[0][0] == rev_count_after_apply
+        assert sanguine.entries.read(mut db, page.key)?.draft_id == after.draft_id
+    }
+}
+
+test "missing transform, invalid transform output, rich_text validation, and entry_ref validation leave entries untouched without leaking content" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let reg = builtin_registry()?
+        reg.register(rich_v1())?
+        reg.register(rich_v2())?
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let root = sanguine.entries.create_space_typed(
+            mut db,
+            reg,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "",
+                author_id: "editor",
+                created_ms: 100,
+                schema_version: 1,
+                content: r#"{"title":"Root"}"#,
+            },
+        )?
+
+        let secret_caption = "TOP_SECRET_DRAFT_BODY_99182"
+        let page = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "layout_page",
+            sanguine.entries.Draft {
+                slug: "secret-page",
+                author_id: "editor",
+                created_ms: 110,
+                schema_version: 1,
+                content: "{\"title\":\"Secret Page\",\"body\":[{\"id\":\"g1\",\"kind\":\"gallery\",\"value\":{\"photos\":[{\"id\":\"i1\",\"kind\":\"image\",\"value\":{\"caption\":\"${secret_caption}\",\"url\":\"https://example.org/a.jpg\"}}]}}]}",
+            },
+        )?
+
+        // Case A: Missing intermediate transform (v1 -> v2 registered, v2 -> v3 missing)
+        let partial_transforms = TransformRegistry.new()
+        partial_transforms.register("layout_page", 1, 2, layout_page_v1_to_v2)?
+        let res_missing = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            partial_transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                target_version: .Some(3),
+                apply: true,
+            },
+        )?
+        assert res_missing.scanned == 1
+        assert res_missing.upgraded == 0
+        assert res_missing.failed == 1
+        assert res_missing.failures.len() == 1
+        assert res_missing.failures[0].code == "missing_transform"
+        assert res_missing.failures[0].path == ""
+        assert !std.json.encode(res_missing).contains(secret_caption)
+        assert sanguine.entries.read(mut db, page.key)?.draft_id == page.draft_id
+
+        // Case B: Broken transform output fails destination schema validation with exact JSON Pointer and zero content leakage
+        let bad_transforms = TransformRegistry.new()
+        bad_transforms.register("layout_page", 1, 2, broken_missing_field_transform)?
+        let res_bad = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            bad_transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                target_version: .Some(2),
+                apply: true,
+            },
+        )?
+        assert res_bad.failed == 1
+        assert res_bad.upgraded == 0
+        assert res_bad.failures[0].code == "missing_required"
+        assert res_bad.failures[0].path == "/body/0/value/photos/0/value/alt_text"
+        let bad_json = std.json.encode(res_bad)
+        assert !bad_json.contains(secret_caption)
+        assert !bad_json.contains("Secret Page")
+        assert sanguine.entries.read(mut db, page.key)?.draft_id == page.draft_id
+
+        // Case C: Transform returns explicit structured error
+        let err_transforms = TransformRegistry.new()
+        err_transforms.register("layout_page", 1, 2, explicit_error_transform)?
+        let res_err = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            err_transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                target_version: .Some(2),
+                apply: true,
+            },
+        )?
+        assert res_err.failed == 1
+        assert res_err.failures[0].code == "incompatible_data"
+        assert res_err.failures[0].path == "/body/0/value"
+        assert sanguine.entries.read(mut db, page.key)?.draft_id == page.draft_id
+
+        // Case D: Destination rich_text constraint violation (external link disallowed in v2) leaves Entry untouched
+        let secret_rich = "PRIVATE_RICH_TEXT_CONTENT_XYZ"
+        let rt_entry = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "rich_note",
+            sanguine.entries.Draft {
+                slug: "note",
+                author_id: "editor",
+                created_ms: 120,
+                schema_version: 1,
+                content: "{\"title\":\"Note\",\"body\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"link\",\"href\":\"https://private.example.org\",\"children\":[{\"type\":\"text\",\"text\":\"${secret_rich}\"}]}]}]}}",
+            },
+        )?
+        let rt_transforms = TransformRegistry.new()
+        rt_transforms.register("rich_note", 1, 2, rich_v1_to_v2)?
+        let res_rt = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            rt_transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "rich_note",
+                target_version: .Some(2),
+                apply: true,
+            },
+        )?
+        assert res_rt.failed == 1
+        assert res_rt.upgraded == 0
+        assert res_rt.failures[0].code == "feature_disabled"
+        assert res_rt.failures[0].path == "/content/blocks/0/children/0/type"
+        let rt_json = std.json.encode(res_rt)
+        assert !rt_json.contains(secret_rich)
+        assert !rt_json.contains("private.example.org")
+        assert sanguine.entries.read(mut db, rt_entry.key)?.draft_id == rt_entry.draft_id
+    }
+}
+
+test "upgrade rebuilds active reverse-usage rows while preserving historical and published edges" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let reg = builtin_registry()?
+        reg.register(drop_ref_v1())?
+        reg.register(drop_ref_v2())?
+        let transforms = builtin_transforms()?
+        transforms.register("ref_holder", 1, 2, drop_ref_v1_to_v2)?
+
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let root = sanguine.entries.create_space_typed(
+            mut db,
+            reg,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "",
+                author_id: "editor",
+                created_ms: 100,
+                schema_version: 1,
+                content: r#"{"title":"Root"}"#,
+            },
+        )?
+        let root = sanguine.entries.publish_typed(mut db, reg, root.key, root.version, root.draft_id, "publisher", "r1")?
+
+        let target_art = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "article",
+            sanguine.entries.Draft {
+                slug: "target",
+                author_id: "editor",
+                created_ms: 110,
+                schema_version: 1,
+                content: r#"{"title":"Target","reading_minutes":3,"featured":false,"category":"guide","author":{"name":"Ada"}}"#,
+            },
+        )?
+
+        let linked_v1 = "{\"title\":\"Linked\",\"sections\":[{\"id\":\"rc_1\",\"kind\":\"ref_card\",\"value\":{\"target\":\"${target_art.key.id}\",\"summary\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"entry_link\",\"target_id\":\"${target_art.key.id}\",\"children\":[{\"type\":\"text\",\"text\":\"Read target\"}]}]}]}}},{\"id\":\"grp_1\",\"kind\":\"group\",\"value\":{\"heading\":\"More\",\"items\":[{\"id\":\"rc_2\",\"kind\":\"ref_card\",\"value\":{\"target\":\"${target_art.key.id}\"}}]}}]}"
+        let linked = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "linked_article",
+            sanguine.entries.Draft {
+                slug: "linked",
+                author_id: "editor",
+                created_ms: 120,
+                schema_version: 1,
+                content: linked_v1,
+            },
+        )?
+        let linked = sanguine.entries.publish_typed(mut db, reg, linked.key, linked.version, linked.draft_id, "publisher", "l1")?
+        let v1_rev_id = linked.draft_id.clone()
+
+        let sum = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "linked_article",
+                apply: true,
+            },
+        )?
+        assert sum.scanned == 1 && sum.upgraded == 1 && sum.failed == 0
+        let linked_after = sanguine.entries.read(mut db, linked.key)?
+        assert linked_after.published_id == .Some(v1_rev_id.clone())
+        assert linked_after.draft_id != v1_rev_id
+
+        // New draft revision has rebuilt entry_references at renamed paths (/entry) + rich_text entry_link
+        let new_refs = db.query(
+            "SELECT field_path, usage_kind FROM entry_references WHERE space_id = ? AND source_revision_id = ? ORDER BY field_path ASC",
+            [.Text(root.key.space_id.clone()), .Text(linked_after.draft_id.clone())],
+        )?
+        assert new_refs.len() == 3
+        assert new_refs[0][0] == sanguine.storage.Value.Text("/sections/0/value/entry")
+        assert new_refs[0][1] == sanguine.storage.Value.Text("entry_ref")
+        assert new_refs[1][0] == sanguine.storage.Value.Text("/sections/0/value/summary/blocks/0/children/0/target_id")
+        assert new_refs[1][1] == sanguine.storage.Value.Text("entry_link")
+        assert new_refs[2][0] == sanguine.storage.Value.Text("/sections/1/value/items/0/value/entry")
+        assert new_refs[2][1] == sanguine.storage.Value.Text("entry_ref")
+
+        // Historical/published v1 revision edges remain completely untouched at /target
+        let old_refs = db.query(
+            "SELECT field_path FROM entry_references WHERE space_id = ? AND source_revision_id = ? ORDER BY field_path ASC",
+            [.Text(root.key.space_id.clone()), .Text(v1_rev_id.clone())],
+        )?
+        assert old_refs.len() == 3
+        assert old_refs[0][0] == sanguine.storage.Value.Text("/sections/0/value/summary/blocks/0/children/0/target_id")
+        assert old_refs[1][0] == sanguine.storage.Value.Text("/sections/0/value/target")
+        assert old_refs[2][0] == sanguine.storage.Value.Text("/sections/1/value/items/0/value/target")
+
+        // When an upgrade removes the only active reference to an unpublished target, the target becomes archivable
+        let disposable = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "article",
+            sanguine.entries.Draft {
+                slug: "disposable",
+                author_id: "editor",
+                created_ms: 130,
+                schema_version: 1,
+                content: r#"{"title":"Temp","reading_minutes":1,"featured":false,"category":"news","author":{"name":"Grace"}}"#,
+            },
+        )?
+        let holder = sanguine.entries.create_typed(
+            mut db,
+            reg,
+            root.key,
+            "en",
+            "ref_holder",
+            sanguine.entries.Draft {
+                slug: "holder",
+                author_id: "editor",
+                created_ms: 140,
+                schema_version: 1,
+                content: "{\"title\":\"Holder\",\"target\":\"${disposable.key.id}\"}",
+            },
+        )?
+        assert sanguine.entries.has_active_references(mut db, disposable.key)?
+        let drop_sum = sanguine.entries.upgrade_space_drafts(
+            mut db,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "ref_holder",
+                apply: true,
+            },
+        )?
+        assert drop_sum.upgraded == 1 && drop_sum.failed == 0
+        // Historical v1 edge still exists, but active reference is gone so archival now succeeds!
+        assert !sanguine.entries.has_active_references(mut db, disposable.key)?
+        let archived = sanguine.entries.archive(mut db, disposable.key, disposable.version, "editor", "arch-1")?
+        assert archived.archived_at.is_some()
+        let holder_old_edges = db.query(
+            "SELECT count(*) FROM entry_references WHERE space_id = ? AND source_revision_id = ?",
+            [.Text(root.key.space_id.clone()), .Text(holder.draft_id.clone())],
+        )?
+        assert holder_old_edges[0][0] == sanguine.storage.Value.Integer(1)
+    }
+}
+
+test "concurrent edit conflict is recorded without clobbering or aborting siblings and retry creates zero duplicates" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("concurrent.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+
+        let reg = builtin_registry()?
+        let transforms = builtin_transforms()?
+
+        let db1 = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db1)
+        let db2 = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db2)
+
+        let gen = PartIdGenerator.sequential("p_")
+        let root = sanguine.entries.create_space_typed_with(
+            mut db1,
+            reg,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "",
+                author_id: "editor",
+                created_ms: 100,
+                schema_version: 1,
+                content: r#"{"title":"Space 1"}"#,
+            },
+            mut gen,
+        )?
+        // Unrelated Space 2 must never be touched
+        let root2 = sanguine.entries.create_space_typed_with(
+            mut db1,
+            reg,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "",
+                author_id: "editor",
+                created_ms: 100,
+                schema_version: 1,
+                content: r#"{"title":"Space 2"}"#,
+            },
+            mut gen,
+        )?
+
+        let v1_a = r#"{"title":"Entry A","body":[{"id":"g_a","kind":"gallery","value":{"photos":[{"id":"img_a","kind":"image","value":{"caption":"Old A","url":"https://example.org/a.png"}}]}}]}"#
+        let v1_b = r#"{"title":"Entry B","body":[{"id":"g_b","kind":"gallery","value":{"photos":[{"id":"img_b","kind":"image","value":{"caption":"Old B","url":"https://example.org/b.png"}}]}}]}"#
+        let v1_s2 = r#"{"title":"Other Space","body":[{"id":"g_s2","kind":"gallery","value":{"photos":[{"id":"img_s2","kind":"image","value":{"caption":"Space 2","url":"https://example.org/s2.png"}}]}}]}"#
+        let v1_arch = r#"{"title":"Archived","body":[{"id":"g_ar","kind":"gallery","value":{"photos":[{"id":"img_ar","kind":"image","value":{"caption":"Arch","url":"https://example.org/ar.png"}}]}}]}"#
+
+        let entry_a = sanguine.entries.create_typed_with(
+            mut db1, reg, root.key, "en", "layout_page",
+            sanguine.entries.Draft { slug: "a", author_id: "editor", created_ms: 110, schema_version: 1, content: v1_a },
+            mut gen,
+        )?
+        let entry_b = sanguine.entries.create_typed_with(
+            mut db1, reg, root.key, "en", "layout_page",
+            sanguine.entries.Draft { slug: "b", author_id: "editor", created_ms: 111, schema_version: 1, content: v1_b },
+            mut gen,
+        )?
+        let entry_arch = sanguine.entries.create_typed_with(
+            mut db1, reg, root.key, "en", "layout_page",
+            sanguine.entries.Draft { slug: "arch", author_id: "editor", created_ms: 112, schema_version: 1, content: v1_arch },
+            mut gen,
+        )?
+        let _ = sanguine.entries.archive(mut db1, entry_arch.key, entry_arch.version, "editor", "arch")?
+        let entry_s2 = sanguine.entries.create_typed_with(
+            mut db1, reg, root2.key, "en", "layout_page",
+            sanguine.entries.Draft { slug: "other", author_id: "editor", created_ms: 113, schema_version: 1, content: v1_s2 },
+            mut gen,
+        )?
+
+        let concurrent_v1 = r#"{"title":"Entry A Concurrent Edit","body":[{"id":"g_a","kind":"gallery","value":{"photos":[{"id":"img_a","kind":"image","value":{"caption":"Concurrent A","url":"https://example.org/a-new.png"}}]}}]}"#
+        let conflict_id = entry_a.key.id.clone()
+
+        // First apply run: db2 concurrently edits entry_a right before db1's guarded apply tx!
+        let run1 = sanguine.entries.upgrade_space_drafts_with(
+            mut db1,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                apply: true,
+            },
+            mut gen,
+            { key, expected =>
+                if key.id == conflict_id {
+                    let g2 = PartIdGenerator.sequential("c_")
+                    let _ = sanguine.entries.save_typed_with(
+                        mut db2,
+                        reg,
+                        key,
+                        expected,
+                        sanguine.entries.Draft {
+                            slug: "a",
+                            author_id: "concurrent-author",
+                            created_ms: 200,
+                            schema_version: 1,
+                            content: concurrent_v1.clone(),
+                        },
+                        mut g2,
+                    )?
+                }
+            },
+        )?
+
+        // Archived entry excluded from scan; entry_a skipped_conflict; entry_b upgraded cleanly
+        assert run1.scanned == 2
+        assert run1.upgraded == 1
+        assert run1.already_current == 0
+        assert run1.skipped_conflict == 1
+        assert run1.failed == 0
+        assert run1.skipped_conflicts == [conflict_id.clone()]
+
+        // Verify concurrent edit on entry_a was NOT clobbered
+        let a_after_run1 = sanguine.entries.read(mut db1, entry_a.key)?
+        let a_rev_run1 = sanguine.entries.revision(mut db1, entry_a.key, a_after_run1.draft_id)?
+        assert a_rev_run1.snapshot.schema_version == 1
+        assert a_rev_run1.snapshot.content.contains("Concurrent A")
+
+        // Verify entry_b upgraded to v3 and Space 2 entry stayed v1
+        let b_after_run1 = sanguine.entries.read(mut db1, entry_b.key)?
+        let b_rev_run1 = sanguine.entries.revision(mut db1, entry_b.key, b_after_run1.draft_id)?
+        assert b_rev_run1.snapshot.schema_version == 3
+        assert b_rev_run1.snapshot.content.contains("\"alt_text\":\"Old B\"")
+        assert b_rev_run1.snapshot.content.contains("\"source_url\":\"https://example.org/b.png\"")
+        assert sanguine.entries.read(mut db1, entry_s2.key)?.draft_id == entry_s2.draft_id
+        assert sanguine.entries.read(mut db1, entry_arch.key)?.draft_id == entry_arch.draft_id
+
+        // Second apply run (retry after partial progress): upgrades entry_a from its concurrent edit,
+        // skips entry_b as already_current, and creates ZERO duplicate revisions for entry_b
+        let b_rev_count_before = db1.query(
+            "SELECT count(*) FROM revisions WHERE space_id = ? AND entry_id = ?",
+            [.Text(root.key.space_id.clone()), .Text(entry_b.key.id.clone())],
+        )?[0][0]
+        let run2 = sanguine.entries.upgrade_space_drafts_with(
+            mut db1,
+            reg,
+            transforms,
+            sanguine.entries.UpgradeOptions {
+                space_id: root.key.space_id.clone(),
+                type_key: "layout_page",
+                apply: true,
+            },
+            mut gen,
+            { _, _ => () },
+        )?
+        assert run2.scanned == 2
+        assert run2.upgraded == 1
+        assert run2.already_current == 1
+        assert run2.skipped_conflict == 0
+        assert run2.failed == 0
+
+        let a_after_run2 = sanguine.entries.read(mut db1, entry_a.key)?
+        let a_rev_run2 = sanguine.entries.revision(mut db1, entry_a.key, a_after_run2.draft_id)?
+        assert a_rev_run2.snapshot.schema_version == 3
+        assert a_rev_run2.snapshot.content.contains("\"alt_text\":\"Concurrent A\"")
+        assert a_rev_run2.snapshot.content.contains("\"source_url\":\"https://example.org/a-new.png\"")
+        assert evolution_collect_part_ids(a_rev_run2.snapshot.content, "body")? == ["g_a", "img_a"]
+
+        let b_rev_count_after = db1.query(
+            "SELECT count(*) FROM revisions WHERE space_id = ? AND entry_id = ?",
+            [.Text(root.key.space_id.clone()), .Text(entry_b.key.id.clone())],
+        )?[0][0]
+        assert b_rev_count_after == b_rev_count_before
+    }
+}
+
+test "single-entry upgrade_entry_draft enforces expected_version and is idempotent when already current" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let reg = builtin_registry()?
+        let transforms = builtin_transforms()?
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let root = sanguine.entries.create_space_typed(
+            mut db, reg, "en", "index",
+            sanguine.entries.Draft { slug: "", author_id: "editor", created_ms: 100, schema_version: 1, content: r#"{"title":"Root"}"# },
+        )?
+        let page = sanguine.entries.create_typed(
+            mut db, reg, root.key, "en", "layout_page",
+            sanguine.entries.Draft {
+                slug: "single",
+                author_id: "editor",
+                created_ms: 110,
+                schema_version: 1,
+                content: r#"{"title":"Single","body":[{"id":"g1","kind":"gallery","value":{"photos":[{"id":"i1","kind":"image","value":{"caption":"Pic","url":"https://example.org/p.jpg"}}]}}]}"#,
+            },
+        )?
+
+        // Stale expected version fails Conflict without writing
+        let stale_hit = try {
+            let _ = sanguine.entries.upgrade_entry_draft(mut db, reg, transforms, page.key, page.version + 9, 3)?
+            false
+        } catch {
+            sanguine.entries.Error.Conflict => true,
+            _ => ?,
+        }
+        assert stale_hit
+
+        // Exact expected version upgrades cleanly v1 -> v3
+        let upgraded = sanguine.entries.upgrade_entry_draft(mut db, reg, transforms, page.key, page.version, 3, "migrator", "req-single")?
+        assert upgraded.version == page.version + 1
+        let rev = sanguine.entries.revision(mut db, page.key, upgraded.draft_id)?
+        assert rev.snapshot.schema_version == 3
+        assert rev.snapshot.content.contains("\"alt_text\":\"Pic\"")
+        assert rev.snapshot.content.contains("\"source_url\":\"https://example.org/p.jpg\"")
+
+        // Calling again at v3 returns the exact same Entry without creating a duplicate revision
+        let same = sanguine.entries.upgrade_entry_draft(mut db, reg, transforms, upgraded.key, upgraded.version, 3)?
+        assert same == upgraded
+    }
+}

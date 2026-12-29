@@ -1,0 +1,419 @@
+namespace sanguine.entries
+
+/// Options for batch Space-scoped schema-version draft upgrades.
+@derive(Eq, Show)
+pub struct UpgradeOptions {
+    pub space_id: str,
+    pub type_key: str,
+    pub target_version: Option<i64> = .None,
+    pub apply: bool = false,
+    pub actor_id: str = "local",
+    pub request_id: str = "",
+}
+
+/// Pre-flight validation error before scanning or mutating Entries.
+@derive(Eq, Show)
+pub enum UpgradePlanError {
+    MissingSpace,
+    UnknownSchema { type_key: str, version: Option<i64> },
+    InvalidOption { reason: str },
+}
+
+/// Structured, content-free error reported for one Entry that failed transform or validation.
+@derive(Eq, Show, std.Json)
+pub struct UpgradeFailure {
+    pub entry_id: str,
+    pub from_version: i64,
+    pub target_version: i64,
+    pub code: str,
+    pub path: str,
+    pub message: str,
+    pub issues: Vec<sanguine.schema.ValidationIssue>,
+}
+
+/// Deterministic summary of a dry-run or `--apply` Space draft schema upgrade.
+@derive(Eq, Show, std.Json)
+pub struct UpgradeSummary {
+    pub mode: str,
+    pub space_id: str,
+    pub type_key: str,
+    pub target_version: i64,
+    pub scanned: u64,
+    pub upgraded: u64,
+    pub already_current: u64,
+    pub skipped_conflict: u64,
+    pub failed: u64,
+    pub skipped_conflicts: Vec<str>,
+    pub failures: Vec<UpgradeFailure>,
+}
+
+priv fn resolve_upgrade_target(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    options: UpgradeOptions,
+) -> i64 needs { sanguine.storage.SQLite } fails { UpgradePlanError, sanguine.storage.Error } {
+    if options.space_id.trim().is_empty() || options.space_id.trim() != options.space_id {
+        fail .InvalidOption { reason: "space_id must be a non-empty trimmed identifier" }
+    }
+    if options.type_key.is_empty() || !sanguine.schema.valid_slug(options.type_key) {
+        fail .InvalidOption { reason: "type_key must be a valid schema slug" }
+    }
+    if !valid_label(options.actor_id) {
+        fail .InvalidOption { reason: "actor_id must be a valid non-empty label" }
+    }
+    let _ = root(mut db, options.space_id) catch {
+        Error.Missing | Error.Conflict | Error.InvalidDraft | Error.DuplicateSlug |
+        Error.InvalidPosition | Error.Root | Error.Cycle | Error.PublishedBranch |
+        Error.PathTaken | Error.UnpublishedParent | Error.Archived | Error.HasChildren |
+        Error.Referenced | Error.Forbidden | Error.InvalidQuery => fail UpgradePlanError.MissingSpace,
+        _ => ?,
+    }
+    match options.target_version {
+        .Some(v) => {
+            if v < 1 {
+                fail .InvalidOption { reason: "target schema version must be >= 1" }
+            }
+            if registry.get(options.type_key, v).is_none() {
+                fail UpgradePlanError.UnknownSchema { type_key: options.type_key.clone(), version: .Some(v) }
+            }
+            v
+        },
+        .None => {
+            let .Some(latest) = registry.latest(options.type_key) else {
+                fail UpgradePlanError.UnknownSchema { type_key: options.type_key.clone(), version: .None }
+            }
+            latest.version
+        },
+    }
+}
+
+priv fn list_upgrade_candidates(
+    mut db: sanguine.storage.Connection,
+    space_id: str,
+    type_key: str,
+) -> Vec<str> needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT id FROM entries
+        WHERE space_id = ? AND type_key = ? AND archived_at IS NULL
+        ORDER BY id ASC
+        """, [.Text(space_id.clone()), .Text(type_key.clone())])?
+    let ids: Vec<str> = []
+    for row in rows {
+        ids.push(text(row[0])?)
+    }
+    ids
+}
+
+priv fn persist_upgraded_draft(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    key: Key,
+    expected_version: i64,
+    expected_draft_id: str,
+    target_version: i64,
+    normalized_content: str,
+    refs: Vec<sanguine.schema.ExtractedReference>,
+    actor_id: str,
+    request_id: str,
+) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected_version || current.draft_id != expected_draft_id {
+            fail Error.Conflict
+        }
+        validate_extracted_references(mut tx, registry, current.key.space_id, refs, .None)?
+        let next_draft = Draft {
+            slug: current.slug.clone(),
+            author_id: actor_id.clone(),
+            created_ms: sanguine.storage.now_ms(),
+            schema_version: target_version,
+            content: normalized_content.clone(),
+        }
+        validate(next_draft, current.parent_id.is_none())?
+        let id = new_id(mut tx)?
+        append_revision(mut tx, current.key, id, current.type_key, next_draft)?
+        insert_entry_references(mut tx, current.key, id, refs)?
+        advance_draft(mut tx, current, id, next_draft.slug)?
+        let saved = read(mut tx, current.key)?
+        record(mut tx, saved, "entry.schema_upgrade", actor_id, request_id, .None)?
+        saved
+    }?
+}
+
+/// Upgrade a single Entry's current draft head to `target_version` in one atomic SQLite
+/// transaction guarded by `expected`, without altering historical revisions or `published_id`.
+/// Returns the existing Entry unchanged when its draft is already at or above `target_version`.
+pub fn upgrade_entry_draft(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    transforms: sanguine.schema.TransformRegistry,
+    key: Key,
+    expected: i64,
+    target_version: i64,
+    actor_id: str = "local",
+    request_id: str = "",
+) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if !valid_label(actor_id) { fail .InvalidDraft }
+    let (entry, draft_rev) = db.snapshot { mut tx =>
+        let e = read(mut tx, key)?
+        if e.archived_at.is_some() { fail Error.Archived }
+        if e.version != expected { fail Error.Conflict }
+        let r = revision(mut tx, key, e.draft_id)?
+        (e, r)
+    }?
+    if draft_rev.snapshot.schema_version >= target_version {
+        return entry
+    }
+    let normalized = transforms.upgrade_json(
+        registry,
+        entry.type_key,
+        draft_rev.snapshot.schema_version,
+        target_version,
+        draft_rev.snapshot.content,
+    )?
+    let refs = registry.extract_references(entry.type_key, target_version, normalized)?
+    persist_upgraded_draft(
+        mut db,
+        registry,
+        key,
+        entry.version,
+        entry.draft_id,
+        target_version,
+        normalized,
+        refs,
+        actor_id,
+        request_id,
+    )?
+}
+
+priv fn make_failure(entry_id: str, from_version: i64, target_version: i64, err: sanguine.schema.ValidationError) -> UpgradeFailure {
+    UpgradeFailure {
+        entry_id: entry_id.clone(),
+        from_version,
+        target_version,
+        code: err.code.clone(),
+        path: err.path.clone(),
+        message: err.message.clone(),
+        issues: err.issues.clone(),
+    }
+}
+
+priv fn run_space_upgrade(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    options: UpgradeOptions,
+    transform_one: (str, i64, i64, str) -> Result<str, sanguine.schema.ValidationError>,
+    on_before_apply: (Key, i64) -> () fails E,
+) -> UpgradeSummary
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { UpgradePlanError, sanguine.storage.Error, E } {
+    let target_version = resolve_upgrade_target(mut db, registry, options)?
+    let candidate_ids = list_upgrade_candidates(mut db, options.space_id, options.type_key)?
+    let scanned: u64 = 0
+    let upgraded: u64 = 0
+    let already_current: u64 = 0
+    let skipped_conflict: u64 = 0
+    let failed: u64 = 0
+    let skipped_conflicts: Vec<str> = []
+    let failures: Vec<UpgradeFailure> = []
+
+    for entry_id in candidate_ids {
+        scanned += 1
+        let key = Key { space_id: options.space_id.clone(), id: entry_id.clone() }
+        let loaded: Option<(Entry, Revision)> = try {
+            let pair = db.snapshot { mut tx =>
+                let e = read(mut tx, key)?
+                if e.archived_at.is_some() { fail Error.Archived }
+                let r = revision(mut tx, key, e.draft_id)?
+                (e, r)
+            }?
+            .Some(pair)
+        } catch {
+            Error.Missing | Error.Archived => .None,
+            Error.Conflict | Error.InvalidDraft | Error.DuplicateSlug | Error.InvalidPosition |
+            Error.Root | Error.Cycle | Error.PublishedBranch | Error.PathTaken |
+            Error.UnpublishedParent | Error.HasChildren | Error.Referenced |
+            Error.Forbidden | Error.InvalidQuery => .None,
+            _ => ?,
+        }
+        let .Some((entry, draft_rev)) = loaded else {
+            skipped_conflict += 1
+            skipped_conflicts.push(entry_id.clone())
+            continue
+        }
+        let from_version = draft_rev.snapshot.schema_version
+        if from_version >= target_version {
+            already_current += 1
+            continue
+        }
+
+        let transformed_res = try {
+            let normalized = match transform_one(entry.type_key, from_version, target_version, draft_rev.snapshot.content) {
+                .Ok(s) => s,
+                .Err(err) => fail err,
+            }
+            let refs = registry.extract_references(entry.type_key, target_version, normalized)?
+            (normalized, refs)
+        }
+        let (normalized, refs) = match transformed_res {
+            .Ok(pair) => pair,
+            .Err(err) => {
+                failed += 1
+                failures.push(make_failure(entry_id, from_version, target_version, err))
+                continue
+            },
+        }
+
+        if !options.apply {
+            let dry_check = try {
+                db.snapshot { mut tx =>
+                    validate_extracted_references(mut tx, registry, options.space_id, refs, .None)?
+                }?
+            } catch {
+                sanguine.schema.ValidationError { code, path, message, issues } => {
+                    failed += 1
+                    failures.push(UpgradeFailure {
+                        entry_id: entry_id.clone(),
+                        from_version,
+                        target_version,
+                        code,
+                        path,
+                        message,
+                        issues,
+                    })
+                    continue
+                },
+                _ => ?,
+            }
+            let _ = dry_check
+            upgraded += 1
+            continue
+        }
+
+        on_before_apply(key, entry.version)?
+
+        let apply_ok = try {
+            let _ = persist_upgraded_draft(
+                mut db,
+                registry,
+                key,
+                entry.version,
+                entry.draft_id,
+                target_version,
+                normalized,
+                refs,
+                options.actor_id,
+                options.request_id,
+            )?
+            true
+        } catch {
+            Error.Conflict | Error.Archived | Error.Missing => {
+                skipped_conflict += 1
+                skipped_conflicts.push(entry_id.clone())
+                false
+            },
+            sanguine.schema.ValidationError { code, path, message, issues } => {
+                failed += 1
+                failures.push(UpgradeFailure {
+                    entry_id: entry_id.clone(),
+                    from_version,
+                    target_version,
+                    code,
+                    path,
+                    message,
+                    issues,
+                })
+                false
+            },
+            Error.InvalidDraft | Error.DuplicateSlug | Error.InvalidPosition | Error.Root |
+            Error.Cycle | Error.PublishedBranch | Error.PathTaken | Error.UnpublishedParent |
+            Error.HasChildren | Error.Referenced | Error.Forbidden | Error.InvalidQuery => {
+                let issue = sanguine.schema.ValidationIssue {
+                    code: "invalid_draft",
+                    path: "",
+                    message: "entry draft upgrade could not be persisted",
+                }
+                failed += 1
+                failures.push(UpgradeFailure {
+                    entry_id: entry_id.clone(),
+                    from_version,
+                    target_version,
+                    code: "invalid_draft",
+                    path: "",
+                    message: issue.message.clone(),
+                    issues: [issue],
+                })
+                false
+            },
+            _ => ?,
+        }
+        if apply_ok {
+            upgraded += 1
+        }
+    }
+
+    UpgradeSummary {
+        mode: if options.apply { "apply" } else { "dry_run" },
+        space_id: options.space_id.clone(),
+        type_key: options.type_key.clone(),
+        target_version,
+        scanned,
+        upgraded,
+        already_current,
+        skipped_conflict,
+        failed,
+        skipped_conflicts,
+        failures,
+    }
+}
+
+/// Scan matching non-archived Entries in one Space and run schema-version draft upgrades
+/// (dry-run by default; appends new immutable revisions, reverse-usage rows, and audit/outbox
+/// events per Entry only when `options.apply == true`).
+pub fn upgrade_space_drafts(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    transforms: sanguine.schema.TransformRegistry,
+    options: UpgradeOptions,
+) -> UpgradeSummary
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { UpgradePlanError, sanguine.storage.Error } {
+    run_space_upgrade(
+        mut db,
+        registry,
+        options,
+        { type_key, from_ver, to_ver, raw =>
+            try transforms.upgrade_json(registry, type_key, from_ver, to_ver, raw)
+        },
+        { _, _ => () },
+    )?
+}
+
+/// Deterministic variant of `upgrade_space_drafts` accepting a `PartIdGenerator` and an
+/// `on_before_apply` hook invoked right after in-memory transformation and before each Entry's
+/// guarded apply transaction (useful for deterministic concurrency conflict testing).
+pub fn upgrade_space_drafts_with(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    transforms: sanguine.schema.TransformRegistry,
+    options: UpgradeOptions,
+    mut gen: sanguine.schema.PartIdGenerator,
+    on_before_apply: (Key, i64) -> () fails E,
+) -> UpgradeSummary
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { UpgradePlanError, sanguine.storage.Error, E } {
+    run_space_upgrade(
+        mut db,
+        registry,
+        options,
+        { type_key, from_ver, to_ver, raw =>
+            try transforms.upgrade_json_with(registry, type_key, from_ver, to_ver, raw, mut gen)
+        },
+        on_before_apply,
+    )?
+}

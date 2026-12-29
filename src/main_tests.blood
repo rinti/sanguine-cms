@@ -205,3 +205,103 @@ test "serve rejects a public bind before opening a listener" {
         assert std.sys.Stdio.Capture.stderr_text()?.contains("SANGUINE_LISTEN")
     }
 }
+
+test "schema upgrade CLI dry-run, apply, and invalid argument exit codes" {
+    provide { std.sys.Host, storage.SQLite, identity.Digest, media.NativeImage, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("evolution-cli.sqlite3")?
+        let _ = storage.migrate(path)?
+
+        let reg = schema.builtin_registry()?
+        let space_id = ""
+        let page_id = ""
+        {
+            let db = storage.Connection.open(path, .ReadWrite)?
+            defer storage.Connection.close(move db)
+            let root = entries.create_space_typed(
+                mut db,
+                reg,
+                "en",
+                "index",
+                entries.Draft {
+                    slug: "",
+                    author_id: "editor",
+                    created_ms: 100,
+                    schema_version: 1,
+                    content: r#"{"title":"Root"}"#,
+                },
+            )?
+            let page = entries.create_typed(
+                mut db,
+                reg,
+                root.key,
+                "en",
+                "layout_page",
+                entries.Draft {
+                    slug: "home",
+                    author_id: "editor",
+                    created_ms: 110,
+                    schema_version: 1,
+                    content: r#"{"title":"Home","body":[{"id":"s1","kind":"section","value":{"title":"Intro","items":[{"id":"g1","kind":"gallery","value":{"photos":[{"id":"i1","kind":"image","value":{"caption":"Banner","url":"https://example.org/b.png"}}]}}]}}]}"#,
+                },
+            )?
+            space_id = root.key.space_id.clone()
+            page_id = page.key.id.clone()
+        }
+
+        // Unknown type returns exit 2
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+            for arg in ["schema", "upgrade", "--space", space_id.clone(), "--type", "nonexistent_type"] {
+                std.sys.Env.Test.push_arg(arg)
+            }
+            assert run()? == 2
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown schema type")
+        }
+
+        // Dry-run succeeds with exit 0 and writes nothing
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+            for arg in ["schema", "upgrade", "--space", space_id.clone(), "--type", "layout_page"] {
+                std.sys.Env.Test.push_arg(arg)
+            }
+            assert run()? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"mode\":\"dry_run\"")
+            assert out.contains("\"target_version\":3")
+            assert out.contains("\"scanned\":1")
+            assert out.contains("\"upgraded\":1")
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+
+        // Apply succeeds with exit 0 and persists v3 draft
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+            for arg in ["schema", "upgrade", "--space", space_id.clone(), "--type", "layout_page", "--apply"] {
+                std.sys.Env.Test.push_arg(arg)
+            }
+            assert run()? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("\"mode\":\"apply\"")
+            assert out.contains("\"upgraded\":1")
+        }
+
+        // Verify persisted revision is v3 with preserved Part IDs
+        {
+            let db = storage.Connection.open(path, .ReadOnly)?
+            defer storage.Connection.close(move db)
+            let key = entries.Key { space_id: space_id.clone(), id: page_id.clone() }
+            let e = entries.read(mut db, key)?
+            let rev = entries.revision(mut db, key, e.draft_id)?
+            assert rev.snapshot.schema_version == 3
+            assert rev.snapshot.content.contains("\"id\":\"s1\"")
+            assert rev.snapshot.content.contains("\"id\":\"g1\"")
+            assert rev.snapshot.content.contains("\"id\":\"i1\"")
+            assert rev.snapshot.content.contains("\"alt_text\":\"Banner\"")
+            assert rev.snapshot.content.contains("\"source_url\":\"https://example.org/b.png\"")
+            assert rev.snapshot.content.contains("\"heading\":\"Intro\"")
+        }
+    }
+}

@@ -218,6 +218,13 @@ target Entry IDs. See
 [Reusable Entries and bounded reference resolution](reusable-entries.md) and
 [`src/examples/reusable.blood`](../src/examples/reusable.blood).
 
+`sanguine.schema.layout_page_v2()`, `sanguine.schema.layout_page_v3()`, and
+`sanguine.schema.linked_article_v2()` (paired with explicit adjacent-version
+transforms in `sanguine.schema.builtin_transforms()`) demonstrate multi-step
+schema evolution without mutating history or published pointers. See
+[Schema evolution and draft upgrades](schema-evolution.md) and
+[`src/examples/evolution.blood`](../src/examples/evolution.blood).
+
 ## Verification
 
 Run the schema and migration test suites from the repository root:

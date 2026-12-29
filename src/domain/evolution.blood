@@ -1,0 +1,775 @@
+namespace sanguine.schema
+
+/// Maximum adjacent hops allowed in a single upgrade chain (defensive cycle guard).
+priv const MAX_UPGRADE_HOPS: i64 = 1024
+
+/// Errors raised when registering an adjacent schema-version transform function.
+@derive(Eq, Show)
+pub enum TransformRegisterError {
+    InvalidTypeKey { key: str },
+    InvalidVersion { version: i64 },
+    Cycle { type_key: str, from_version: i64, to_version: i64 },
+    NonAdjacentVersion { type_key: str, from_version: i64, to_version: i64 },
+    DuplicateTransform { type_key: str, from_version: i64, to_version: i64 },
+}
+
+pub fn TransformRegisterError.code(err: TransformRegisterError) -> str {
+    match err {
+        .InvalidTypeKey { .. } => "invalid_type_key",
+        .InvalidVersion { .. } => "invalid_version",
+        .Cycle { .. } => "transform_cycle",
+        .NonAdjacentVersion { .. } => "non_adjacent_version",
+        .DuplicateTransform { .. } => "duplicate_transform",
+    }
+}
+
+/// One registered adjacent-version upgrade step (`from_version -> from_version + 1`).
+pub struct TransformStep {
+    pub type_key: str,
+    pub from_version: i64,
+    pub to_version: i64,
+    priv apply: fn(std.json.Value) -> Result<std.json.Value, ValidationError>,
+}
+
+/// Registry of explicit adjacent-version schema upgrade transforms keyed by
+/// `(type_key, from_version -> from_version + 1)`.
+pub struct TransformRegistry {
+    priv steps: Vec<TransformStep>,
+}
+
+pub fn TransformRegistry.new() -> TransformRegistry {
+    TransformRegistry { steps: [] }
+}
+
+pub fn TransformRegistry.len(reg: TransformRegistry) -> u64 {
+    reg.steps.len()
+}
+
+priv fn compare_step(a: TransformStep, b: TransformStep) -> Ordering {
+    if a.type_key < b.type_key {
+        Ordering.Less
+    } else if a.type_key > b.type_key {
+        Ordering.Greater
+    } else if a.from_version < b.from_version {
+        Ordering.Less
+    } else if a.from_version > b.from_version {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Register one explicit adjacent-version transform `(type_key, from_version -> to_version)`.
+/// Rejects invalid type keys or versions, cycles/downgrades (`to_version <= from_version`),
+/// non-adjacent hops (`to_version != from_version + 1`), and duplicate registrations.
+pub fn TransformRegistry.register(
+    mut reg: TransformRegistry,
+    type_key: str,
+    from_version: i64,
+    to_version: i64,
+    transform: fn(std.json.Value) -> Result<std.json.Value, ValidationError>,
+) fails { TransformRegisterError } {
+    if type_key.is_empty() || type_key.len() > MAX_KEY_LEN || !valid_slug(type_key) {
+        fail .InvalidTypeKey { key: type_key.clone() }
+    }
+    if from_version < 1 || from_version == std.i64.MAX {
+        fail .InvalidVersion { version: from_version }
+    }
+    if to_version < 1 {
+        fail .InvalidVersion { version: to_version }
+    }
+    if to_version <= from_version {
+        fail .Cycle {
+            type_key: type_key.clone(),
+            from_version,
+            to_version,
+        }
+    }
+    if to_version != from_version + 1 {
+        fail .NonAdjacentVersion {
+            type_key: type_key.clone(),
+            from_version,
+            to_version,
+        }
+    }
+    if reg.has_step(type_key, from_version) {
+        fail .DuplicateTransform {
+            type_key: type_key.clone(),
+            from_version,
+            to_version,
+        }
+    }
+    reg.steps.push(TransformStep {
+        type_key: type_key.clone(),
+        from_version,
+        to_version,
+        apply: transform,
+    })
+    reg.steps.sort_by { a, b => compare_step(a, b) }
+}
+
+/// Convenience wrapper registering the adjacent hop `from_version -> from_version + 1`.
+pub fn TransformRegistry.register_step(
+    mut reg: TransformRegistry,
+    type_key: str,
+    from_version: i64,
+    transform: fn(std.json.Value) -> Result<std.json.Value, ValidationError>,
+) fails { TransformRegisterError } {
+    if from_version < 1 || from_version == std.i64.MAX {
+        fail .InvalidVersion { version: from_version }
+    }
+    reg.register(type_key, from_version, from_version + 1, transform)?
+}
+
+priv fn find_step(reg: TransformRegistry, type_key: str, from_version: i64) -> Option<TransformStep> {
+    for step in reg.steps {
+        if step.type_key == type_key && step.from_version == from_version {
+            return .Some(step.clone())
+        }
+    }
+    .None
+}
+
+/// True when an adjacent transform `(type_key, from_version -> from_version + 1)` is registered.
+pub fn TransformRegistry.has_step(reg: TransformRegistry, type_key: str, from_version: i64) -> bool {
+    find_step(reg, type_key, from_version).is_some()
+}
+
+/// Compute the ordered chain of adjacent source versions `[from_version, ..., target_version - 1]`
+/// required to upgrade `(type_key, from_version)` to `target_version`.
+/// Fails with `missing_transform` if any adjacent hop is unregistered.
+pub fn TransformRegistry.hops(reg: TransformRegistry, type_key: str, from_version: i64, target_version: i64) -> Vec<i64>
+    fails { ValidationError } {
+    if from_version < 1 || target_version < 1 {
+        fail single_error("invalid_version", "", "schema version must be a positive integer")
+    }
+    if target_version < from_version {
+        fail single_error("downgrade_not_allowed", "", "cannot downgrade schema version to an earlier version")
+    }
+    if from_version == target_version {
+        return []
+    }
+    let out: Vec<i64> = []
+    let visited: Set<i64> = Set.new()
+    let cur = from_version
+    let count: i64 = 0
+    while cur < target_version {
+        if count >= MAX_UPGRADE_HOPS || !visited.insert(cur) {
+            fail single_error("transform_cycle", "", "schema transform chain exceeded hop bound or detected a cycle")
+        }
+        let .Some(step) = find_step(reg, type_key, cur) else {
+            fail single_error(
+                "missing_transform",
+                "",
+                "no schema upgrade transform registered for $type_key v$cur -> v${cur + 1}",
+            )
+        }
+        if step.to_version != cur + 1 {
+            fail single_error("transform_cycle", "", "registered schema transform does not advance by one version")
+        }
+        out.push(cur)
+        cur = step.to_version
+        count += 1
+    }
+    out
+}
+
+/// True when every adjacent hop from `from_version` to `target_version` is registered
+/// (or when `from_version == target_version`).
+pub fn TransformRegistry.can_upgrade(reg: TransformRegistry, type_key: str, from_version: i64, target_version: i64) -> bool {
+    let res = try reg.hops(type_key, from_version, target_version)
+    res.is_ok()
+}
+
+/// Run the strict adjacent-hop transform chain in memory from `from_version` to `target_version`.
+/// Validates intermediate hop outputs whenever the intermediate schema is registered in `schemas`,
+/// and requires `(type_key, target_version)` to exist in `schemas`.
+pub fn TransformRegistry.upgrade_value(
+    transforms: TransformRegistry,
+    schemas: Registry,
+    type_key: str,
+    from_version: i64,
+    target_version: i64,
+    value: std.json.Value,
+) -> std.json.Value fails { ValidationError } {
+    if schemas.get(type_key, target_version).is_none() {
+        fail single_error("unknown_schema", "", "destination content type or schema version is not registered")
+    }
+    let plan = transforms.hops(type_key, from_version, target_version)?
+    let current = value.clone()
+    for ver in plan {
+        let .Some(step) = find_step(transforms, type_key, ver) else {
+            fail single_error(
+                "missing_transform",
+                "",
+                "no schema upgrade transform registered for $type_key v$ver -> v${ver + 1}",
+            )
+        }
+        let run_step = step.apply
+        let res = run_step(current)
+        let next_current = match res {
+            .Ok(next_val) => next_val.clone(),
+            .Err(err) => fail err.clone(),
+        }
+        current = next_current
+        let next_ver = ver + 1
+        if next_ver < target_version {
+            if schemas.get(type_key, next_ver) is .Some(mid_schema) {
+                mid_schema.validate_value(current)?
+            }
+        }
+    }
+    current
+}
+
+/// Run the strict adjacent-hop transform chain on raw revision JSON, validate the transformed
+/// document against the destination schema version (including nested Parts, rich text, and
+/// Entry reference shapes), preserve existing Part IDs verbatim, and return canonical JSON.
+pub fn TransformRegistry.upgrade_json(
+    transforms: TransformRegistry,
+    schemas: Registry,
+    type_key: str,
+    from_version: i64,
+    target_version: i64,
+    raw: str,
+) -> str needs { std.sys.Random } fails { ValidationError } {
+    let .Some(dest_schema) = schemas.get(type_key, target_version) else {
+        fail single_error("unknown_schema", "", "destination content type or schema version is not registered")
+    }
+    let parsed = parse_json_strict(raw)?
+    let transformed = transforms.upgrade_value(schemas, type_key, from_version, target_version, parsed)?
+    dest_schema.normalize_value(transformed)?
+}
+
+/// Deterministic variant of `upgrade_json` using a caller-provided `PartIdGenerator` for any
+/// newly synthesized Parts omitting `id` (existing Part IDs are always preserved verbatim).
+pub fn TransformRegistry.upgrade_json_with(
+    transforms: TransformRegistry,
+    schemas: Registry,
+    type_key: str,
+    from_version: i64,
+    target_version: i64,
+    raw: str,
+    mut gen: PartIdGenerator,
+) -> str fails { ValidationError } {
+    let .Some(dest_schema) = schemas.get(type_key, target_version) else {
+        fail single_error("unknown_schema", "", "destination content type or schema version is not registered")
+    }
+    let parsed = parse_json_strict(raw)?
+    let transformed = transforms.upgrade_value(schemas, type_key, from_version, target_version, parsed)?
+    dest_schema.normalize_value_with(transformed, mut gen)?
+}
+
+// ---------------------------------------------------------------------------
+// Reusable JSON & Part-ID-preserving helpers for schema transform functions
+// ---------------------------------------------------------------------------
+
+/// Look up a property by key on a `std.json.Value.Object`.
+pub fn json_object_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    lookup_object_field(obj, key)
+}
+
+/// Rename property `old_key` to `new_key` on a JSON object, preserving property order and all
+/// other properties untouched. Non-objects are returned unchanged.
+pub fn json_object_rename_key(obj: std.json.Value, old_key: str, new_key: str) -> std.json.Value {
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if k == old_key {
+            out_keys.push(new_key.clone())
+        } else {
+            out_keys.push(k.clone())
+        }
+        out_vals.push(values.get(i).clone())
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+/// Set or replace property `key` on a JSON object. Non-objects are returned unchanged.
+pub fn json_object_set(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let replaced = false
+    for i in 0..count {
+        let k = keys.get(i)
+        out_keys.push(k.clone())
+        if k == key && !replaced {
+            out_vals.push(value.clone())
+            replaced = true
+        } else {
+            out_vals.push(values.get(i).clone())
+        }
+    }
+    if !replaced {
+        out_keys.push(key.clone())
+        out_vals.push(value.clone())
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+/// Remove all occurrences of property `key` from a JSON object. Non-objects are returned unchanged.
+pub fn json_object_remove(obj: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if k == key { continue }
+        out_keys.push(k.clone())
+        out_vals.push(values.get(i).clone())
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+/// Recursively transform a Composition array, preserving every surviving Part's `id` and `kind`
+/// verbatim, applying `old_key -> new_key` on `value` records of Parts matching `target_kind`,
+/// and descending into nested Composition fields listed in `child_fields`.
+priv fn rename_part_field_in_list(
+    list_val: std.json.Value,
+    target_kind: str,
+    old_key: str,
+    new_key: str,
+    child_fields: Vec<str>,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_JSON_DEPTH { return list_val.clone() }
+    let .List { items } = list_val else { return list_val.clone() }
+    let out_items: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Object { keys, values } = item else {
+            out_items.push(item.clone())
+            continue
+        }
+        let kind_matches = match json_object_get(item, "kind") {
+            .Some(std.json.Value.Str { value: ks }) => ks == target_kind,
+            _ => false,
+        }
+        let out_keys: Vec<str> = []
+        let out_vals: Vec<std.json.Value> = []
+        let count = std.num.min<u64>(keys.len(), values.len())
+        for j in 0..count {
+            let k = keys.get(j)
+            let v = values.get(j)
+            out_keys.push(k.clone())
+            if k == "value" {
+                let updated = rename_part_field_in_record(v, target_kind, old_key, new_key, child_fields, depth + 1)
+                if kind_matches {
+                    out_vals.push(json_object_rename_key(updated, old_key, new_key))
+                } else {
+                    out_vals.push(updated)
+                }
+            } else {
+                // Preserve "id", "kind", and any other properties verbatim.
+                out_vals.push(v.clone())
+            }
+        }
+        out_items.push(std.json.Value.Object { keys: out_keys.items, values: out_vals.items })
+    }
+    std.json.Value.List { items: out_items.items }
+}
+
+priv fn rename_part_field_in_record(
+    rec_val: std.json.Value,
+    target_kind: str,
+    old_key: str,
+    new_key: str,
+    child_fields: Vec<str>,
+    depth: u64,
+) -> std.json.Value {
+    if depth > MAX_JSON_DEPTH { return rec_val.clone() }
+    let .Object { keys, values } = rec_val else { return rec_val.clone() }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        let v = values.get(i)
+        out_keys.push(k.clone())
+        if child_fields.contains(k) && v is .List { .. } {
+            out_vals.push(rename_part_field_in_list(v, target_kind, old_key, new_key, child_fields, depth + 1))
+        } else {
+            out_vals.push(v.clone())
+        }
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+/// Rename a field inside all Parts of kind `target_kind` across a document's top-level
+/// `root_composition_field` and any nested Composition fields named in `nested_fields`,
+/// preserving every Part ID unchanged.
+pub fn rename_nested_part_field(
+    doc: std.json.Value,
+    root_composition_field: str,
+    nested_fields: Vec<str>,
+    target_kind: str,
+    old_key: str,
+    new_key: str,
+) -> std.json.Value {
+    let .Object { keys, values } = doc else { return doc.clone() }
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        let v = values.get(i)
+        out_keys.push(k.clone())
+        if k == root_composition_field {
+            out_vals.push(rename_part_field_in_list(v, target_kind, old_key, new_key, nested_fields, 0))
+        } else {
+            out_vals.push(v.clone())
+        }
+    }
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in evolved schemas and explicit adjacent transforms
+// ---------------------------------------------------------------------------
+
+priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: str, section_title_key: str) -> Schema {
+    let heading_part = PartKind {
+        kind: "heading",
+        label: "Heading",
+        help: "Section heading.",
+        fields: [
+            Field {
+                key: "level",
+                label: "Level",
+                help: "Heading level from 2 to 4.",
+                required: true,
+                default: default_integer(2),
+                kind: .Integer(IntegerConstraints { min: .Some(2), max: .Some(4) }),
+            },
+            Field {
+                key: "text",
+                label: "Text",
+                help: "Heading text.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+        ],
+    }
+    let paragraph_part = PartKind {
+        kind: "paragraph",
+        label: "Paragraph",
+        help: "Body copy paragraph.",
+        fields: [
+            Field {
+                key: "text",
+                label: "Text",
+                help: "Paragraph body text.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
+            },
+        ],
+    }
+    let gallery_part = PartKind {
+        kind: "gallery",
+        label: "Gallery",
+        help: "Homogeneous ordered list of images.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Optional gallery heading.",
+                required: false,
+                kind: .Text(TextConstraints { max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "photos",
+                label: "Photos",
+                help: "Ordered list of image Parts.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(12),
+                    parts: [
+                        PartKind {
+                            kind: "image",
+                            label: "Image",
+                            help: "Single gallery image.",
+                            fields: [
+                                Field {
+                                    key: image_caption_key.clone(),
+                                    label: "Alternative Text",
+                                    help: "Descriptive image text.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(200), format: .Plain }),
+                                },
+                                Field {
+                                    key: image_url_key.clone(),
+                                    label: "Source URL",
+                                    help: "Image source URL.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
+                                },
+                            ],
+                        },
+                    ],
+                }),
+            },
+        ],
+    }
+    let section_part = PartKind {
+        kind: "section",
+        label: "Section",
+        help: "Titled group containing nested content Parts.",
+        fields: [
+            Field {
+                key: section_title_key.clone(),
+                label: "Section Heading",
+                help: "Section title.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "items",
+                label: "Items",
+                help: "Nested Parts inside this section.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(20),
+                    parts: [heading_part.clone(), paragraph_part.clone(), gallery_part.clone()],
+                }),
+            },
+        ],
+    }
+    let column_constraints = CompositionConstraints {
+        min_items: .Some(0),
+        max_items: .Some(20),
+        parts: [heading_part.clone(), paragraph_part.clone(), section_part.clone(), gallery_part.clone()],
+    }
+    let columns_part = PartKind {
+        kind: "columns",
+        label: "Two Columns",
+        help: "Two-column layout group with independent child Compositions.",
+        fields: [
+            Field {
+                key: "left",
+                label: "Left Column",
+                help: "Parts rendered in the left column.",
+                required: true,
+                kind: .Composition(column_constraints.clone()),
+            },
+            Field {
+                key: "right",
+                label: "Right Column",
+                help: "Parts rendered in the right column.",
+                required: true,
+                kind: .Composition(column_constraints),
+            },
+        ],
+    }
+    Schema {
+        type_key: "layout_page",
+        version,
+        label: "Layout Page",
+        help: "Editorial page supporting nested groups and homogeneous lists.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Page title shown to readers.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Top-level ordered Composition.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(50),
+                    parts: [heading_part, paragraph_part, columns_part, section_part, gallery_part],
+                }),
+            },
+        ],
+    }
+}
+
+/// Evolved `layout_page` schema (v2): renames nested `image` Part field `caption` -> `alt_text`.
+pub fn layout_page_v2() -> Schema {
+    build_layout_page(2, "alt_text", "url", "title")
+}
+
+/// Evolved `layout_page` schema (v3): renames nested `image` Part field `url` -> `source_url`
+/// and `section` Part field `title` -> `heading`.
+pub fn layout_page_v3() -> Schema {
+    build_layout_page(3, "alt_text", "source_url", "heading")
+}
+
+/// Adjacent transform `layout_page` v1 -> v2: renames nested `image.caption` -> `image.alt_text`
+/// across all top-level and nested Compositions while preserving every Part ID unchanged.
+pub fn layout_page_v1_to_v2(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    if !(doc is .Object { .. }) {
+        return .Err(single_error("invalid_type", "", "expected JSON object"))
+    }
+    let nested: Vec<str> = ["left", "right", "items", "photos"]
+    .Ok(rename_nested_part_field(doc, "body", nested, "image", "caption", "alt_text"))
+}
+
+/// Adjacent transform `layout_page` v2 -> v3: renames nested `image.url` -> `image.source_url`
+/// and `section.title` -> `section.heading` across all nested Compositions while preserving
+/// every Part ID unchanged.
+pub fn layout_page_v2_to_v3(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    if !(doc is .Object { .. }) {
+        return .Err(single_error("invalid_type", "", "expected JSON object"))
+    }
+    let nested: Vec<str> = ["left", "right", "items", "photos"]
+    let step1 = rename_nested_part_field(doc, "body", nested, "image", "url", "source_url")
+    let step2 = rename_nested_part_field(step1, "body", nested, "section", "title", "heading")
+    .Ok(step2)
+}
+
+/// Evolved `linked_article` schema (v2): renames nested `ref_card` Part field `target` -> `entry`
+/// (preserving rich text `entry_link`, top-level `entry_ref`, and nested `group.items` Parts).
+pub fn linked_article_v2() -> Schema {
+    let ref_card = PartKind {
+        kind: "ref_card",
+        label: "Reference Card",
+        help: "Editorial card linking to another Entry with rich text commentary.",
+        fields: [
+            Field {
+                key: "entry",
+                label: "Referenced Entry",
+                help: "Referenced article or guide.",
+                required: true,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["article", "linked_article"],
+                    multiple: false,
+                }),
+            },
+            Field {
+                key: "summary",
+                label: "Summary",
+                help: "Optional rich text commentary with internal links.",
+                required: false,
+                kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
+            },
+        ],
+    }
+    let group_part = PartKind {
+        kind: "group",
+        label: "Reference Group",
+        help: "Nested group holding reference cards.",
+        fields: [
+            Field {
+                key: "heading",
+                label: "Heading",
+                help: "Group heading.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "items",
+                label: "Items",
+                help: "Nested reference cards.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(10),
+                    parts: [ref_card.clone()],
+                }),
+            },
+        ],
+    }
+    Schema {
+        type_key: "linked_article",
+        version: 2,
+        label: "Linked Article",
+        help: "Editorial article supporting typed Entry references across fields, Parts, and rich text.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Article headline.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "featured",
+                label: "Featured Reference",
+                help: "Optional single typed Entry reference.",
+                required: false,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["article", "linked_article"],
+                    multiple: false,
+                }),
+            },
+            Field {
+                key: "related",
+                label: "Related Entries",
+                help: "Optional bounded list of related Entry references.",
+                required: false,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["article", "linked_article"],
+                    multiple: true,
+                    min_items: .Some(0),
+                    max_items: .Some(5),
+                }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Structured rich text body supporting internal entry_link inline nodes.",
+                required: false,
+                kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
+            },
+            Field {
+                key: "sections",
+                label: "Sections",
+                help: "Optional Composition with reference cards and nested groups.",
+                required: false,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(20),
+                    parts: [ref_card, group_part],
+                }),
+            },
+        ],
+    }
+}
+
+/// Adjacent transform `linked_article` v1 -> v2: renames `ref_card.target` -> `ref_card.entry`
+/// across both top-level `sections` and nested `group.items` while preserving every Part ID.
+pub fn linked_article_v1_to_v2(doc: std.json.Value) -> Result<std.json.Value, ValidationError> {
+    if !(doc is .Object { .. }) {
+        return .Err(single_error("invalid_type", "", "expected JSON object"))
+    }
+    .Ok(rename_nested_part_field(doc, "sections", ["items"], "ref_card", "target", "entry"))
+}
+
+/// Build the full built-in schema registry used by the local CLI maintenance commands.
+pub fn builtin_registry() -> Registry fails { RegisterError } {
+    let reg = Registry.new()
+    reg.register(index_v1())?
+    reg.register(article_v1())?
+    reg.register(page_v1())?
+    reg.register(layout_page_v1())?
+    reg.register(layout_page_v2())?
+    reg.register(layout_page_v3())?
+    reg.register(rich_article_v1())?
+    reg.register(linked_article_v1())?
+    reg.register(linked_article_v2())?
+    reg.register(callout_v1())?
+    reg.register(reusable_article_v1())?
+    reg
+}
+
+/// Build the built-in adjacent schema-version transform registry paired with `builtin_registry()`.
+pub fn builtin_transforms() -> TransformRegistry fails { TransformRegisterError } {
+    let reg = TransformRegistry.new()
+    reg.register("layout_page", 1, 2, layout_page_v1_to_v2)?
+    reg.register("layout_page", 2, 3, layout_page_v2_to_v3)?
+    reg.register("linked_article", 1, 2, linked_article_v1_to_v2)?
+    reg
+}

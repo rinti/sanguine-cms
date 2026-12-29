@@ -1,0 +1,99 @@
+namespace sanguine
+
+@derive(cli.Command)
+priv enum SchemaCommand {
+    /// Upgrade Space Entry draft heads across registered schema versions (dry-run by default).
+    Upgrade {
+        /// Target Space ID.
+        space: str,
+        /// Registered content type key to upgrade.
+        @cli.Command(long: "type", value_name: "TYPE_KEY")
+        type_key: str,
+        /// Destination schema version (defaults to latest registered version for the type).
+        to: Option<u64>,
+        /// Persist new draft revisions instead of running a read-only dry-run.
+        apply: bool = false,
+    },
+}
+
+priv fn run_schema(path: str, command: SchemaCommand) -> u8
+    needs { storage.SQLite, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    match command {
+        .Upgrade { space, type_key, to, apply } => {
+            if space.trim().is_empty() || space.trim() != space {
+                std.sys.Stdio.eprintln("sanguine: --space must be a non-empty Space ID")
+                return 2
+            }
+            if type_key.is_empty() || !schema.valid_slug(type_key) {
+                std.sys.Stdio.eprintln("sanguine: --type must be a valid schema type key")
+                return 2
+            }
+            let target_version: Option<i64> = match to {
+                .None => .None,
+                .Some(v) => {
+                    if v == 0 || v > std.i64.MAX.to_u64() {
+                        std.sys.Stdio.eprintln("sanguine: --to must be a positive schema version")
+                        return 2
+                    }
+                    .Some(v.to_i64())
+                },
+            }
+            let registry = schema.builtin_registry() catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: built-in schema registry error (${err.code()})")
+                    return 1
+                },
+            }
+            let transforms = schema.builtin_transforms() catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: built-in transform registry error (${err.code()})")
+                    return 1
+                },
+            }
+            let access: storage.Access = if apply { .ReadWrite } else { .ReadOnly }
+            let db = storage.Connection.open(path, access) catch {
+                error => {
+                    std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+                    return 1
+                },
+            }
+            defer storage.Connection.close(move db)
+            let summary = entries.upgrade_space_drafts(
+                mut db,
+                registry,
+                transforms,
+                entries.UpgradeOptions {
+                    space_id: space.clone(),
+                    type_key: type_key.clone(),
+                    target_version,
+                    apply,
+                },
+            ) catch {
+                entries.UpgradePlanError.MissingSpace => {
+                    std.sys.Stdio.eprintln("sanguine: Space not found")
+                    return 2
+                },
+                entries.UpgradePlanError.UnknownSchema { type_key: tk, version: ver } => {
+                    match ver {
+                        .Some(v) => std.sys.Stdio.eprintln("sanguine: unknown schema ($tk@v$v)"),
+                        .None => std.sys.Stdio.eprintln("sanguine: unknown schema type ($tk)"),
+                    }
+                    return 2
+                },
+                entries.UpgradePlanError.InvalidOption { reason } => {
+                    std.sys.Stdio.eprintln("sanguine: $reason")
+                    return 2
+                },
+                error => {
+                    std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+                    return 1
+                },
+            }
+            std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+            if summary.failed > 0 { return 1 }
+            if summary.skipped_conflict > 0 { return 3 }
+            0
+        },
+    }
+}
