@@ -140,15 +140,27 @@ test "upgrade an existing migration 1 store with entry tables and intact history
 
 // Seed historical stores using only the schema that existed at that version.
 priv fn legacy_space(mut db: Connection) -> sanguine.entries.Entry
-    needs { SQLite } fails { Error, sanguine.entries.Error } {
+    needs { SQLite } fails { Error } {
     db.transaction { mut tx =>
         let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
         let _ = tx.execute("""
             INSERT INTO entries(space_id,id,position,slug,locale,type_key,version,draft_id)
             VALUES ('s','root',0,'','en','index',1,'r1')
             """, [])?
-        let _ = tx.execute("INSERT INTO revisions VALUES ('s','root','r1','','local',0,1,'{}')", [])?
-        sanguine.entries.read(mut tx, sanguine.entries.Key { space_id: "s", id: "root" })?
+        let _ = tx.execute("INSERT INTO revisions(space_id,entry_id,id,slug,author_id,created_ms,schema_version,content) VALUES ('s','root','r1','','local',0,1,'{}')", [])?
+        sanguine.entries.Entry {
+            key: sanguine.entries.Key { space_id: "s", id: "root" },
+            parent_id: .None,
+            position: 0,
+            slug: "",
+            locale: "en",
+            type_key: "index",
+            version: 1,
+            draft_id: "r1",
+            published_id: .None,
+            published_path: .None,
+            archived_at: .None,
+        }
     }?
 }
 
@@ -309,6 +321,61 @@ test "version 7 upgrade adds revision type_key, backfills history, and enforces 
             INSERT INTO revisions (space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
             VALUES ('s','art','r4','','art','editor',11,1,'{}')
             """, [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
+
+test "version 8 upgrade adds archived_at, immutable entry_references, and archive guard trigger" {
+    provide { SQLite, std.sys.Clock.Test } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 8))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','root',0,'','en','index',1,'r1')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+                VALUES ('s','root','r1','index','','local',0,1,'{}')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','src','root',0,'src','en','article',1,'r2'),
+                       ('s','dst','root',1,'dst','en','article',1,'r3')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,author_id,created_ms,schema_version,content)
+                VALUES ('s','src','r2','article','src','editor',10,1,'{}'),
+                       ('s','dst','r3','article','dst','editor',10,1,'{}')
+                """, [])?
+        }?
+        assert apply(mut db, migrations())?.version >= 9
+        let src = sanguine.entries.read(mut db, sanguine.entries.Key { space_id: "s", id: "src" })?
+        assert src.archived_at.is_none()
+        // Insert a reference edge and verify immutability triggers.
+        let _ = db.execute("""
+            INSERT INTO entry_references(space_id,source_entry_id,source_revision_id,target_entry_id,field_path,usage_kind)
+            VALUES ('s','src','r2','dst','/featured','entry_ref')
+            """, [])?
+        assert (try db.execute("UPDATE entry_references SET field_path='/other' WHERE space_id='s'", [])) is .Err(.Constraint)
+        assert (try db.execute("DELETE FROM entry_references WHERE space_id='s'", [])) is .Err(.Constraint)
+        assert (try db.execute("""
+            INSERT OR REPLACE INTO entry_references(space_id,source_entry_id,source_revision_id,target_entry_id,field_path,usage_kind)
+            VALUES ('s','src','r2','dst','/featured','entry_ref')
+            """, [])) is .Err(.Constraint)
+        // Reject invalid usage_kind and negative archived_at.
+        assert (try db.execute("""
+            INSERT INTO entry_references(space_id,source_entry_id,source_revision_id,target_entry_id,field_path,usage_kind)
+            VALUES ('s','src','r2','dst','/other','unknown')
+            """, [])) is .Err(.Constraint)
+        assert (try db.execute("UPDATE entries SET archived_at = -1 WHERE space_id='s' AND id='src'", [])) is .Err(.Constraint)
+        // Archive trigger blocks archiving dst while src actively references dst.
+        assert (try db.execute("UPDATE entries SET archived_at = 100 WHERE space_id='s' AND id='dst'", [])) is .Err(.Constraint)
+        // Archiving src first clears active usage, allowing dst to be archived.
+        let _ = db.execute("UPDATE entries SET archived_at = 100 WHERE space_id='s' AND id='src'", [])?
+        let _ = db.execute("UPDATE entries SET archived_at = 200 WHERE space_id='s' AND id='dst'", [])?
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }

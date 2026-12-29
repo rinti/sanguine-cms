@@ -2,8 +2,10 @@
 
 Follow the [build instructions](../README.md#build-from-a-clean-checkout)
 from the repository root. Migration 2 adds `spaces`, `entries` and `revisions`,
-and migration 8 persists `type_key` on every revision row alongside
-`schema_version`. Run `./sanguine migrate` on an older store before opening it.
+migration 8 persists `type_key` on every revision row alongside
+`schema_version`, and migration 9 adds `entries.archived_at` plus the
+Space-scoped immutable `entry_references` reverse-usage table and archive guard
+trigger. Run `./sanguine migrate` on an older store before opening it.
 Try the [Blood example](../src/examples/entries.blood) in a fresh in-memory
 store. It ignores `SANGUINE_DB_PATH`.
 
@@ -33,7 +35,10 @@ errors with `?` to roll back the entire operation.
 | `root(space_id)`, `read(key)` | Returns the root key or current editorial Entry. A key combines the Space ID and Entry ID. |
 | `create(parent_key, locale, type_key, draft)` | Appends a child with version 1 and an initial revision. Sibling slugs are unique per locale. |
 | `save(key, expected, draft)` | Appends a revision and advances the working slug, draft ID and version. |
-| `edit_composition(registry, key, expected, op, author_id, created_ms)`, `edit_composition_with(...)` | Applies one atomic structural Composition operation (`Insert`, `Move`, `Duplicate`, `Delete`) to the current draft revision, runs full schema, uniqueness, count, and safety-limit validation, and persists a new immutable revision using expected-version optimistic concurrency. |
+| `edit_composition(registry, key, expected, op, author_id, created_ms)`, `edit_composition_with(...)`, `edit_composition_for(...)` | Applies one atomic structural Composition operation (`Insert`, `Move`, `Duplicate`, `Delete`) to the current draft revision, runs full schema, uniqueness, count, safety-limit, and Entry-reference validation, updates `entry_references`, and persists a new immutable revision using expected-version optimistic concurrency. |
+| `create_typed_for(...)`, `save_typed_for(...)` | Actor-authorized typed draft writes that validate target existence, non-archived status, same-Space ownership, live `view_draft` permission, and `allowed_types` before atomically indexing reverse usage in `entry_references`. |
+| `reverse_usage(actor, query)` | Permission-filtered paginated reverse-usage query (`Active`, `Historical`, or `All`) filtering referencing Entries by the caller's live `view_draft` scope before pagination without exposing hidden IDs, titles, or total counts. |
+| `archive(key, expected, actor, request_id)`, `check_unreferenced(key)` | Soft-archives an unpublished, childless, non-root Entry with optimistic concurrency and an audit/outbox event, rejecting archival (`Error.Referenced`, code `"entry_referenced"`) while any other non-archived Entry actively references it in draft or published state. |
 | `revision(key, revision_id)` | Returns that Entry’s exact historical snapshot, including its persisted `type_key`, slug, author ID, Unix timestamp in milliseconds, positive schema version and original JSON text. |
 | `reorder(key, expected, position)`, `move_to(key, expected, parent_key, position)` | Places a subtree at its final zero-based sibling index. Shifted siblings also advance their versions. Descendants keep their links. |
 | `reserve(key, expected, revision_id)` | Pins the current draft ID and reserves its public path using the parent’s published path. The root reserves `/`. |
@@ -56,9 +61,11 @@ blocked. Tree placement is independent of content history.
 These are trusted domain operations. The reservation functions provide
 storage for a future publication service. For schema-validated Entry writes
 (`create_space_typed`, `create_typed`, `save_typed`) see the
-[versioned content schemas guide](schemas.md), and for nested Composition
+[versioned content schemas guide](schemas.md), for nested Composition
 structural operations (`edit_composition`, `edit_composition_with`) see
-[Ordered Compositions of typed Parts](composition.md). Keep these operations
+[Ordered Compositions of typed Parts](composition.md), and for typed Entry
+references, reverse-usage tracking, and archive guards see
+[Typed Entry references and reverse usage](references.md). Keep these operations
 behind permission and visibility checks when adding HTTP handlers.
 
 ## Verification

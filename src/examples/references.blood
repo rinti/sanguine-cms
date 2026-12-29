@@ -1,0 +1,135 @@
+namespace sanguine.example.references
+
+/// Run with blood run sanguine.example.references.main. Uses an isolated in-memory store.
+pub fn main() needs { std.sys.Stdio }
+    fails {
+        std.sys.IoError,
+        sanguine.storage.Error,
+        sanguine.identity.Error,
+        sanguine.policy.Error,
+        sanguine.entries.Error,
+        sanguine.schema.RegisterError,
+        sanguine.schema.ValidationError,
+    } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live, sanguine.identity.Digest } {
+        let registry = sanguine.schema.Registry.new()
+        registry.register(sanguine.schema.index_v1())?
+        registry.register(sanguine.schema.article_v1())?
+        registry.register(sanguine.schema.linked_article_v1())?
+
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let home = sanguine.entries.create_space_typed(
+            mut db,
+            registry,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "", author_id: "admin", created_ms: 1700000000000,
+                schema_version: 1, content: r#"{"title":"Editorial"}"#,
+            },
+        )?
+        let space = home.key.space_id.clone()
+        let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+        sanguine.policy.first_admin(mut db, space, admin_id)?
+        let admin = sanguine.identity.Identity {
+            space_id: space.clone(),
+            principal_id: admin_id.clone(),
+            kind: "user",
+            name: "Admin",
+            credential_id: "local",
+            scope: "manage",
+            expires_ms: 999999999999,
+        }
+
+        let target = sanguine.entries.create_typed_for(
+            mut db,
+            registry,
+            admin,
+            home.key,
+            "en",
+            "article",
+            sanguine.entries.Draft {
+                slug: "guide", author_id: admin_id.clone(), created_ms: 1700000000001,
+                schema_version: 1,
+                content: r#"{"title":"Reference Guide","reading_minutes":5,"featured":true,"category":"guide","author":{"name":"Ada"}}"#,
+            },
+        )?
+        let tid = target.key.id.clone()
+
+        let gen = sanguine.schema.PartIdGenerator.sequential("ref_")
+        let hub0 = sanguine.entries.create_typed_for_with(
+            mut db,
+            registry,
+            admin,
+            home.key,
+            "en",
+            "linked_article",
+            sanguine.entries.Draft {
+                slug: "hub", author_id: admin_id.clone(), created_ms: 1700000000002,
+                schema_version: 1,
+                content: "{\"title\":\"Hub\",\"featured\":\"${tid}\",\"body\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"text\",\"text\":\"Read \"},{\"type\":\"entry_link\",\"target_id\":\"${tid}\",\"children\":[{\"type\":\"text\",\"text\":\"the guide\"}]}]}]}}",
+            },
+            mut gen,
+        )?
+        let hub = sanguine.entries.edit_composition_for_with(
+            mut db,
+            registry,
+            admin,
+            hub0.key,
+            hub0.version,
+            sanguine.schema.CompositionOp.Insert {
+                container: .Root { field: "sections" },
+                index: 0,
+                part_json: "{\"kind\":\"ref_card\",\"value\":{\"target\":\"${tid}\"}}",
+            },
+            1700000000003,
+            mut gen,
+        )?
+
+        let active_before = sanguine.entries.reverse_usage(
+            mut db,
+            admin,
+            sanguine.entries.UsageQuery { target_id: tid.clone(), scope: .Active },
+        )?
+
+        let blocked_code = try {
+            let _ = sanguine.entries.archive(mut db, target.key, target.version, admin_id)?
+            "unexpected_ok"
+        } catch {
+            sanguine.entries.Error.Referenced => sanguine.entries.Error.Referenced.code(),
+            _ => ?,
+        }
+
+        // Replace references in rev 2 so active usage clears while rev 1 remains historical.
+        let _ = sanguine.entries.save_typed_for(
+            mut db,
+            registry,
+            admin,
+            hub.key,
+            hub.version,
+            sanguine.entries.Draft {
+                slug: "hub", author_id: admin_id.clone(), created_ms: 1700000000003,
+                schema_version: 1,
+                content: r#"{"title":"Hub (unlinked)"}"#,
+            },
+        )?
+
+        let active_after = sanguine.entries.reverse_usage(
+            mut db,
+            admin,
+            sanguine.entries.UsageQuery { target_id: tid.clone(), scope: .Active },
+        )?
+        let historical_after = sanguine.entries.reverse_usage(
+            mut db,
+            admin,
+            sanguine.entries.UsageQuery { target_id: tid.clone(), scope: .Historical },
+        )?
+        let archived = sanguine.entries.archive(mut db, target.key, target.version, admin_id)?
+
+        std.sys.Stdio.write_out(
+            "active_before=${active_before.items.len()} blocked=${blocked_code}\nactive_after=${active_after.items.len()} historical_after=${historical_after.items.len()} archived=${archived.archived_at.is_some()}\n",
+        )?
+    }
+}

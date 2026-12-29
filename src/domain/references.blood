@@ -1,0 +1,276 @@
+namespace sanguine.entries
+
+/// Filter scope for reverse-usage queries (`who references target X`).
+@derive(Copy, Eq, Show)
+pub enum UsageScope {
+    /// Active usage only: referenced by a non-archived source Entry's current `draft_id` or `published_id`.
+    Active,
+    /// Historical usage only: older revisions (neither current `draft_id` nor `published_id`) or archived sources.
+    Historical,
+    /// Both active and historical revision usage edges.
+    All,
+}
+
+/// Paginated permission-filtered reverse-usage query parameters.
+@derive(Eq, Show)
+pub struct UsageQuery {
+    pub target_id: str,
+    pub scope: UsageScope = .Active,
+    pub limit: i64 = 50,
+    pub offset: i64 = 0,
+}
+
+/// One reverse-usage edge visible to the querying actor.
+@derive(Eq, Show, std.Json)
+pub struct UsageRecord {
+    pub source_entry_id: str,
+    pub source_revision_id: str,
+    pub source_slug: str,
+    pub source_type_key: str,
+    pub target_entry_id: str,
+    pub field_path: str,
+    pub usage_kind: str,
+    pub in_draft: bool,
+    pub in_published: bool,
+    pub active: bool,
+    pub source_archived: bool,
+}
+
+/// Paginated reverse-usage response. Intentionally omits total counts so callers
+/// never learn the existence or count of hidden referencing Entries.
+@derive(Eq, Show, std.Json)
+pub struct UsagePage {
+    pub items: Vec<UsageRecord>,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+priv fn unavailable_ref_issue(path: str) -> sanguine.schema.ValidationIssue {
+    sanguine.schema.ValidationIssue {
+        code: "invalid_entry_ref",
+        path: path.clone(),
+        message: "referenced entry is unavailable or not accessible",
+    }
+}
+
+priv fn finalize_ref_issues(issues: Vec<sanguine.schema.ValidationIssue>) fails { sanguine.schema.ValidationError } {
+    if issues.is_empty() { return }
+    let first = issues[0].clone()
+    fail sanguine.schema.ValidationError {
+        code: first.code,
+        path: first.path,
+        message: first.message,
+        issues: issues.clone(),
+    }
+}
+
+/// Validate extracted references inside the caller's transaction:
+/// - Target must exist in the exact same Space (`space_id`).
+/// - Target must not be archived (`archived_at IS NULL`).
+/// - When `actor` is supplied, actor must hold `manage` scope in `space_id` and at least
+///   `view_draft` permission on the target Entry.
+/// - Missing, cross-Space, archived, and unauthorized targets ALL produce the exact same
+///   `invalid_entry_ref` issue so callers cannot enumerate hidden Entry IDs or their types.
+/// - Only after confirming visibility/availability is `allowed_types` checked (`disallowed_target_type`).
+priv fn validate_extracted_references(mut db: sanguine.storage.Connection, space_id: str,
+    refs: Vec<sanguine.schema.ExtractedReference>, actor: Option<sanguine.identity.Identity>)
+    needs { sanguine.storage.SQLite } fails { sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if refs.is_empty() { return }
+    let issues: Vec<sanguine.schema.ValidationIssue> = []
+    for r in refs {
+        if !sanguine.schema.valid_entry_id(r.target_entry_id) {
+            issues.push(unavailable_ref_issue(r.field_path))
+            continue
+        }
+        let rows = db.query("""
+            SELECT type_key, archived_at FROM entries WHERE space_id = ? AND id = ?
+            """, [.Text(space_id.clone()), .Text(r.target_entry_id.clone())])?
+        if rows.is_empty() {
+            issues.push(unavailable_ref_issue(r.field_path))
+            continue
+        }
+        if !(rows[0][1] is .Null) {
+            issues.push(unavailable_ref_issue(r.field_path))
+            continue
+        }
+        if actor is .Some(id) {
+            if id.scope != "manage" || id.space_id != space_id {
+                issues.push(unavailable_ref_issue(r.field_path))
+                continue
+            }
+            let caps = sanguine.policy.effective(
+                mut db,
+                space_id,
+                id.principal_id,
+                sanguine.policy.Scope { kind: "entry", id: r.target_entry_id.clone() },
+            )?
+            if !caps.actions.contains("view_draft") {
+                issues.push(unavailable_ref_issue(r.field_path))
+                continue
+            }
+        }
+        let target_type = text(rows[0][0])?
+        if !r.allowed_types.is_empty() && !r.allowed_types.contains(target_type) {
+            issues.push(sanguine.schema.ValidationIssue {
+                code: "disallowed_target_type",
+                path: r.field_path.clone(),
+                message: "referenced entry type is not allowed for this field",
+            })
+        }
+    }
+    finalize_ref_issues(issues)?
+}
+
+/// Extract and validate all typed Entry references in `content` against `registry`, live
+/// Space-scoped `entries` rows, archive state, optional actor `view_draft` permissions, and
+/// schema `allowed_types`.
+pub fn validate_references(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space_id: str, type_key: str, schema_version: i64, content: str,
+    actor: Option<sanguine.identity.Identity> = .None) -> Vec<sanguine.schema.ExtractedReference>
+    needs { sanguine.storage.SQLite } fails { sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let refs = registry.extract_references(type_key, schema_version, content)?
+    validate_extracted_references(mut db, space_id, refs, actor)?
+    refs
+}
+
+/// Return true if any other non-archived Entry in the same Space actively references `key`
+/// in its current `draft_id` or `published_id`.
+pub fn has_active_references(mut db: sanguine.storage.Connection, key: Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT 1 FROM entry_references r
+        JOIN entries s ON s.space_id = r.space_id AND s.id = r.source_entry_id
+        WHERE r.space_id = ?1
+          AND r.target_entry_id = ?2
+          AND r.source_entry_id <> ?2
+          AND s.archived_at IS NULL
+          AND (r.source_revision_id = s.draft_id
+               OR (s.published_id IS NOT NULL AND r.source_revision_id = s.published_id))
+        LIMIT 1
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    !rows.is_empty()
+}
+
+/// Domain deletion/archive guard: reject deletion or archival of `key` with `Error.Referenced`
+/// while any other non-archived Entry in the same Space references it in an active draft or
+/// published revision. Does not disclose referencing Entry IDs, titles, or counts.
+pub fn check_unreferenced(mut db: sanguine.storage.Connection, key: Key)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if has_active_references(mut db, key)? {
+        fail .Referenced
+    }
+}
+
+/// Permission-filtered reverse-usage query (`who references target X`).
+/// - Requires `manage` scope and live `view_draft` permission on the target Entry (returns
+///   `Error.Missing` identically for nonexistent, cross-Space, and unauthorized targets).
+/// - Filters source Entries by the caller's live `view_draft` scope BEFORE applying
+///   `ORDER BY`, `LIMIT`, and `OFFSET`.
+/// - Never exposes hidden source IDs, slugs, titles, or total counts.
+pub fn reverse_usage(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    query: UsageQuery) -> UsagePage
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if query.limit < 1 || query.limit > 100 || query.offset < 0 { fail .InvalidQuery }
+    if !sanguine.schema.valid_entry_id(query.target_id) { fail .Missing }
+    let target_rows = db.query(
+        "SELECT 1 FROM entries WHERE space_id = ? AND id = ?",
+        [.Text(actor.space_id.clone()), .Text(query.target_id.clone())],
+    )?
+    if target_rows.is_empty() { fail .Missing }
+    let target_caps = sanguine.policy.effective(
+        mut db,
+        actor.space_id,
+        actor.principal_id,
+        sanguine.policy.Scope { kind: "entry", id: query.target_id.clone() },
+    )?
+    if !target_caps.actions.contains("view_draft") { fail .Missing }
+
+    let scope_mode: i64 = match query.scope {
+        .Active => 0,
+        .Historical => 1,
+        .All => 2,
+    }
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id = g.space_id AND p.id = g.principal_id AND p.disabled = 0
+            JOIN policy_nodes n ON n.space_id = g.space_id AND n.kind = 'entry'
+            WHERE g.space_id = ?1 AND g.principal_id = ?2 AND (
+                (g.kind = 'space' AND g.target = ?1 AND g.action IN ('admin', 'view_draft')) OR
+                (g.kind = 'entry' AND g.target = n.id AND g.action = 'view_draft'))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id = ?1 AND n.kind = 'entry' AND n.parent_id = a.id
+        ),
+        scoped AS (
+            SELECT
+                r.source_entry_id,
+                r.source_revision_id,
+                s.slug AS source_slug,
+                s.type_key AS source_type_key,
+                r.target_entry_id,
+                r.field_path,
+                r.usage_kind,
+                CASE WHEN s.archived_at IS NULL AND r.source_revision_id = s.draft_id THEN 1 ELSE 0 END AS in_draft,
+                CASE WHEN s.archived_at IS NULL AND s.published_id IS NOT NULL AND r.source_revision_id = s.published_id THEN 1 ELSE 0 END AS in_published,
+                CASE WHEN s.archived_at IS NULL AND (r.source_revision_id = s.draft_id OR (s.published_id IS NOT NULL AND r.source_revision_id = s.published_id)) THEN 1 ELSE 0 END AS is_active,
+                CASE WHEN s.archived_at IS NOT NULL THEN 1 ELSE 0 END AS source_archived
+            FROM entry_references r
+            JOIN entries s ON s.space_id = r.space_id AND s.id = r.source_entry_id
+            JOIN allowed a ON a.id = r.source_entry_id
+            WHERE r.space_id = ?1
+              AND r.target_entry_id = ?3
+        )
+        SELECT
+            source_entry_id,
+            source_revision_id,
+            source_slug,
+            source_type_key,
+            target_entry_id,
+            field_path,
+            usage_kind,
+            in_draft,
+            in_published,
+            is_active,
+            source_archived
+        FROM scoped
+        WHERE (?4 = 2) OR (?4 = 0 AND is_active = 1) OR (?4 = 1 AND is_active = 0)
+        ORDER BY is_active DESC, source_entry_id ASC, source_revision_id ASC, field_path ASC
+        LIMIT ?5 OFFSET ?6
+        """, [
+        .Text(actor.space_id.clone()),
+        .Text(actor.principal_id.clone()),
+        .Text(query.target_id.clone()),
+        .Integer(scope_mode),
+        .Integer(query.limit + 1),
+        .Integer(query.offset),
+    ])?
+
+    let has_more = rows.len() > query.limit.to_u64()
+    let count = if has_more { query.limit.to_u64() } else { rows.len() }
+    let items: Vec<UsageRecord> = []
+    for i in 0..count {
+        let row = rows[i]
+        items.push(UsageRecord {
+            source_entry_id: text(row[0])?,
+            source_revision_id: text(row[1])?,
+            source_slug: text(row[2])?,
+            source_type_key: text(row[3])?,
+            target_entry_id: text(row[4])?,
+            field_path: text(row[5])?,
+            usage_kind: text(row[6])?,
+            in_draft: integer(row[7])? != 0,
+            in_published: integer(row[8])? != 0,
+            active: integer(row[9])? != 0,
+            source_archived: integer(row[10])? != 0,
+        })
+    }
+    UsagePage {
+        items,
+        limit: query.limit,
+        offset: query.offset,
+        has_more,
+    }
+}

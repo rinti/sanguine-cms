@@ -1,0 +1,1024 @@
+namespace sanguine.entries
+
+priv fn ref_registry() -> sanguine.schema.Registry fails { sanguine.schema.RegisterError } {
+    let reg = sanguine.schema.Registry.new()
+    reg.register(sanguine.schema.index_v1())?
+    reg.register(sanguine.schema.article_v1())?
+    reg.register(sanguine.schema.page_v1())?
+    reg.register(sanguine.schema.linked_article_v1())?
+    reg
+}
+
+priv fn make_identity(space_id: str, principal_id: str, scope: str = "manage") -> sanguine.identity.Identity {
+    sanguine.identity.Identity {
+        space_id: space_id.clone(),
+        principal_id: principal_id.clone(),
+        kind: "user",
+        name: principal_id.clone(),
+        credential_id: "cred_${principal_id}",
+        scope: scope.clone(),
+        expires_ms: 999999999999,
+    }
+}
+
+priv fn grant_entry_action(mut db: sanguine.storage.Connection, space_id: str, principal_id: str,
+    entry_id: str, action: str)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("""
+        INSERT INTO policy_grants(space_id, kind, target, principal_id, group_id, action)
+        VALUES (?, 'entry', ?, ?, NULL, ?)
+        """, [.Text(space_id.clone()), .Text(entry_id.clone()), .Text(principal_id.clone()), .Text(action.clone())])?
+}
+
+priv fn article_content(title: str) -> str {
+    "{\"title\":\"${title}\",\"reading_minutes\":3,\"featured\":false,\"category\":\"guide\",\"author\":{\"name\":\"Ada\"}}"
+}
+
+priv fn linked_draft(slug: str, author: str, content: str, created_ms: i64 = 100) -> Draft {
+    Draft {
+        slug: slug.clone(),
+        author_id: author.clone(),
+        created_ms,
+        schema_version: 1,
+        content: content.clone(),
+    }
+}
+
+priv fn expect_save_val_err(mut db: sanguine.storage.Connection, reg: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, key: Key, expected: i64, draft: Draft) -> sanguine.schema.ValidationError
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.storage.Error } {
+    let _ = save_typed_for(mut db, reg, actor, key, expected, draft) catch {
+        sanguine.schema.ValidationError { code, path, message, issues } => {
+            return sanguine.schema.ValidationError { code, path, message, issues }
+        },
+        _ => ?,
+    }
+    assert false
+    sanguine.schema.ValidationError { code: "", path: "", message: "", issues: [] }
+}
+
+priv fn capture_reg_err(schema: sanguine.schema.Schema) -> sanguine.schema.RegisterError {
+    let reg = sanguine.schema.Registry.new()
+    match (try reg.register(schema)) {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            sanguine.schema.RegisterError.InvalidVersion { version: 0 }
+        },
+    }
+}
+
+test "entry_ref and rich_text entry_link schema registration, canonical JSON round-trip, and plain-text projection" {
+    let reg_a = ref_registry()?
+    let reg_b = sanguine.schema.Registry.new()
+    reg_b.register(sanguine.schema.linked_article_v1())?
+    reg_b.register(sanguine.schema.page_v1())?
+    reg_b.register(sanguine.schema.article_v1())?
+    reg_b.register(sanguine.schema.index_v1())?
+
+    let json_a = reg_a.to_json()
+    let json_b = reg_b.to_json()
+    assert json_a == json_b
+
+    // Verify canonical JSON constraints ordering for entry_ref and rich_text with entry_links.
+    let linked_json = sanguine.schema.linked_article_v1().to_json()
+    assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"multiple":false}"#)
+    assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"max_items":5,"min_items":0,"multiple":true}"#)
+    assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"blocks":["paragraph","heading","bullet_list","ordered_list","list_item"],"entry_links":true,"links":true,"marks":["emphasis","strong"],"max_chars":50000,"max_depth":8}"#)
+
+    // Round-trip through Registry.from_json and Schema.from_json.
+    let reloaded = sanguine.schema.Registry.from_json(json_a)?
+    assert reloaded.to_json() == json_a
+    let reloaded_linked = sanguine.schema.Schema.from_json(linked_json)?
+    assert reloaded_linked == sanguine.schema.linked_article_v1()
+
+    // Registration rejections for entry_ref and rich_text entry_links.
+    let bad_single_bounds = sanguine.schema.Schema {
+        type_key: "bad_ref",
+        version: 1,
+        label: "Bad Ref",
+        fields: [
+            sanguine.schema.Field {
+                key: "ref_item",
+                label: "Ref",
+                kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                    multiple: false,
+                    max_items: .Some(3),
+                }),
+            },
+        ],
+    }
+    let e1 = capture_reg_err(bad_single_bounds)
+    assert e1.code() == "invalid_bounds"
+    assert e1.path() == "/ref_item/max_items"
+
+    let unbounded_list = sanguine.schema.Schema {
+        type_key: "bad_ref",
+        version: 1,
+        label: "Bad Ref",
+        fields: [
+            sanguine.schema.Field {
+                key: "refs",
+                label: "Refs",
+                kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                    multiple: true,
+                    min_items: .Some(0),
+                    max_items: .None,
+                }),
+            },
+        ],
+    }
+    let e2 = capture_reg_err(unbounded_list)
+    assert e2.code() == "invalid_bounds"
+    assert e2.path() == "/refs/max_items"
+
+    let over_cap_list = sanguine.schema.Schema {
+        type_key: "bad_ref",
+        version: 1,
+        label: "Bad Ref",
+        fields: [
+            sanguine.schema.Field {
+                key: "refs",
+                label: "Refs",
+                kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                    multiple: true,
+                    max_items: .Some(sanguine.schema.MAX_ENTRY_REF_ITEMS + 1),
+                }),
+            },
+        ],
+    }
+    assert capture_reg_err(over_cap_list).code() == "invalid_bounds"
+
+    let bad_allowed = sanguine.schema.Schema {
+        type_key: "bad_ref",
+        version: 1,
+        label: "Bad Ref",
+        fields: [
+            sanguine.schema.Field {
+                key: "ref_item",
+                label: "Ref",
+                kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                    allowed_types: ["Bad Type"],
+                }),
+            },
+        ],
+    }
+    let e3 = capture_reg_err(bad_allowed)
+    assert e3.code() == "invalid_allowed_type"
+    assert e3.path() == "/ref_item/allowed_types"
+
+    let dup_allowed = sanguine.schema.Schema {
+        type_key: "bad_ref",
+        version: 1,
+        label: "Bad Ref",
+        fields: [
+            sanguine.schema.Field {
+                key: "ref_item",
+                label: "Ref",
+                kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                    allowed_types: ["article", "article"],
+                }),
+            },
+        ],
+    }
+    let e4 = capture_reg_err(dup_allowed)
+    assert e4.code() == "duplicate_allowed_type"
+    assert e4.path() == "/ref_item/allowed_types"
+
+    let rt_types_without_flag = sanguine.schema.Schema {
+        type_key: "bad_rt",
+        version: 1,
+        label: "Bad RT",
+        fields: [
+            sanguine.schema.Field {
+                key: "body",
+                label: "Body",
+                kind: .RichText(sanguine.schema.RichTextConstraints {
+                    blocks: ["paragraph"],
+                    entry_links: false,
+                    allowed_types: ["article"],
+                }),
+            },
+        ],
+    }
+    let e5 = capture_reg_err(rt_types_without_flag)
+    assert e5.code() == "invalid_bounds"
+    assert e5.path() == "/body/allowed_types"
+
+    // rich_text entry_link structural validation: disabled feature, nested links, empty children, block placement.
+    let rt_disabled = sanguine.schema.RichTextConstraints.standard()
+    let doc_with_entry_link = r#"{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"See "},{"type":"entry_link","target_id":"abc123","children":[{"type":"text","text":"Guide","marks":["strong"]}]}]}]}"#
+    match (try sanguine.schema.validate_rich_text_json(rt_disabled, doc_with_entry_link)) {
+        .Err(err) => {
+            assert err.code == "feature_disabled"
+            assert err.path == "/blocks/0/children/1/type"
+        },
+        .Ok(_) => assert false,
+    }
+
+    let rt_enabled = sanguine.schema.RichTextConstraints.with_entry_links(["article"])
+    sanguine.schema.validate_rich_text_json(rt_enabled, doc_with_entry_link)?
+
+    // Plain-text projection includes entry_link text children without leaking target_id or HTML.
+    let plain = sanguine.schema.rich_text_json_to_plain_text(doc_with_entry_link)?
+    assert plain == "See Guide"
+    assert !plain.contains("abc123")
+
+    // Reject nested links (entry_link inside link, link inside entry_link, entry_link inside entry_link).
+    let nested_a = r#"{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"entry_link","target_id":"abc","children":[{"type":"link","href":"https://example.com","children":[{"type":"text","text":"x"}]}]}]}]}"#
+    match (try sanguine.schema.validate_rich_text_json(rt_enabled, nested_a)) {
+        .Err(err) => {
+            assert err.code == "nested_link"
+            assert err.path == "/blocks/0/children/0/children/0/type"
+        },
+        .Ok(_) => assert false,
+    }
+    let nested_b = r#"{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"entry_link","target_id":"abc","children":[{"type":"text","text":"x"}]}]}]}]}"#
+    match (try sanguine.schema.validate_rich_text_json(rt_enabled, nested_b)) {
+        .Err(err) => {
+            assert err.code == "nested_link"
+            assert err.path == "/blocks/0/children/0/children/0/type"
+        },
+        .Ok(_) => assert false,
+    }
+    let empty_children = r#"{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"entry_link","target_id":"abc","children":[{"type":"text","text":""}]}]}]}"#
+    match (try sanguine.schema.validate_rich_text_json(rt_enabled, empty_children)) {
+        .Err(err) => {
+            assert err.code == "empty_link_children"
+            assert err.path == "/blocks/0/children/0/children"
+        },
+        .Ok(_) => assert false,
+    }
+    let block_level = r#"{"version":1,"blocks":[{"type":"entry_link","target_id":"abc","children":[{"type":"text","text":"x"}]}]}"#
+    match (try sanguine.schema.validate_rich_text_json(rt_enabled, block_level)) {
+        .Err(err) => {
+            assert err.code == "invalid_child_type"
+            assert err.path == "/blocks/0/type"
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "top-level fields, nested Composition Parts, and rich_text entry_link nodes index usage and retain history on replacement" {
+    provide { std.sys.Host, sanguine.storage.SQLite, sanguine.identity.Digest } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("refs.sqlite3")?
+        let _ = sanguine.storage.migrate(path)?
+        let db = sanguine.storage.Connection.open(path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = ref_registry()?
+
+        let root = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin", created_ms: 1, schema_version: 1, content: r#"{"title":"Home"}"#,
+        })?
+        let space = root.key.space_id.clone()
+        let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+        sanguine.policy.first_admin(mut db, space, admin_id)?
+        let admin = make_identity(space, admin_id)
+
+        let target_a = create_typed_for(mut db, reg, admin, root.key, "en", "article",
+            linked_draft("target-a", admin_id, article_content("Target A"), 2))?
+        let target_b = create_typed_for(mut db, reg, admin, root.key, "en", "article",
+            linked_draft("target-b", admin_id, article_content("Target B"), 3))?
+        let target_c = create_typed_for(mut db, reg, admin, root.key, "en", "article",
+            linked_draft("target-c", admin_id, article_content("Target C"), 4))?
+        let target_d = create_typed_for(mut db, reg, admin, root.key, "en", "article",
+            linked_draft("target-d", admin_id, article_content("Target D"), 5))?
+
+        let ta = target_a.key.id.clone()
+        let tb = target_b.key.id.clone()
+        let tc = target_c.key.id.clone()
+        let td = target_d.key.id.clone()
+
+        // Create source Entry referencing targets across:
+        // - top-level single entry_ref (/featured -> target_a)
+        // - top-level bounded list entry_ref (/related/0 -> target_a, /related/1 -> target_b)
+        // - top-level rich_text entry_link (/body/blocks/0/children/1/target_id -> target_c)
+        // - direct Composition Part entry_ref (/sections/0/value/target -> target_b)
+        // - direct Composition Part rich_text entry_link (/sections/0/value/summary/blocks/0/children/0/target_id -> target_d)
+        // - nested Composition group Part -> ref_card entry_ref (/sections/1/value/items/0/value/target -> target_a)
+        let rev1_content = """
+        {
+          "title": "Hub Article",
+          "featured": "${ta}",
+          "related": ["${ta}", "${tb}"],
+          "body": {
+            "version": 1,
+            "blocks": [
+              {
+                "type": "paragraph",
+                "children": [
+                  {"type": "text", "text": "Read "},
+                  {"type": "entry_link", "target_id": "${tc}", "children": [{"type": "text", "text": "Target C"}]}
+                ]
+              }
+            ]
+          },
+          "sections": [
+            {
+              "kind": "ref_card",
+              "value": {
+                "target": "${tb}",
+                "summary": {
+                  "version": 1,
+                  "blocks": [
+                    {
+                      "type": "paragraph",
+                      "children": [
+                        {"type": "entry_link", "target_id": "${td}", "children": [{"type": "text", "text": "Deep D"}]}
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "kind": "group",
+              "value": {
+                "heading": "Nested Group",
+                "items": [
+                  {
+                    "kind": "ref_card",
+                    "value": {
+                      "target": "${ta}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+        """
+        let gen = sanguine.schema.PartIdGenerator.sequential("p_")
+        let hub = create_typed_for_with(mut db, reg, admin, root.key, "en", "linked_article",
+            linked_draft("hub", admin_id, rev1_content, 10), mut gen)?
+        let rev1_id = hub.draft_id.clone()
+
+        // Verify all 3 active edges to target_a (top-level single, top-level list, nested group Part).
+        let usage_a_active = reverse_usage(mut db, admin, UsageQuery { target_id: ta.clone(), scope: .Active })?
+        assert usage_a_active.items.len() == 3
+        assert !usage_a_active.has_more
+        assert usage_a_active.items[0].field_path == "/featured"
+        assert usage_a_active.items[0].usage_kind == "entry_ref"
+        assert usage_a_active.items[0].in_draft
+        assert !usage_a_active.items[0].in_published
+        assert usage_a_active.items[0].active
+        assert usage_a_active.items[1].field_path == "/related/0"
+        assert usage_a_active.items[2].field_path == "/sections/1/value/items/0/value/target"
+        assert reverse_usage(mut db, admin, UsageQuery { target_id: ta.clone(), scope: .Historical })?.items.is_empty()
+
+        // Verify rich_text entry_link edges to target_c and nested Part rich_text entry_link to target_d.
+        let usage_c = reverse_usage(mut db, admin, UsageQuery { target_id: tc.clone(), scope: .Active })?
+        assert usage_c.items.len() == 1
+        assert usage_c.items[0].field_path == "/body/blocks/0/children/1/target_id"
+        assert usage_c.items[0].usage_kind == "entry_link"
+        assert usage_c.items[0].source_revision_id == rev1_id
+
+        let usage_d = reverse_usage(mut db, admin, UsageQuery { target_id: td.clone(), scope: .Active })?
+        assert usage_d.items.len() == 1
+        assert usage_d.items[0].field_path == "/sections/0/value/summary/blocks/0/children/0/target_id"
+        assert usage_d.items[0].usage_kind == "entry_link"
+
+        // Replace links in rev2: link ONLY to target_d in /featured; clear target_a, target_b, target_c.
+        let rev2_content = "{\"title\":\"Hub Article v2\",\"featured\":\"${td}\"}"
+        let hub_v2 = save_typed_for(mut db, reg, admin, hub.key, hub.version,
+            linked_draft("hub", admin_id, rev2_content, 20))?
+        let rev2_id = hub_v2.draft_id.clone()
+        assert rev2_id != rev1_id
+
+        // Target A, B, C now have ZERO active usage, while retaining full historical usage from rev1!
+        assert reverse_usage(mut db, admin, UsageQuery { target_id: ta.clone(), scope: .Active })?.items.is_empty()
+        let hist_a = reverse_usage(mut db, admin, UsageQuery { target_id: ta.clone(), scope: .Historical })?
+        assert hist_a.items.len() == 3
+        for item in hist_a.items {
+            assert item.source_revision_id == rev1_id
+            assert !item.active
+            assert !item.in_draft
+            assert !item.in_published
+            assert !item.source_archived
+        }
+
+        let hist_c = reverse_usage(mut db, admin, UsageQuery { target_id: tc.clone(), scope: .Historical })?
+        assert hist_c.items.len() == 1
+        assert hist_c.items[0].source_revision_id == rev1_id
+        assert hist_c.items[0].usage_kind == "entry_link"
+
+        // Target D has 1 active edge (rev2 /featured) and 1 historical edge (rev1 Part rich_text).
+        let all_d = reverse_usage(mut db, admin, UsageQuery { target_id: td.clone(), scope: .All })?
+        assert all_d.items.len() == 2
+        assert all_d.items[0].active
+        assert all_d.items[0].source_revision_id == rev2_id
+        assert all_d.items[0].field_path == "/featured"
+        assert !all_d.items[1].active
+        assert all_d.items[1].source_revision_id == rev1_id
+        assert all_d.items[1].usage_kind == "entry_link"
+
+        // Structural edit_composition_for_with updates entry_references atomically too.
+        let inserted = edit_composition_for_with(
+            mut db, reg, admin, hub_v2.key, hub_v2.version,
+            sanguine.schema.CompositionOp.Insert {
+                container: .Root { field: "sections" },
+                index: 0,
+                part_json: "{\"kind\":\"ref_card\",\"value\":{\"target\":\"${tc}\"}}",
+            },
+            30,
+            mut gen,
+        )?
+        let c_after_insert = reverse_usage(mut db, admin, UsageQuery { target_id: tc.clone(), scope: .Active })?
+        assert c_after_insert.items.len() == 1
+        assert c_after_insert.items[0].field_path == "/sections/0/value/target"
+        assert c_after_insert.items[0].source_revision_id == inserted.draft_id
+    }
+}
+
+test "failed revision writes roll back entry_references atomically" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live, sanguine.identity.Digest } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = ref_registry()?
+
+        let root = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin", created_ms: 1, schema_version: 1, content: r#"{"title":"Home"}"#,
+        })?
+        let space = root.key.space_id.clone()
+        let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+        sanguine.policy.first_admin(mut db, space, admin_id)?
+        let admin = make_identity(space, admin_id)
+
+        let target = create_typed_for(mut db, reg, admin, root.key, "en", "article",
+            linked_draft("target", admin_id, article_content("Target"), 2))?
+        let sibling = create_typed_for(mut db, reg, admin, root.key, "en", "article",
+            linked_draft("taken-slug", admin_id, article_content("Sibling"), 3))?
+        let source = create_typed_for(mut db, reg, admin, root.key, "en", "linked_article",
+            linked_draft("source", admin_id, r#"{"title":"Source"}"#, 4))?
+        let tid = target.key.id.clone()
+
+        let count_refs = db.query("SELECT count(*) FROM entry_references", [])?[0][0]
+        assert count_refs == sanguine.storage.Value.Integer(0)
+        let rev_count_before = db.query("SELECT count(*) FROM revisions", [])?[0][0]
+
+        // 1) Mixed valid + invalid target in same write -> validation rolls back everything.
+        let bad_mix = "{\"title\":\"Mix\",\"featured\":\"${tid}\",\"related\":[\"${tid}\",\"missing-id\"]}"
+        let err = expect_save_val_err(mut db, reg, admin, source.key, source.version,
+            linked_draft("source", admin_id, bad_mix, 5))?
+        assert err.code == "invalid_entry_ref"
+        assert err.path == "/related/1"
+        assert db.query("SELECT count(*) FROM entry_references", [])?[0][0] == sanguine.storage.Value.Integer(0)
+        assert db.query("SELECT count(*) FROM revisions", [])?[0][0] == rev_count_before
+
+        // 2) Duplicate slug conflict happens AFTER append_revision + insert_entry_references -> full rollback!
+        let valid_link = "{\"title\":\"Valid\",\"featured\":\"${tid}\"}"
+        let dup_res = try {
+            let _ = save_typed_for(mut db, reg, admin, source.key, source.version,
+                linked_draft(sibling.slug, admin_id, valid_link, 6))?
+            false
+        } catch {
+            Error.DuplicateSlug => true,
+            _ => ?,
+        }
+        assert dup_res
+        assert db.query("SELECT count(*) FROM entry_references", [])?[0][0] == sanguine.storage.Value.Integer(0)
+        assert db.query("SELECT count(*) FROM revisions", [])?[0][0] == rev_count_before
+        assert read(mut db, source.key)?.version == source.version
+
+        // 3) Stale expected version with valid refs -> full rollback.
+        let conflict_res = try {
+            let _ = save_typed_for(mut db, reg, admin, source.key, source.version + 99,
+                linked_draft("source", admin_id, valid_link, 7))?
+            false
+        } catch {
+            Error.Conflict => true,
+            _ => ?,
+        }
+        assert conflict_res
+        assert db.query("SELECT count(*) FROM entry_references", [])?[0][0] == sanguine.storage.Value.Integer(0)
+
+        // 4) Trigger failure during audit write AFTER insert_entry_references + advance_draft -> full rollback!
+        let _ = db.execute("""
+            CREATE TEMP TRIGGER fail_audit_once BEFORE INSERT ON audit_events
+            WHEN NEW.action = 'entry.save'
+            BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END
+            """, [])?
+        let abort_res = try {
+            let _ = save_typed_for(mut db, reg, admin, source.key, source.version,
+                linked_draft("source", admin_id, valid_link, 8))?
+            false
+        } catch {
+            sanguine.storage.Error.Constraint => true,
+            _ => ?,
+        }
+        assert abort_res
+        assert db.query("SELECT count(*) FROM entry_references", [])?[0][0] == sanguine.storage.Value.Integer(0)
+        assert db.query("SELECT count(*) FROM revisions", [])?[0][0] == rev_count_before
+        assert read(mut db, source.key)?.version == source.version
+        let _ = db.execute("DROP TRIGGER temp.fail_audit_once", [])?
+    }
+}
+
+test "active draft and live published references block archive, while historical or archived sources unblock it" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live, sanguine.identity.Digest } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = ref_registry()?
+
+        let root = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin", created_ms: 1, schema_version: 1, content: r#"{"title":"Home"}"#,
+        })?
+        let space = root.key.space_id.clone()
+        let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+        sanguine.policy.first_admin(mut db, space, admin_id)?
+        let admin = make_identity(space, admin_id)
+        let root_pub = reserve(mut db, root.key, root.version, root.draft_id, admin_id)?
+
+        let target_draft_ref = create_typed_for(mut db, reg, admin, root_pub.key, "en", "article",
+            linked_draft("target-draft", admin_id, article_content("Draft Ref Target"), 2))?
+        let target_live_ref = create_typed_for(mut db, reg, admin, root_pub.key, "en", "article",
+            linked_draft("target-live", admin_id, article_content("Live Ref Target"), 3))?
+        let target_rt_ref = create_typed_for(mut db, reg, admin, root_pub.key, "en", "article",
+            linked_draft("target-rt", admin_id, article_content("RT Ref Target"), 4))?
+        let target_archived_src = create_typed_for(mut db, reg, admin, root_pub.key, "en", "article",
+            linked_draft("target-arch-src", admin_id, article_content("Archived Src Target"), 5))?
+
+        // 1) Active draft reference blocks archive with Error.Referenced ("entry_referenced").
+        let src_draft = create_typed_for(mut db, reg, admin, root_pub.key, "en", "linked_article",
+            linked_draft("src-draft", admin_id, "{\"title\":\"S1\",\"featured\":\"${target_draft_ref.key.id}\"}", 6))?
+        assert has_active_references(mut db, target_draft_ref.key)?
+        assert try { check_unreferenced(mut db, target_draft_ref.key)?; false } catch {
+            Error.Referenced => true,
+            _ => ?,
+        }
+        assert try {
+            let _ = archive(mut db, target_draft_ref.key, target_draft_ref.version, admin_id)?
+            false
+        } catch {
+            Error.Referenced => true,
+            _ => ?,
+        }
+        assert Error.Referenced.code() == "entry_referenced"
+
+        // Replacing the draft link clears active usage and unblocks archive.
+        let _ = save_typed_for(mut db, reg, admin, src_draft.key, src_draft.version,
+            linked_draft("src-draft", admin_id, r#"{"title":"S1 updated"}"#, 7))?
+        assert !has_active_references(mut db, target_draft_ref.key)?
+        let archived_t1 = archive(mut db, target_draft_ref.key, target_draft_ref.version, admin_id)?
+        assert archived_t1.archived_at.is_some()
+        // Archived entry cannot be edited or archived again.
+        assert try {
+            let _ = save_typed_for(mut db, reg, admin, archived_t1.key, archived_t1.version,
+                linked_draft("target-draft", admin_id, article_content("Nope"), 8))?
+            false
+        } catch {
+            Error.Archived => true,
+            _ => ?,
+        }
+
+        // 2) Active LIVE published reference blocks archive EVEN AFTER draft removes the link!
+        let src_live = create_typed_for(mut db, reg, admin, root_pub.key, "en", "linked_article",
+            linked_draft("src-live", admin_id, "{\"title\":\"Live\",\"featured\":\"${target_live_ref.key.id}\"}", 10))?
+        let src_live_pub = reserve(mut db, src_live.key, src_live.version, src_live.draft_id, admin_id)?
+        // Save new draft removing the link; published_id still points to rev1!
+        let src_live_v2 = save_typed_for(mut db, reg, admin, src_live_pub.key, src_live_pub.version,
+            linked_draft("src-live", admin_id, r#"{"title":"Live Draft Cleared"}"#, 11))?
+        // Active usage still shows the live published revision!
+        let live_usage = reverse_usage(mut db, admin, UsageQuery { target_id: target_live_ref.key.id.clone(), scope: .Active })?
+        assert live_usage.items.len() == 1
+        assert !live_usage.items[0].in_draft
+        assert live_usage.items[0].in_published
+        assert live_usage.items[0].active
+        // Archive MUST still fail with Error.Referenced!
+        assert try {
+            let _ = archive(mut db, target_live_ref.key, target_live_ref.version, admin_id)?
+            false
+        } catch {
+            Error.Referenced => true,
+            _ => ?,
+        }
+        // Publishing the new draft retires rev1 to historical usage and unblocks archive.
+        let _ = reserve(mut db, src_live_v2.key, src_live_v2.version, src_live_v2.draft_id, admin_id)?
+        assert !has_active_references(mut db, target_live_ref.key)?
+        assert reverse_usage(mut db, admin, UsageQuery { target_id: target_live_ref.key.id.clone(), scope: .Historical })?.items.len() == 1
+        let archived_t2 = archive(mut db, target_live_ref.key, target_live_ref.version, admin_id)?
+        assert archived_t2.archived_at.is_some()
+
+        // 3) rich_text entry_link inside a Composition Part blocks archive too.
+        let rt_part_json = "{\"title\":\"RT\",\"sections\":[{\"kind\":\"ref_card\",\"value\":{\"target\":\"${src_draft.key.id}\",\"summary\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"entry_link\",\"target_id\":\"${target_rt_ref.key.id}\",\"children\":[{\"type\":\"text\",\"text\":\"Link\"}]}]}]}}}]}"
+        let src_rt = create_typed_for(mut db, reg, admin, root_pub.key, "en", "linked_article",
+            linked_draft("src-rt", admin_id, rt_part_json, 12))?
+        assert try {
+            let _ = archive(mut db, target_rt_ref.key, target_rt_ref.version, admin_id)?
+            false
+        } catch {
+            Error.Referenced => true,
+            _ => ?,
+        }
+        // Direct SQL DELETE on referenced entry is also blocked.
+        assert (try db.execute("DELETE FROM entries WHERE space_id = ? AND id = ?",
+            [.Text(space.clone()), .Text(target_rt_ref.key.id.clone())])) is .Err(.Constraint)
+        let _ = archive(mut db, src_rt.key, src_rt.version, admin_id)?
+        let _ = archive(mut db, target_rt_ref.key, target_rt_ref.version, admin_id)?
+
+        // 4) Archiving an unpublished referencing source Entry unblocks archiving its target,
+        //    and retains the historical edge marked source_archived=true.
+        let src_arch = create_typed_for(mut db, reg, admin, root_pub.key, "en", "linked_article",
+            linked_draft("src-arch", admin_id, "{\"title\":\"Will Archive\",\"featured\":\"${target_archived_src.key.id}\"}", 13))?
+        assert has_active_references(mut db, target_archived_src.key)?
+        let _ = archive(mut db, src_arch.key, src_arch.version, admin_id)?
+        assert !has_active_references(mut db, target_archived_src.key)?
+        let hist = reverse_usage(mut db, admin, UsageQuery { target_id: target_archived_src.key.id.clone(), scope: .Historical })?
+        assert hist.items.len() == 1
+        assert hist.items[0].source_archived
+        assert !hist.items[0].active
+        let _ = archive(mut db, target_archived_src.key, target_archived_src.version, admin_id)?
+
+        // 5) Self-reference does not deadlock archiving an otherwise unreferenced Entry.
+        let self_entry = create_typed_for(mut db, reg, admin, root_pub.key, "en", "linked_article",
+            linked_draft("self-link", admin_id, r#"{"title":"Self"}"#, 14))?
+        let self_v2 = save_typed_for(mut db, reg, admin, self_entry.key, self_entry.version,
+            linked_draft("self-link", admin_id, "{\"title\":\"Self\",\"featured\":\"${self_entry.key.id}\"}", 15))?
+        assert !has_active_references(mut db, self_v2.key)?
+        let self_archived = archive(mut db, self_v2.key, self_v2.version, admin_id)?
+        assert self_archived.archived_at.is_some()
+    }
+}
+
+test "write validation prevents ID enumeration across missing, cross-Space, archived, and unauthorized targets" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live, sanguine.identity.Digest } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = ref_registry()?
+
+        // Space A setup
+        let root_a = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin-a", created_ms: 1, schema_version: 1, content: r#"{"title":"Space A"}"#,
+        })?
+        let space_a = root_a.key.space_id.clone()
+        let admin_a_id = sanguine.identity.provision(mut db, space_a, "user", "Admin A")?
+        sanguine.policy.first_admin(mut db, space_a, admin_a_id)?
+        let admin_a = make_identity(space_a, admin_a_id)
+
+        let editor_id = sanguine.identity.provision(mut db, space_a, "user", "Limited Editor")?
+        let editor = make_identity(space_a, editor_id)
+        let id_only_actor = make_identity(space_a, editor_id, "identity")
+
+        // Create visible and private branches in Space A.
+        let public_branch = create_typed_for(mut db, reg, admin_a, root_a.key, "en", "index",
+            linked_draft("public-branch", admin_a_id, r#"{"title":"Public Branch"}"#, 2))?
+        let private_branch = create_typed_for(mut db, reg, admin_a, root_a.key, "en", "index",
+            linked_draft("private-branch", admin_a_id, r#"{"title":"Private Branch"}"#, 3))?
+
+        // Grant editor view_draft ONLY on public_branch (inherited to its children).
+        grant_entry_action(mut db, space_a, editor_id, public_branch.key.id, "view_draft")?
+
+        let visible_article = create_typed_for(mut db, reg, admin_a, public_branch.key, "en", "article",
+            linked_draft("vis-art", admin_a_id, article_content("Visible Article"), 4))?
+        let visible_wrong_type = create_typed_for(mut db, reg, admin_a, public_branch.key, "en", "index",
+            linked_draft("vis-index", admin_a_id, r#"{"title":"Visible Index"}"#, 5))?
+        let archived_article_raw = create_typed_for(mut db, reg, admin_a, public_branch.key, "en", "article",
+            linked_draft("arch-art", admin_a_id, article_content("Archived Article"), 6))?
+        let archived_article = archive(mut db, archived_article_raw.key, archived_article_raw.version, admin_a_id)?
+
+        let hidden_article = create_typed_for(mut db, reg, admin_a, private_branch.key, "en", "article",
+            linked_draft("secret-art", admin_a_id, article_content("Secret Article"), 7))?
+        let hidden_wrong_type = create_typed_for(mut db, reg, admin_a, private_branch.key, "en", "index",
+            linked_draft("secret-index", admin_a_id, r#"{"title":"Secret Index"}"#, 8))?
+
+        let editor_doc = create_typed_for(mut db, reg, admin_a, public_branch.key, "en", "linked_article",
+            linked_draft("editor-doc", editor_id, r#"{"title":"Editor Doc"}"#, 9))?
+
+        // Space B setup (cross-Space target)
+        let root_b = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin-b", created_ms: 10, schema_version: 1, content: r#"{"title":"Space B"}"#,
+        })?
+        let space_b = root_b.key.space_id.clone()
+        let admin_b_id = sanguine.identity.provision(mut db, space_b, "user", "Admin B")?
+        sanguine.policy.first_admin(mut db, space_b, admin_b_id)?
+        let admin_b = make_identity(space_b, admin_b_id)
+        let foreign_article = create_typed_for(mut db, reg, admin_b, root_b.key, "en", "article",
+            linked_draft("foreign-art", admin_b_id, article_content("Foreign Article"), 11))?
+
+        // Helper: check identical structured error for missing, cross-Space, archived, unauthorized,
+        // and unauthorized-with-wrong-type across BOTH top-level entry_ref and rich_text entry_link!
+        let err_missing = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, r#"{"title":"Probe","featured":"does-not-exist"}"#, 12))?
+        let err_cross_space = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, "{\"title\":\"Probe\",\"featured\":\"${foreign_article.key.id}\"}", 13))?
+        let err_archived = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, "{\"title\":\"Probe\",\"featured\":\"${archived_article.key.id}\"}", 14))?
+        let err_unauth = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, "{\"title\":\"Probe\",\"featured\":\"${hidden_article.key.id}\"}", 15))?
+        let err_unauth_wrong_type = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, "{\"title\":\"Probe\",\"featured\":\"${hidden_wrong_type.key.id}\"}", 16))?
+
+        assert err_missing.code == "invalid_entry_ref"
+        assert err_missing.path == "/featured"
+        assert err_missing.message == "referenced entry is unavailable or not accessible"
+        assert err_cross_space == err_missing
+        assert err_archived == err_missing
+        assert err_unauth == err_missing
+        assert err_unauth_wrong_type == err_missing
+
+        // Same anti-enumeration check inside rich_text entry_link!
+        let rt_missing = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id,
+                r#"{"title":"Probe","body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"entry_link","target_id":"nope","children":[{"type":"text","text":"x"}]}]}]}}"#,
+                17))?
+        let rt_unauth = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id,
+                "{\"title\":\"Probe\",\"body\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"entry_link\",\"target_id\":\"${hidden_article.key.id}\",\"children\":[{\"type\":\"text\",\"text\":\"x\"}]}]}]}}",
+                18))?
+        let rt_foreign = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id,
+                "{\"title\":\"Probe\",\"body\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"entry_link\",\"target_id\":\"${foreign_article.key.id}\",\"children\":[{\"type\":\"text\",\"text\":\"x\"}]}]}]}}",
+                19))?
+        assert rt_missing.code == "invalid_entry_ref"
+        assert rt_missing.path == "/body/blocks/0/children/0/target_id"
+        assert rt_unauth == rt_missing
+        assert rt_foreign == rt_missing
+
+        // Authorized target with disallowed type reports disallowed_target_type.
+        let err_wrong_type = expect_save_val_err(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, "{\"title\":\"Probe\",\"featured\":\"${visible_wrong_type.key.id}\"}", 20))?
+        assert err_wrong_type.code == "disallowed_target_type"
+        assert err_wrong_type.path == "/featured"
+
+        // Authorized target with allowed type succeeds!
+        let saved = save_typed_for(mut db, reg, editor, editor_doc.key, editor_doc.version,
+            linked_draft("editor-doc", editor_id, "{\"title\":\"OK\",\"featured\":\"${visible_article.key.id}\"}", 21))?
+        assert saved.version == editor_doc.version + 1
+
+        // Identity-scoped credential is rejected with Error.Forbidden.
+        assert try {
+            let _ = save_typed_for(mut db, reg, id_only_actor, saved.key, saved.version,
+                linked_draft("editor-doc", editor_id, r#"{"title":"No"}"#, 22))?
+            false
+        } catch {
+            Error.Forbidden => true,
+            _ => ?,
+        }
+    }
+}
+
+test "permission-filtered reverse_usage filters before pagination and leaks no hidden IDs, titles, or counts" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live, sanguine.identity.Digest } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = ref_registry()?
+
+        let root = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin", created_ms: 1, schema_version: 1, content: r#"{"title":"Home"}"#,
+        })?
+        let space = root.key.space_id.clone()
+        let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+        sanguine.policy.first_admin(mut db, space, admin_id)?
+        let admin = make_identity(space, admin_id)
+
+        let editor_id = sanguine.identity.provision(mut db, space, "user", "Scoped Editor")?
+        let editor = make_identity(space, editor_id)
+
+        let shared_branch = create_typed_for(mut db, reg, admin, root.key, "en", "index",
+            linked_draft("shared", admin_id, r#"{"title":"Shared"}"#, 2))?
+        let secret_branch = create_typed_for(mut db, reg, admin, root.key, "en", "index",
+            linked_draft("secret", admin_id, r#"{"title":"Secret"}"#, 3))?
+
+        // Editor can view_draft on shared_branch only.
+        grant_entry_action(mut db, space, editor_id, shared_branch.key.id, "view_draft")?
+
+        let target_x = create_typed_for(mut db, reg, admin, shared_branch.key, "en", "article",
+            linked_draft("target-x", admin_id, article_content("Target X"), 4))?
+        let target_only_hidden = create_typed_for(mut db, reg, admin, shared_branch.key, "en", "article",
+            linked_draft("target-hidden-refs", admin_id, article_content("Target Hidden Refs"), 5))?
+        let secret_target = create_typed_for(mut db, reg, admin, secret_branch.key, "en", "article",
+            linked_draft("secret-target", admin_id, article_content("Secret Target"), 6))?
+
+        // Create 2 visible source Entries and 3 hidden source Entries referencing target_x.
+        let vis_1 = create_typed_for(mut db, reg, admin, shared_branch.key, "en", "linked_article",
+            linked_draft("vis-one", admin_id, "{\"title\":\"Visible One\",\"featured\":\"${target_x.key.id}\"}", 7))?
+        let vis_2 = create_typed_for(mut db, reg, admin, shared_branch.key, "en", "linked_article",
+            linked_draft("vis-two", admin_id, "{\"title\":\"Visible Two\",\"featured\":\"${target_x.key.id}\"}", 8))?
+        let hid_1 = create_typed_for(mut db, reg, admin, secret_branch.key, "en", "linked_article",
+            linked_draft("top-secret-alpha", admin_id, "{\"title\":\"Top Secret Alpha\",\"featured\":\"${target_x.key.id}\"}", 9))?
+        let hid_2 = create_typed_for(mut db, reg, admin, secret_branch.key, "en", "linked_article",
+            linked_draft("top-secret-beta", admin_id, "{\"title\":\"Top Secret Beta\",\"featured\":\"${target_x.key.id}\"}", 10))?
+        let hid_3 = create_typed_for(mut db, reg, admin, secret_branch.key, "en", "linked_article",
+            linked_draft("top-secret-gamma", admin_id, "{\"title\":\"Top Secret Gamma\",\"featured\":\"${target_x.key.id}\"}", 11))?
+
+        // One hidden source referencing target_only_hidden.
+        let _ = create_typed_for(mut db, reg, admin, secret_branch.key, "en", "linked_article",
+            linked_draft("stealth-ref", admin_id, "{\"title\":\"Stealth\",\"featured\":\"${target_only_hidden.key.id}\"}", 12))?
+
+        // Admin sees all 5 active references to target_x across pages.
+        let admin_p1 = reverse_usage(mut db, admin, UsageQuery { target_id: target_x.key.id.clone(), limit: 2, offset: 0 })?
+        let admin_p2 = reverse_usage(mut db, admin, UsageQuery { target_id: target_x.key.id.clone(), limit: 2, offset: 2 })?
+        let admin_p3 = reverse_usage(mut db, admin, UsageQuery { target_id: target_x.key.id.clone(), limit: 2, offset: 4 })?
+        assert admin_p1.items.len() == 2 && admin_p1.has_more
+        assert admin_p2.items.len() == 2 && admin_p2.has_more
+        assert admin_p3.items.len() == 1 && !admin_p3.has_more
+
+        // Limited editor sees ONLY the 2 visible sources; pagination is exact before LIMIT/OFFSET!
+        let ed_all = reverse_usage(mut db, editor, UsageQuery { target_id: target_x.key.id.clone(), limit: 2, offset: 0 })?
+        assert ed_all.items.len() == 2
+        assert !ed_all.has_more
+        let ed_json = std.json.encode(ed_all)
+        assert !ed_json.contains(hid_1.key.id)
+        assert !ed_json.contains(hid_2.key.id)
+        assert !ed_json.contains(hid_3.key.id)
+        assert !ed_json.contains("top-secret")
+        assert !ed_json.contains("total")
+
+        // Page size 1 verifies no gaps and accurate has_more over authorized rows only.
+        let ed_p1 = reverse_usage(mut db, editor, UsageQuery { target_id: target_x.key.id.clone(), limit: 1, offset: 0 })?
+        let ed_p2 = reverse_usage(mut db, editor, UsageQuery { target_id: target_x.key.id.clone(), limit: 1, offset: 1 })?
+        assert ed_p1.items.len() == 1 && ed_p1.has_more
+        assert ed_p2.items.len() == 1 && !ed_p2.has_more
+        let seen_ids: Vec<str> = [ed_p1.items[0].source_entry_id.clone(), ed_p2.items[0].source_entry_id.clone()]
+        assert seen_ids.contains(vis_1.key.id)
+        assert seen_ids.contains(vis_2.key.id)
+
+        // Target referenced ONLY by hidden Entries appears identically empty to limited editor.
+        let hidden_only_page = reverse_usage(mut db, editor, UsageQuery { target_id: target_only_hidden.key.id.clone() })?
+        assert hidden_only_page.items.is_empty()
+        assert !hidden_only_page.has_more
+
+        // Querying reverse_usage on an unauthorized target, missing target, or cross-Space target
+        // returns identical Error.Missing.
+        let other_space = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "other", created_ms: 13, schema_version: 1, content: r#"{"title":"Other"}"#,
+        })?
+        assert try {
+            let _ = reverse_usage(mut db, editor, UsageQuery { target_id: secret_target.key.id.clone() })?
+            false
+        } catch { Error.Missing => true, _ => ? }
+        assert try {
+            let _ = reverse_usage(mut db, editor, UsageQuery { target_id: "nonexistent-target" })?
+            false
+        } catch { Error.Missing => true, _ => ? }
+        assert try {
+            let _ = reverse_usage(mut db, editor, UsageQuery { target_id: other_space.key.id.clone() })?
+            false
+        } catch { Error.Missing => true, _ => ? }
+
+        // Invalid pagination bounds and non-manage scope rejected.
+        assert try {
+            let _ = reverse_usage(mut db, editor, UsageQuery { target_id: target_x.key.id.clone(), limit: 0 })?
+            false
+        } catch { Error.InvalidQuery => true, _ => ? }
+        assert try {
+            let _ = reverse_usage(mut db, editor, UsageQuery { target_id: target_x.key.id.clone(), limit: 101 })?
+            false
+        } catch { Error.InvalidQuery => true, _ => ? }
+        assert try {
+            let _ = reverse_usage(mut db, editor, UsageQuery { target_id: target_x.key.id.clone(), offset: -1 })?
+            false
+        } catch { Error.InvalidQuery => true, _ => ? }
+        let id_actor = make_identity(space, editor_id, "identity")
+        assert try {
+            let _ = reverse_usage(mut db, id_actor, UsageQuery { target_id: target_x.key.id.clone() })?
+            false
+        } catch { Error.Forbidden => true, _ => ? }
+    }
+}
+
+test "nested records, unbounded allowed_types, list bounds, nested list entry_link, and archive guards" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live, sanguine.identity.Digest } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        // Schema with nested record entry_ref (empty allowed_types = any Entry type) and bounded list [1..=2].
+        let custom = sanguine.schema.Schema {
+            type_key: "dossier",
+            version: 1,
+            label: "Dossier",
+            fields: [
+                sanguine.schema.Field {
+                    key: "meta",
+                    label: "Meta",
+                    required: true,
+                    kind: .Record([
+                        sanguine.schema.Field {
+                            key: "primary",
+                            label: "Primary Ref",
+                            required: false,
+                            kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                                allowed_types: [],
+                                multiple: false,
+                            }),
+                        },
+                        sanguine.schema.Field {
+                            key: "links",
+                            label: "Links",
+                            required: true,
+                            kind: .EntryRef(sanguine.schema.EntryRefConstraints {
+                                allowed_types: [],
+                                multiple: true,
+                                min_items: .Some(1),
+                                max_items: .Some(2),
+                            }),
+                        },
+                    ]),
+                },
+                sanguine.schema.Field {
+                    key: "notes",
+                    label: "Notes",
+                    required: false,
+                    kind: .RichText(sanguine.schema.RichTextConstraints.with_entry_links([])),
+                },
+            ],
+        }
+        let reg = ref_registry()?
+        reg.register(custom)?
+
+        // Bounded list validation: too_few_items, too_many_items, null_not_allowed, invalid_type.
+        match (try reg.validate_json("dossier", 1, r#"{"meta":{"links":[]}}"#)) {
+            .Err(err) => { assert err.code == "too_few_items" && err.path == "/meta/links" },
+            .Ok(_) => assert false,
+        }
+        match (try reg.validate_json("dossier", 1, r#"{"meta":{"links":["a","b","c"]}}"#)) {
+            .Err(err) => { assert err.code == "too_many_items" && err.path == "/meta/links" },
+            .Ok(_) => assert false,
+        }
+        match (try reg.validate_json("dossier", 1, r#"{"meta":{"links":[null]}}"#)) {
+            .Err(err) => { assert err.code == "null_not_allowed" && err.path == "/meta/links/0" },
+            .Ok(_) => assert false,
+        }
+        match (try reg.validate_json("dossier", 1, r#"{"meta":{"links":["ok",""]}}"#)) {
+            .Err(err) => { assert err.code == "invalid_entry_ref" && err.path == "/meta/links/1" },
+            .Ok(_) => assert false,
+        }
+
+        let root = create_space_typed(mut db, reg, "en", "index", Draft {
+            slug: "", author_id: "admin", created_ms: 1, schema_version: 1, content: r#"{"title":"Home"}"#,
+        })?
+        let space = root.key.space_id.clone()
+        let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+        sanguine.policy.first_admin(mut db, space, admin_id)?
+        let admin = make_identity(space, admin_id)
+        let root_pub = reserve(mut db, root.key, root.version, root.draft_id, admin_id)?
+
+        let idx_child = create_typed_for(mut db, reg, admin, root_pub.key, "en", "index",
+            linked_draft("section-a", admin_id, r#"{"title":"Section A"}"#, 2))?
+        let art_child = create_typed_for(mut db, reg, admin, idx_child.key, "en", "article",
+            linked_draft("leaf-art", admin_id, article_content("Leaf"), 3))?
+
+        // Empty allowed_types accepts both "index" and "article", including inside nested record and nested bullet_list.
+        let dossier_json = """
+        {
+          "meta": {
+            "primary": "${idx_child.key.id}",
+            "links": ["${idx_child.key.id}", "${art_child.key.id}"]
+          },
+          "notes": {
+            "version": 1,
+            "blocks": [
+              {
+                "type": "bullet_list",
+                "children": [
+                  {
+                    "type": "list_item",
+                    "children": [
+                      {
+                        "type": "heading",
+                        "level": 3,
+                        "children": [
+                          {"type": "entry_link", "target_id": "${art_child.key.id}", "children": [{"type": "text", "text": "Leaf Heading"}]}
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        let dossier = create_typed_for(mut db, reg, admin, root_pub.key, "en", "dossier",
+            linked_draft("dossier-1", admin_id, dossier_json, 4))?
+
+        let art_usage = reverse_usage(mut db, admin, UsageQuery { target_id: art_child.key.id.clone(), scope: .Active })?
+        assert art_usage.items.len() == 2
+        assert art_usage.items[0].field_path == "/meta/links/1"
+        assert art_usage.items[0].usage_kind == "entry_ref"
+        assert art_usage.items[1].field_path == "/notes/blocks/0/children/0/children/0/children/0/target_id"
+        assert art_usage.items[1].usage_kind == "entry_link"
+
+        // Archive guards for root, published entry, non-empty branch, and version conflict.
+        assert try { let _ = archive(mut db, root_pub.key, root_pub.version, admin_id)?; false } catch {
+            Error.Root => true, _ => ?,
+        }
+        let pub_leaf = reserve(mut db, idx_child.key, idx_child.version, idx_child.draft_id, admin_id)?
+        assert try { let _ = archive(mut db, pub_leaf.key, pub_leaf.version, admin_id)?; false } catch {
+            Error.PublishedBranch => true, _ => ?,
+        }
+        let parent_unpub = create_typed_for(mut db, reg, admin, root_pub.key, "en", "index",
+            linked_draft("parent-unpub", admin_id, r#"{"title":"Parent"}"#, 5))?
+        let _ = create_typed_for(mut db, reg, admin, parent_unpub.key, "en", "article",
+            linked_draft("child-unpub", admin_id, article_content("Child"), 6))?
+        assert try { let _ = archive(mut db, parent_unpub.key, parent_unpub.version, admin_id)?; false } catch {
+            Error.HasChildren => true, _ => ?,
+        }
+        assert try { let _ = archive(mut db, dossier.key, dossier.version + 5, admin_id)?; false } catch {
+            Error.Conflict => true, _ => ?,
+        }
+    }
+}

@@ -104,8 +104,8 @@ every node.
 
 | `type` | Allowed properties | Allowed `children` | Structural placement |
 | --- | --- | --- | --- |
-| `paragraph` | `type`, `children` | Inline nodes (`text`, `link`) | Root `blocks` or inside `list_item` |
-| `heading` | `type`, `level` (integer `1`–`6`), `children` | Inline nodes (`text`, `link`) | Root `blocks` or inside `list_item` |
+| `paragraph` | `type`, `children` | Inline nodes (`text`, `link`, `entry_link`) | Root `blocks` or inside `list_item` |
+| `heading` | `type`, `level` (integer `1`–`6`), `children` | Inline nodes (`text`, `link`, `entry_link`) | Root `blocks` or inside `list_item` |
 | `bullet_list` | `type`, `children` | `list_item` nodes only | Root `blocks` or inside `list_item` |
 | `ordered_list` | `type`, `children` | `list_item` nodes only | Root `blocks` or inside `list_item` |
 | `list_item` | `type`, `children` | Non-`list_item` block nodes (`paragraph`, `heading`, `bullet_list`, `ordered_list`) | Directly inside `bullet_list` or `ordered_list` only |
@@ -115,7 +115,8 @@ every node.
 | `type` | Allowed properties | Rules |
 | --- | --- | --- |
 | `text` | `type`, `text`, optional `marks` | `text` is a plain UTF-8 string preserved verbatim (including `<script>`, `&amp;`, and Unicode). `marks`, when present, is an array of unique, ascending lexicographically sorted names from `["emphasis", "strong"]`. |
-| `link` | `type`, `href`, `children` | `href` must pass strict external URL validation. `children` must be a non-empty array of `text` nodes containing at least one non-empty character; nested `link` nodes and block nodes are rejected. |
+| `link` | `type`, `href`, `children` | `href` must pass strict external URL validation. `children` must be a non-empty array of `text` nodes containing at least one non-empty character; nested `link`/`entry_link` nodes and block nodes are rejected. |
+| `entry_link` | `type`, `target_id`, `children` | Internal reference to a non-archived Entry in the same Space (enabled via `entry_links: true` with optional `allowed_types`). `children` must be a non-empty array of `text` nodes containing at least one non-empty character; nested `link`/`entry_link` nodes and block nodes are rejected. See [Typed Entry references and reverse usage](references.md). |
 
 Raw HTML and markup node types (such as `html`, `raw_html`, `script`, `iframe`,
 `svg`, `markdown`, `div`, `span`, or names containing `<`/`>`) are rejected
@@ -132,7 +133,9 @@ Configure each `rich_text` field with `RichTextConstraints` (or
 | --- | --- | --- |
 | `blocks` | `Vec<str>` | Non-empty unique subset of `["paragraph", "heading", "bullet_list", "ordered_list", "list_item"]`. Unknown names fail registration with `invalid_rich_text_feature`, duplicates fail with `duplicate_rich_text_feature`, and empty lists fail with `empty_rich_text_blocks`. Inside an enabled `bullet_list` or `ordered_list`, `list_item` is structurally permitted; outside a list, `list_item` is always rejected with `invalid_child_type`. |
 | `marks` | `Vec<str>` | Unique subset (may be empty `[]`) of `["emphasis", "strong"]`. Unknown names fail registration with `invalid_rich_text_feature`; duplicates fail with `duplicate_rich_text_feature`. |
-| `links` | `bool` | Enables or disables inline `link` nodes (`feature_disabled` when `false`). |
+| `links` | `bool` | Enables or disables external inline `link` nodes (`feature_disabled` when `false`). |
+| `entry_links` | `bool` | Enables or disables internal inline `entry_link` nodes (`feature_disabled` when `false`; default `false`). Omitted from canonical schema JSON when `false`. |
+| `allowed_types` | `Vec<str>` | Optional allowlist of target Entry `type_key` slugs for `entry_link` nodes (default `[]` = any type). Requires `entry_links: true` at registration. Omitted from canonical schema JSON when empty. |
 | `max_depth` | `i64` | Bounded block nesting depth in `1..=MAX_RICH_TEXT_DEPTH` (`16`, default `DEFAULT_RICH_TEXT_MAX_DEPTH = 8`). Root `blocks` sit at depth `0`; top-level blocks (`paragraph`, `heading`, `bullet_list`, `ordered_list`) are depth `1`; `list_item` inside a top-level list is depth `2`; blocks inside that `list_item` are depth `3`, and so on. |
 | `max_chars` | `i64` | Maximum total UTF-8 Unicode scalar values across all `text` nodes in the field (including text inside links), in `0..=MAX_RICH_TEXT_CHARS` (`500000`, default `DEFAULT_RICH_TEXT_MAX_CHARS = 50000`). |
 
@@ -223,9 +226,9 @@ For downstream full-text search indexing without HTML rendering:
 
 Projection rules:
 
-- Inline `text` spans and `link` text children within a single `paragraph` or
+- Inline `text` spans and `link` / `entry_link` text children within a single `paragraph` or
   `heading` concatenate directly (preserving mid-word marks without emitting
-  link URLs or HTML tags).
+  link URLs, target Entry IDs, or HTML tags).
 - Distinct non-empty block segments (`paragraph`, `heading`, list items, and
   nested list items) are joined with `"\n"` so adjacent words across block
   boundaries never merge.

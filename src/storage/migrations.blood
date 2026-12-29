@@ -356,6 +356,73 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 9,
+            name: "entry archival and reverse references",
+            statements: [
+                "ALTER TABLE entries ADD COLUMN archived_at INTEGER",
+                """
+                CREATE TRIGGER check_entry_archived_at_insert BEFORE INSERT ON entries
+                WHEN NEW.archived_at IS NOT NULL AND (typeof(NEW.archived_at) <> 'integer' OR NEW.archived_at < 0)
+                BEGIN SELECT RAISE(ABORT, 'invalid archived_at'); END
+                """,
+                """
+                CREATE TRIGGER check_entry_archived_at_update BEFORE UPDATE OF archived_at ON entries
+                WHEN NEW.archived_at IS NOT NULL AND (typeof(NEW.archived_at) <> 'integer' OR NEW.archived_at < 0)
+                BEGIN SELECT RAISE(ABORT, 'invalid archived_at'); END
+                """,
+                """
+                CREATE TABLE entry_references (
+                    space_id TEXT NOT NULL,
+                    source_entry_id TEXT NOT NULL,
+                    source_revision_id TEXT NOT NULL,
+                    target_entry_id TEXT NOT NULL,
+                    field_path TEXT NOT NULL CHECK (length(field_path) > 0),
+                    usage_kind TEXT NOT NULL CHECK (usage_kind IN ('entry_ref', 'entry_link')),
+                    PRIMARY KEY (space_id, source_entry_id, source_revision_id, field_path),
+                    FOREIGN KEY (space_id, source_entry_id, source_revision_id)
+                        REFERENCES revisions(space_id, entry_id, id),
+                    FOREIGN KEY (space_id, target_entry_id)
+                        REFERENCES entries(space_id, id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX entry_references_target ON entry_references(space_id, target_entry_id, source_entry_id, source_revision_id, field_path)",
+                """
+                CREATE TRIGGER prevent_entry_references_replacement BEFORE INSERT ON entry_references
+                WHEN EXISTS (
+                    SELECT 1 FROM entry_references
+                    WHERE space_id = NEW.space_id
+                      AND source_entry_id = NEW.source_entry_id
+                      AND source_revision_id = NEW.source_revision_id
+                      AND field_path = NEW.field_path
+                )
+                BEGIN SELECT RAISE(ABORT, 'immutable entry references'); END
+                """,
+                """
+                CREATE TRIGGER immutable_entry_references BEFORE UPDATE ON entry_references
+                BEGIN SELECT RAISE(ABORT, 'immutable entry references'); END
+                """,
+                """
+                CREATE TRIGGER retain_entry_references BEFORE DELETE ON entry_references
+                BEGIN SELECT RAISE(ABORT, 'immutable entry references'); END
+                """,
+                """
+                CREATE TRIGGER check_archive_active_refs BEFORE UPDATE OF archived_at ON entries
+                WHEN OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1 FROM entry_references r
+                      JOIN entries s ON s.space_id = r.space_id AND s.id = r.source_entry_id
+                      WHERE r.space_id = NEW.space_id
+                        AND r.target_entry_id = NEW.id
+                        AND r.source_entry_id <> NEW.id
+                        AND s.archived_at IS NULL
+                        AND (r.source_revision_id = s.draft_id
+                             OR (s.published_id IS NOT NULL AND r.source_revision_id = s.published_id))
+                  )
+                BEGIN SELECT RAISE(ABORT, 'entry has active references'); END
+                """,
+            ],
+        },
     ]
 }
 

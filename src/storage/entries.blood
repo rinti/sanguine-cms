@@ -15,6 +15,11 @@ priv fn integer(value: sanguine.storage.Value) -> i64 fails { sanguine.storage.E
     n
 }
 
+priv fn opt_integer(value: sanguine.storage.Value) -> Option<i64> fails { sanguine.storage.Error } {
+    if value is .Null { return .None }
+    .Some(integer(value)?)
+}
+
 priv fn new_id(mut db: sanguine.storage.Connection) -> str
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
     let rows = db.query("SELECT lower(hex(randomblob(16)))", [])?
@@ -31,7 +36,7 @@ pub fn root(mut db: sanguine.storage.Connection, space_id: str) -> Key
 pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rows = db.query("""
-        SELECT parent_id, position, slug, locale, type_key, version, draft_id, published_id, published_path
+        SELECT parent_id, position, slug, locale, type_key, version, draft_id, published_id, published_path, archived_at
         FROM entries WHERE space_id = ? AND id = ?
         """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
     if rows.is_empty() { fail .Missing }
@@ -41,6 +46,7 @@ pub fn read(mut db: sanguine.storage.Connection, key: Key) -> Entry
         slug: text(row[2])?, locale: text(row[3])?, type_key: text(row[4])?,
         version: integer(row[5])?, draft_id: text(row[6])?,
         published_id: optional(row[7])?, published_path: optional(row[8])?,
+        archived_at: opt_integer(row[9])?,
     }
 }
 
@@ -120,6 +126,52 @@ priv fn append_revision(mut db: sanguine.storage.Connection, key: Key, id: str, 
         .Text(draft.slug.clone()), .Text(draft.author_id.clone()), .Integer(draft.created_ms),
         .Integer(draft.schema_version), .Text(draft.content.clone()),
     ])?
+}
+
+priv fn insert_entry_references(mut db: sanguine.storage.Connection, key: Key, revision_id: str,
+    refs: Vec<sanguine.schema.ExtractedReference>)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    for r in refs {
+        let _ = db.execute("""
+            INSERT INTO entry_references (space_id, source_entry_id, source_revision_id, target_entry_id, field_path, usage_kind)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """, [
+            .Text(key.space_id.clone()),
+            .Text(key.id.clone()),
+            .Text(revision_id.clone()),
+            .Text(r.target_entry_id.clone()),
+            .Text(r.field_path.clone()),
+            .Text(r.usage_kind.clone()),
+        ])?
+    }
+}
+
+priv fn has_active_children(mut db: sanguine.storage.Connection, key: Key) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT 1 FROM entries WHERE space_id = ? AND parent_id = ? AND archived_at IS NULL LIMIT 1
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    !rows.is_empty()
+}
+
+priv fn mark_archived(mut db: sanguine.storage.Connection, entry: Entry, archived_ms: i64)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let changed = db.execute("""
+        UPDATE entries SET archived_at = ?, version = version + 1
+        WHERE space_id = ? AND id = ? AND version = ? AND archived_at IS NULL
+        """, [
+        .Integer(archived_ms),
+        .Text(entry.key.space_id.clone()),
+        .Text(entry.key.id.clone()),
+        .Integer(entry.version),
+    ]) catch {
+        sanguine.storage.Error.Constraint => {
+            if has_active_references(mut db, entry.key)? { fail .Referenced }
+            fail .Constraint
+        },
+        _ => ?,
+    }
+    if changed != 1 { fail .Conflict }
 }
 
 priv fn advance_draft(mut db: sanguine.storage.Connection, entry: Entry, id: str, slug: str)
@@ -227,7 +279,7 @@ pub fn reservation(mut db: sanguine.storage.Connection, space_id: str, locale: s
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
     let rows = db.query("""
         SELECT id, published_id FROM entries
-        WHERE space_id = ? AND locale = ? AND published_path = ? AND published_id IS NOT NULL
+        WHERE space_id = ? AND locale = ? AND published_path = ? AND published_id IS NOT NULL AND archived_at IS NULL
         """, [.Text(space_id.clone()), .Text(locale.clone()), .Text(path.clone())])?
     if rows.is_empty() { return .None }
     .Some(Reservation {

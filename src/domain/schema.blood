@@ -48,6 +48,12 @@ pub const MAX_RICH_TEXT_CHARS: i64 = 500000
 /// Maximum UTF-8 byte length of a single external link `href` inside a `rich_text` field.
 pub const MAX_RICH_TEXT_HREF_BYTES: u64 = 2048
 
+/// Hard upper bound on items in a list (`multiple: true`) `entry_ref` field.
+pub const MAX_ENTRY_REF_ITEMS: i64 = 100
+
+/// Maximum UTF-8 byte length of an Entry ID string in `entry_ref` and `entry_link` references.
+pub const MAX_ENTRY_ID_LEN: u64 = 128
+
 @derive(Copy, Eq, Show)
 pub enum TextFormat {
     Plain,
@@ -91,23 +97,59 @@ pub struct CompositionConstraints {
 }
 
 @derive(Eq, Show)
+pub struct EntryRefConstraints {
+    pub allowed_types: Vec<str> = [],
+    pub multiple: bool = false,
+    pub min_items: Option<i64> = .None,
+    pub max_items: Option<i64> = .None,
+}
+
+@derive(Eq, Show)
 pub struct RichTextConstraints {
     pub blocks: Vec<str>,
     pub marks: Vec<str> = [],
     pub links: bool = false,
+    pub entry_links: bool = false,
+    pub allowed_types: Vec<str> = [],
     pub max_depth: i64 = DEFAULT_RICH_TEXT_MAX_DEPTH,
     pub max_chars: i64 = DEFAULT_RICH_TEXT_MAX_CHARS,
 }
 
-/// Full standard `rich_text` feature set (all v1 blocks, marks, links, default depth and char bounds).
+/// Full standard `rich_text` feature set (all v1 blocks, marks, external links, default depth and char bounds).
 pub fn RichTextConstraints.standard() -> RichTextConstraints {
     RichTextConstraints {
         blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
         marks: ["emphasis", "strong"],
         links: true,
+        entry_links: false,
+        allowed_types: [],
         max_depth: DEFAULT_RICH_TEXT_MAX_DEPTH,
         max_chars: DEFAULT_RICH_TEXT_MAX_CHARS,
     }
+}
+
+/// Standard `rich_text` feature set with internal `entry_link` inline nodes enabled.
+pub fn RichTextConstraints.with_entry_links(allowed_types: Vec<str> = []) -> RichTextConstraints {
+    RichTextConstraints {
+        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
+        marks: ["emphasis", "strong"],
+        links: true,
+        entry_links: true,
+        allowed_types: allowed_types.clone(),
+        max_depth: DEFAULT_RICH_TEXT_MAX_DEPTH,
+        max_chars: DEFAULT_RICH_TEXT_MAX_CHARS,
+    }
+}
+
+/// A single typed Entry reference extracted from a revision payload along with its exact
+/// RFC 6901 JSON Pointer `field_path`, `usage_kind` (`"entry_ref"` or `"entry_link"`),
+/// and schema-configured `allowed_types` (empty when any Entry type is permitted).
+@derive(Eq, Show)
+pub struct ExtractedReference {
+    pub target_entry_id: str,
+    pub field_path: str,
+    pub usage_kind: str,
+    pub allowed_types: Vec<str>,
 }
 
 @derive(Eq, Show)
@@ -119,6 +161,7 @@ pub enum FieldKind {
     Record(Vec<Field>),
     Composition(CompositionConstraints),
     RichText(RichTextConstraints),
+    EntryRef(EntryRefConstraints),
 }
 
 @derive(Eq, Show)
@@ -174,6 +217,8 @@ pub enum RegisterError {
     EmptyRichTextBlocks { path: str },
     InvalidRichTextFeature { path: str, feature: str },
     DuplicateRichTextFeature { path: str, feature: str },
+    InvalidAllowedType { path: str, type_key: str },
+    DuplicateAllowedType { path: str, type_key: str },
     MaxDepthExceeded { path: str, limit: u64 },
     InvalidDefault { path: str, error: ValidationIssue },
 }
@@ -197,6 +242,8 @@ pub fn RegisterError.code(err: RegisterError) -> str {
         .EmptyRichTextBlocks { .. } => "empty_rich_text_blocks",
         .InvalidRichTextFeature { .. } => "invalid_rich_text_feature",
         .DuplicateRichTextFeature { .. } => "duplicate_rich_text_feature",
+        .InvalidAllowedType { .. } => "invalid_allowed_type",
+        .DuplicateAllowedType { .. } => "duplicate_allowed_type",
         .MaxDepthExceeded { .. } => "max_depth_exceeded",
         .InvalidDefault { .. } => "invalid_default",
     }
@@ -211,6 +258,7 @@ pub fn RegisterError.path(err: RegisterError) -> str {
         .EmptyComposition { path } | .InvalidPartKind { path, .. } | .DuplicatePartKind { path, .. } |
         .EmptyRichTextBlocks { path } | .InvalidRichTextFeature { path, .. } |
         .DuplicateRichTextFeature { path, .. } |
+        .InvalidAllowedType { path, .. } | .DuplicateAllowedType { path, .. } |
         .MaxDepthExceeded { path, .. } | .InvalidDefault { path, .. } => path.clone(),
     }
 }
@@ -301,6 +349,16 @@ pub fn valid_part_id(s: str) -> bool {
         let b = s.byte(i)
         let ok = is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b) || b == 95 || b == 45
         if !ok { return false }
+    }
+    true
+}
+
+/// Non-empty printable non-whitespace ASCII Entry ID validator (1..=MAX_ENTRY_ID_LEN bytes).
+pub fn valid_entry_id(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_ENTRY_ID_LEN { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 33 || b > 126 { return false }
     }
     true
 }
@@ -451,6 +509,7 @@ priv fn kind_name(kind: FieldKind) -> str {
         .Record(_) => "record",
         .Composition(_) => "composition",
         .RichText(_) => "rich_text",
+        .EntryRef(_) => "entry_ref",
     }
 }
 
@@ -962,6 +1021,134 @@ priv fn validate_field_value(field: Field, value: std.json.Value, path: str, dep
         .RichText(constraints) => {
             validate_rich_text_value(constraints, value, path, mut issues)
         },
+        .EntryRef(constraints) => {
+            validate_entry_ref_value(constraints, value, path, mut issues)
+        },
+    }
+}
+
+priv fn validate_allowed_types_list(allowed_types: Vec<str>, path: str) fails { RegisterError } {
+    let seen: Set<str> = Set.new()
+    for t in allowed_types {
+        if !valid_key(t) {
+            fail .InvalidAllowedType { path: pointer_push(path, "allowed_types"), type_key: t.clone() }
+        }
+        if !seen.insert(t.clone()) {
+            fail .DuplicateAllowedType { path: pointer_push(path, "allowed_types"), type_key: t.clone() }
+        }
+    }
+}
+
+priv fn validate_entry_ref_constraints(c: EntryRefConstraints, path: str) fails { RegisterError } {
+    validate_allowed_types_list(c.allowed_types, path)?
+    if !c.multiple {
+        if c.min_items.is_some() {
+            fail .InvalidBounds {
+                path: pointer_push(path, "min_items"),
+                reason: "min_items is only valid when multiple is true",
+            }
+        }
+        if c.max_items.is_some() {
+            fail .InvalidBounds {
+                path: pointer_push(path, "max_items"),
+                reason: "max_items is only valid when multiple is true",
+            }
+        }
+        return
+    }
+    let .Some(hi) = c.max_items else {
+        fail .InvalidBounds {
+            path: pointer_push(path, "max_items"),
+            reason: "max_items is required when multiple is true",
+        }
+    }
+    if hi < 1 || hi > MAX_ENTRY_REF_ITEMS {
+        fail .InvalidBounds {
+            path: pointer_push(path, "max_items"),
+            reason: "max_items must be between 1 and MAX_ENTRY_REF_ITEMS",
+        }
+    }
+    if c.min_items is .Some(lo) {
+        if lo < 0 || lo > hi {
+            fail .InvalidBounds {
+                path: pointer_push(path, "min_items"),
+                reason: "min_items must be between 0 and max_items",
+            }
+        }
+    }
+}
+
+priv fn validate_entry_ref_value(constraints: EntryRefConstraints, value: std.json.Value, path: str,
+    mut issues: Vec<ValidationIssue>) {
+    if !constraints.multiple {
+        let .Str { value: target_id } = value else {
+            issues.push(ValidationIssue {
+                code: "invalid_type",
+                path: path.clone(),
+                message: "expected string entry id",
+            })
+            return
+        }
+        if !valid_entry_id(target_id) {
+            issues.push(ValidationIssue {
+                code: "invalid_entry_ref",
+                path: path.clone(),
+                message: "referenced entry is unavailable or not accessible",
+            })
+        }
+        return
+    }
+    let .List { items } = value else {
+        issues.push(ValidationIssue {
+            code: "invalid_type",
+            path: path.clone(),
+            message: "expected array of entry ids",
+        })
+        return
+    }
+    let total = items.len().to_i64()
+    if constraints.min_items is .Some(lo) {
+        if total < lo {
+            issues.push(ValidationIssue {
+                code: "too_few_items",
+                path: path.clone(),
+                message: "entry_ref list has fewer items than minimum",
+            })
+        }
+    }
+    if constraints.max_items is .Some(hi) {
+        if total > hi {
+            issues.push(ValidationIssue {
+                code: "too_many_items",
+                path: path.clone(),
+                message: "entry_ref list exceeds maximum items",
+            })
+        }
+    }
+    for i in 0..items.len() {
+        let item_path = pointer_push(path, std.text.show(i))
+        let item = items.get(i)
+        if item is .Null {
+            issues.push(ValidationIssue {
+                code: "null_not_allowed",
+                path: item_path,
+                message: "null value is not allowed",
+            })
+        } else if item is .Str { value: target_id } {
+            if !valid_entry_id(target_id) {
+                issues.push(ValidationIssue {
+                    code: "invalid_entry_ref",
+                    path: item_path,
+                    message: "referenced entry is unavailable or not accessible",
+                })
+            }
+        } else {
+            issues.push(ValidationIssue {
+                code: "invalid_type",
+                path: item_path,
+                message: "expected string entry id",
+            })
+        }
     }
 }
 
@@ -1123,6 +1310,9 @@ priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fail
             },
             .RichText(c) => {
                 validate_rich_text_constraints(c, path)?
+            },
+            .EntryRef(c) => {
+                validate_entry_ref_constraints(c, path)?
             },
         }
         if field.default is .Some(default_val) {
@@ -1528,10 +1718,19 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
             w.end_array()
         },
         .RichText(c) => {
+            if !c.allowed_types.is_empty() {
+                w.key("allowed_types")
+                w.begin_array()
+                for t in c.allowed_types { w.str(t) }
+                w.end_array()
+            }
             w.key("blocks")
             w.begin_array()
             for b in c.blocks { w.str(b) }
             w.end_array()
+            if c.entry_links {
+                w.field_bool("entry_links", true)
+            }
             w.field_bool("links", c.links)
             w.key("marks")
             w.begin_array()
@@ -1539,6 +1738,15 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
             w.end_array()
             w.field_i64("max_chars", c.max_chars)
             w.field_i64("max_depth", c.max_depth)
+        },
+        .EntryRef(c) => {
+            w.key("allowed_types")
+            w.begin_array()
+            for t in c.allowed_types { w.str(t) }
+            w.end_array()
+            if c.max_items is .Some(hi) { w.field_i64("max_items", hi) }
+            if c.min_items is .Some(lo) { w.field_i64("min_items", lo) }
+            w.field_bool("multiple", c.multiple)
         },
     }
     w.end_object()
@@ -1777,7 +1985,7 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
         }
         .Composition(CompositionConstraints { min_items, max_items, parts })
     } else if kind_str == "rich_text" {
-        reject_extra_keys(c_obj, ["blocks", "links", "marks", "max_chars", "max_depth"], c_path)?
+        reject_extra_keys(c_obj, ["allowed_types", "blocks", "entry_links", "links", "marks", "max_chars", "max_depth"], c_path)?
         let b_path = pointer_push(c_path, "blocks")
         let .Some(b_val) = c_obj.lookup("blocks") else {
             fail single_error("missing_required", b_path, "required rich_text blocks array is missing")
@@ -1814,9 +2022,58 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
                 b
             },
         }
+        let entry_links = match c_obj.lookup("entry_links") {
+            .None => false,
+            .Some(v) => {
+                let .Bool { value: b } = v else {
+                    fail single_error("invalid_type", pointer_push(c_path, "entry_links"), "expected boolean")
+                }
+                b
+            },
+        }
+        let allowed_types: Vec<str> = []
+        if c_obj.lookup("allowed_types") is .Some(at_val) {
+            let at_path = pointer_push(c_path, "allowed_types")
+            let .List { items: at_items } = at_val else {
+                fail single_error("invalid_type", at_path, "expected array of strings")
+            }
+            for i in 0..at_items.len() {
+                let .Str { value: s } = at_items.get(i) else {
+                    fail single_error("invalid_type", pointer_push(at_path, std.text.show(i)), "expected string")
+                }
+                allowed_types.push(s.clone())
+            }
+        }
         let max_depth = opt_i64(c_obj, "max_depth", c_path)? ?? DEFAULT_RICH_TEXT_MAX_DEPTH
         let max_chars = opt_i64(c_obj, "max_chars", c_path)? ?? DEFAULT_RICH_TEXT_MAX_CHARS
-        .RichText(RichTextConstraints { blocks, marks, links, max_depth, max_chars })
+        .RichText(RichTextConstraints { blocks, marks, links, entry_links, allowed_types, max_depth, max_chars })
+    } else if kind_str == "entry_ref" {
+        reject_extra_keys(c_obj, ["allowed_types", "max_items", "min_items", "multiple"], c_path)?
+        let allowed_types: Vec<str> = []
+        if c_obj.lookup("allowed_types") is .Some(at_val) {
+            let at_path = pointer_push(c_path, "allowed_types")
+            let .List { items: at_items } = at_val else {
+                fail single_error("invalid_type", at_path, "expected array of strings")
+            }
+            for i in 0..at_items.len() {
+                let .Str { value: s } = at_items.get(i) else {
+                    fail single_error("invalid_type", pointer_push(at_path, std.text.show(i)), "expected string")
+                }
+                allowed_types.push(s.clone())
+            }
+        }
+        let multiple = match c_obj.lookup("multiple") {
+            .None => false,
+            .Some(v) => {
+                let .Bool { value: b } = v else {
+                    fail single_error("invalid_type", pointer_push(c_path, "multiple"), "expected boolean")
+                }
+                b
+            },
+        }
+        let min_items = opt_i64(c_obj, "min_items", c_path)?
+        let max_items = opt_i64(c_obj, "max_items", c_path)?
+        .EntryRef(EntryRefConstraints { allowed_types, multiple, min_items, max_items })
     } else {
         fail single_error("invalid_enum_value", pointer_push(path, "kind"), "unknown field kind")
     }
@@ -2456,6 +2713,255 @@ pub fn rich_article_v1() -> Schema {
                             ],
                         },
                     ],
+                }),
+            },
+        ],
+    }
+}
+
+priv fn collect_rich_text_inline_refs(node: std.json.Value, node_path: str, allowed_types: Vec<str>,
+    mut out: Vec<ExtractedReference>) {
+    let .Some(std.json.Value.Str { value: node_type }) = lookup_object_field(node, "type") else { return }
+    if node_type == "entry_link" {
+        if lookup_object_field(node, "target_id") is .Some(std.json.Value.Str { value: tid }) {
+            out.push(ExtractedReference {
+                target_entry_id: tid.clone(),
+                field_path: pointer_push(node_path, "target_id"),
+                usage_kind: "entry_link",
+                allowed_types: allowed_types.clone(),
+            })
+        }
+    }
+}
+
+priv fn collect_rich_text_block_refs(node: std.json.Value, node_path: str, allowed_types: Vec<str>,
+    depth: u64, mut out: Vec<ExtractedReference>) {
+    if depth > MAX_JSON_DEPTH { return }
+    let .Some(std.json.Value.Str { value: node_type }) = lookup_object_field(node, "type") else { return }
+    let .Some(std.json.Value.List { items }) = lookup_object_field(node, "children") else { return }
+    let children_path = pointer_push(node_path, "children")
+    if node_type == "paragraph" || node_type == "heading" {
+        for i in 0..items.len() {
+            collect_rich_text_inline_refs(
+                items.get(i),
+                pointer_push(children_path, std.text.show(i)),
+                allowed_types,
+                mut out,
+            )
+        }
+    } else if node_type == "bullet_list" || node_type == "ordered_list" || node_type == "list_item" {
+        for i in 0..items.len() {
+            collect_rich_text_block_refs(
+                items.get(i),
+                pointer_push(children_path, std.text.show(i)),
+                allowed_types,
+                depth + 1,
+                mut out,
+            )
+        }
+    }
+}
+
+priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path: str, depth: u64,
+    mut out: Vec<ExtractedReference>) {
+    if depth > MAX_NESTING_DEPTH { return }
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        let field_path = pointer_push(base_path, field.key)
+        match field.kind {
+            .EntryRef(c) => {
+                if !c.multiple {
+                    if fv is .Str { value: tid } {
+                        out.push(ExtractedReference {
+                            target_entry_id: tid.clone(),
+                            field_path,
+                            usage_kind: "entry_ref",
+                            allowed_types: c.allowed_types.clone(),
+                        })
+                    }
+                } else if fv is .List { items } {
+                    for i in 0..items.len() {
+                        if items.get(i) is .Str { value: tid } {
+                            out.push(ExtractedReference {
+                                target_entry_id: tid.clone(),
+                                field_path: pointer_push(field_path, std.text.show(i)),
+                                usage_kind: "entry_ref",
+                                allowed_types: c.allowed_types.clone(),
+                            })
+                        }
+                    }
+                }
+            },
+            .RichText(c) => {
+                if lookup_object_field(fv, "blocks") is .Some(std.json.Value.List { items }) {
+                    let blocks_path = pointer_push(field_path, "blocks")
+                    for i in 0..items.len() {
+                        collect_rich_text_block_refs(
+                            items.get(i),
+                            pointer_push(blocks_path, std.text.show(i)),
+                            c.allowed_types,
+                            1,
+                            mut out,
+                        )
+                    }
+                }
+            },
+            .Record(nested) => {
+                collect_record_refs(nested, fv, field_path, depth + 1, mut out)
+            },
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let item_path = pointer_push(field_path, std.text.show(i))
+                    if lookup_object_field(item, "kind") is .Some(std.json.Value.Str { value: k_str }) {
+                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
+                            if lookup_object_field(item, "value") is .Some(v_val) {
+                                collect_record_refs(
+                                    c.parts[part_idx].fields,
+                                    v_val,
+                                    pointer_push(item_path, "value"),
+                                    depth + 1,
+                                    mut out,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Deterministically extract all typed Entry references from a parsed revision JSON value across
+/// top-level `entry_ref` fields (single and list), nested `record` fields, nested Composition Parts,
+/// and `rich_text` `entry_link` inline nodes.
+pub fn Schema.extract_references_value(schema: Schema, value: std.json.Value) -> Vec<ExtractedReference> {
+    let out: Vec<ExtractedReference> = []
+    collect_record_refs(schema.fields, value, "", 0, mut out)
+    out
+}
+
+/// Strictly parse `raw` and extract all typed Entry references declared by `schema`.
+pub fn Schema.extract_references(schema: Schema, raw: str) -> Vec<ExtractedReference> fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.extract_references_value(value)
+}
+
+/// Look up `(type_key, version)` in `reg` and extract all typed Entry references from `raw`.
+pub fn Registry.extract_references(reg: Registry, type_key: str, version: i64, raw: str) -> Vec<ExtractedReference>
+    fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.extract_references(raw)?
+}
+
+/// Sample `linked_article` schema definition (v1) demonstrating single and bounded-list
+/// `entry_ref` fields, nested Composition Parts containing `entry_ref` and `rich_text`,
+/// and internal `rich_text` `entry_link` inline nodes with `allowed_types` constraints.
+pub fn linked_article_v1() -> Schema {
+    let ref_card = PartKind {
+        kind: "ref_card",
+        label: "Reference Card",
+        help: "Editorial card linking to another Entry with rich text commentary.",
+        fields: [
+            Field {
+                key: "target",
+                label: "Target Entry",
+                help: "Referenced article or guide.",
+                required: true,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["article", "linked_article"],
+                    multiple: false,
+                }),
+            },
+            Field {
+                key: "summary",
+                label: "Summary",
+                help: "Optional rich text commentary with internal links.",
+                required: false,
+                kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
+            },
+        ],
+    }
+    let group_part = PartKind {
+        kind: "group",
+        label: "Reference Group",
+        help: "Nested group holding reference cards.",
+        fields: [
+            Field {
+                key: "heading",
+                label: "Heading",
+                help: "Group heading.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "items",
+                label: "Items",
+                help: "Nested reference cards.",
+                required: true,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(10),
+                    parts: [ref_card.clone()],
+                }),
+            },
+        ],
+    }
+    Schema {
+        type_key: "linked_article",
+        version: 1,
+        label: "Linked Article",
+        help: "Editorial article supporting typed Entry references across fields, Parts, and rich text.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Article headline.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "featured",
+                label: "Featured Reference",
+                help: "Optional single typed Entry reference.",
+                required: false,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["article", "linked_article"],
+                    multiple: false,
+                }),
+            },
+            Field {
+                key: "related",
+                label: "Related Entries",
+                help: "Optional bounded list of related Entry references.",
+                required: false,
+                kind: .EntryRef(EntryRefConstraints {
+                    allowed_types: ["article", "linked_article"],
+                    multiple: true,
+                    min_items: .Some(0),
+                    max_items: .Some(5),
+                }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Structured rich text body supporting internal entry_link inline nodes.",
+                required: false,
+                kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
+            },
+            Field {
+                key: "sections",
+                label: "Sections",
+                help: "Optional Composition with reference cards and nested groups.",
+                required: false,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(20),
+                    parts: [ref_card, group_part],
                 }),
             },
         ],

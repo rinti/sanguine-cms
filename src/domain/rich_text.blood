@@ -39,6 +39,13 @@ priv fn validate_rich_text_constraints(c: RichTextConstraints, path: str) fails 
             fail .DuplicateRichTextFeature { path: pointer_push(path, "marks"), feature: m.clone() }
         }
     }
+    if !c.entry_links && !c.allowed_types.is_empty() {
+        fail .InvalidBounds {
+            path: pointer_push(path, "allowed_types"),
+            reason: "allowed_types requires entry_links=true",
+        }
+    }
+    validate_allowed_types_list(c.allowed_types, path)?
     if c.max_depth < 1 || c.max_depth > MAX_RICH_TEXT_DEPTH {
         fail .InvalidBounds {
             path: pointer_push(path, "max_depth"),
@@ -538,6 +545,123 @@ priv fn validate_rich_text_inline(constraints: RichTextConstraints, node: std.js
         return
     }
 
+    if node_type == "entry_link" {
+        if in_link {
+            issues.push(ValidationIssue {
+                code: "nested_link",
+                path: type_path,
+                message: "nested links are not allowed",
+            })
+            let no_unknowns: Vec<str> = []
+            push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+            return
+        }
+        if !constraints.entry_links {
+            issues.push(ValidationIssue {
+                code: "feature_disabled",
+                path: type_path,
+                message: "entry links are not enabled for this field",
+            })
+        }
+        let allowed: Vec<str> = ["type", "target_id", "children"]
+        let unknowns: Vec<str> = []
+        for k in present.keys_view() {
+            if !allowed.contains(k) { unknowns.push(k.clone()) }
+        }
+        let target_path = pointer_push(node_path, "target_id")
+        match present.lookup("target_id") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: target_path,
+                    message: "required entry_link target_id is missing",
+                })
+            },
+            .Some(idx) => {
+                let tv = values.get(idx)
+                if tv is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: target_path,
+                        message: "null value is not allowed",
+                    })
+                } else if tv is .Str { value: tid } {
+                    if !valid_entry_id(tid) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_entry_ref",
+                            path: target_path,
+                            message: "referenced entry is unavailable or not accessible",
+                        })
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: target_path,
+                        message: "expected string entry_link target_id",
+                    })
+                }
+            },
+        }
+        let children_path = pointer_push(node_path, "children")
+        match present.lookup("children") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: children_path,
+                    message: "required entry_link children array is missing",
+                })
+            },
+            .Some(idx) => {
+                let cv = values.get(idx)
+                if cv is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: children_path,
+                        message: "null value is not allowed",
+                    })
+                } else if cv is .List { items } {
+                    if items.len() == 0 {
+                        issues.push(ValidationIssue {
+                            code: "empty_link_children",
+                            path: children_path,
+                            message: "entry_link must contain at least one non-empty text child",
+                        })
+                    } else {
+                        let before_issues = issues.len()
+                        let child_chars: i64 = 0
+                        for ci in 0..items.len() {
+                            validate_rich_text_inline(
+                                constraints,
+                                items.get(ci),
+                                pointer_push(children_path, std.text.show(ci)),
+                                true,
+                                mut total_chars,
+                                mut char_limit_reported,
+                                mut child_chars,
+                                mut issues,
+                            )
+                        }
+                        if child_chars == 0 && issues.len() == before_issues {
+                            issues.push(ValidationIssue {
+                                code: "empty_link_children",
+                                path: children_path,
+                                message: "entry_link must contain non-empty text",
+                            })
+                        }
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: children_path,
+                        message: "expected array of inline text nodes",
+                    })
+                }
+            },
+        }
+        push_dups_and_unknowns(node_path, mut duplicates, mut unknowns, mut issues)
+        return
+    }
+
     issues.push(ValidationIssue {
         code: "unknown_node_type",
         path: type_path,
@@ -637,7 +761,8 @@ priv fn validate_rich_text_block(constraints: RichTextConstraints, node: std.jso
     match context {
         .ListChildren => {
             if node_type != "list_item" {
-                let code = if is_known_rich_text_block(node_type) || node_type == "text" || node_type == "link" {
+                let code = if is_known_rich_text_block(node_type) || node_type == "text" ||
+                    node_type == "link" || node_type == "entry_link" {
                     "invalid_child_type"
                 } else {
                     "unknown_node_type"
@@ -663,7 +788,7 @@ priv fn validate_rich_text_block(constraints: RichTextConstraints, node: std.jso
                 push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
                 return
             }
-            if node_type == "text" || node_type == "link" {
+            if node_type == "text" || node_type == "link" || node_type == "entry_link" {
                 issues.push(ValidationIssue {
                     code: "invalid_child_type",
                     path: type_path,
@@ -959,7 +1084,7 @@ priv fn collect_inline_text(node: std.json.Value, mut out: str) {
         if lookup_object_field(node, "text") is .Some(std.json.Value.Str { value: s }) {
             out.push(s)
         }
-    } else if node_type == "link" {
+    } else if node_type == "link" || node_type == "entry_link" {
         if lookup_object_field(node, "children") is .Some(std.json.Value.List { items }) {
             for i in 0..items.len() {
                 collect_inline_text(items.get(i), mut out)
@@ -1011,6 +1136,7 @@ pub fn rich_text_json_to_plain_text(raw: str) -> str fails { ValidationError } {
         blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
         marks: ["emphasis", "strong"],
         links: true,
+        entry_links: true,
         max_depth: MAX_RICH_TEXT_DEPTH,
         max_chars: MAX_RICH_TEXT_CHARS,
     }

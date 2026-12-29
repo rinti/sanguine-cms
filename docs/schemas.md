@@ -47,7 +47,8 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 | `enum` | `values` | Non-empty list of unique, non-empty string values without ASCII control characters. |
 | `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_NESTING_DEPTH = 8` (`MAX_RECORD_DEPTH = 8`; top-level Entry fields are depth `0`; each nested `record` or `composition` Part record increments depth by `1`). |
 | `composition` | `min_items`, `max_items`, `parts` (per-kind `kind`, `label`, `help`, `min_count`, `max_count`, `fields`) | Ordered JSON array of typed Part objects shaped strictly as `{"id":"<opaque-id>","kind":"<part-kind>","value":{...}}`. Part records may contain nested `composition` fields (groups and single-kind homogeneous lists) up to `MAX_NESTING_DEPTH = 8`, `MAX_PARTS_PER_REVISION = 500`, and `MAX_REVISION_JSON_BYTES = 1048576`. See [Ordered Compositions of typed Parts](composition.md) for the wire format, Part ID lifecycle, structural operations, and fixtures. |
-| `rich_text` | `blocks`, `marks`, `links`, `max_depth`, `max_chars` | Versioned structured JSON document (`{"version":1,"blocks":[...]}`) supporting `paragraph`, `heading` (`level` 1–6), `bullet_list`, `ordered_list`, `list_item`, inline `text` with sorted unique `marks` (`emphasis`, `strong`), and non-nested `link` nodes with strict `http://`/`https://` `href` validation. Zero HTML storage or generation; includes deterministic plain-text projection. See [Structured rich text](rich-text.md). |
+| `rich_text` | `blocks`, `marks`, `links`, `entry_links`, `allowed_types`, `max_depth`, `max_chars` | Versioned structured JSON document (`{"version":1,"blocks":[...]}`) supporting `paragraph`, `heading` (`level` 1–6), `bullet_list`, `ordered_list`, `list_item`, inline `text` with sorted unique `marks` (`emphasis`, `strong`), non-nested external `link` nodes with strict `http://`/`https://` `href` validation, and optional internal `entry_link` nodes. Zero HTML storage or generation; includes deterministic plain-text projection. See [Structured rich text](rich-text.md). |
+| `entry_ref` | `allowed_types`, `multiple`, `min_items`, `max_items` | Typed reference to a non-archived Entry in the same Space. Single mode (`multiple: false`) stores a target Entry ID string; list mode (`multiple: true`) stores a bounded array of target Entry ID strings with required `max_items` in `1..=100` (`MAX_ENTRY_REF_ITEMS`). Optional `allowed_types` restricts target `type_key`. Backed by atomic reverse-usage tracking and archive guards. See [Typed Entry references and reverse usage](references.md). |
 
 ### Registration rejections
 
@@ -59,7 +60,8 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 - Impossible bounds: negative `min_length`/`max_length`, `min_length > max_length`, `max_length == 0` with `slug`/`url` format, or integer `min > max` (`invalid_bounds`).
 - Empty `enum` value lists (`empty_enum`), duplicate enum values (`duplicate_enum_value`), or blank/control enum options (`invalid_enum_value`).
 - Empty `composition` `parts` lists (`empty_composition`), invalid Part `kind` keys (`invalid_part_kind`), duplicate Part `kind` keys (`duplicate_part_kind`), or impossible total/per-kind count bounds (`min_items > max_items`, `min_count > max_count`, `sum(min_count) > max_items`, or all-bounded `sum(max_count) < min_items`).
-- Empty `rich_text` `blocks` lists (`empty_rich_text_blocks`), unknown `rich_text` block/mark feature names (`invalid_rich_text_feature`), duplicate feature names (`duplicate_rich_text_feature`), or out-of-range `max_depth` (`1..=16`) / `max_chars` (`0..=500000`) bounds (`invalid_bounds`).
+- Empty `rich_text` `blocks` lists (`empty_rich_text_blocks`), unknown `rich_text` block/mark feature names (`invalid_rich_text_feature`), duplicate feature names (`duplicate_rich_text_feature`), `allowed_types` set when `entry_links` is `false` (`invalid_bounds`), or out-of-range `max_depth` (`1..=16`) / `max_chars` (`0..=500000`) bounds (`invalid_bounds`).
+- Invalid or duplicate `allowed_types` entries on `entry_ref` or `rich_text` (`invalid_allowed_type`, `duplicate_allowed_type`), `min_items`/`max_items` on single `entry_ref` (`invalid_bounds`), or missing/out-of-range `max_items` (`1..=100`) / `min_items` on list `entry_ref` (`invalid_bounds`).
 - Nested `record` or `composition` Part field depth exceeding `MAX_RECORD_DEPTH` (`max_depth_exceeded`).
 - Any `default` value that fails its own field's kind or constraints, including `null` defaults, unknown Part kinds, bad Part IDs, or invalid nested records (`invalid_default`).
 
@@ -152,6 +154,8 @@ Paths follow RFC 6901 JSON Pointer syntax (`""` for the root document,
 | `duplicate_mark` | Duplicate mark on a `rich_text` `text` node |
 | `unsorted_marks` | `rich_text` `text` marks are not in ascending lexicographical order |
 | `max_chars_exceeded` | `rich_text` total Unicode scalar character count exceeds `max_chars` |
+| `invalid_entry_ref` | Target Entry ID is malformed, missing, in another Space, archived, or inaccessible (`!view_draft`) — reported identically to prevent ID enumeration |
+| `disallowed_target_type` | Authorized non-archived target Entry's `type_key` is not in the field's `allowed_types` |
 
 ## Persistence and migration 8
 
@@ -193,6 +197,12 @@ top level (`intro` and `body` with distinct per-field feature bounds) and
 inside a Composition Part (`sections` -> `rich_block` -> `content`). See
 [Structured rich text](rich-text.md) and
 [`src/examples/rich_text.blood`](../src/examples/rich_text.blood).
+
+`sanguine.schema.linked_article_v1()` demonstrates single and bounded-list
+`entry_ref` fields, `rich_text` with internal `entry_link` nodes, and nested
+Composition Parts (`ref_card` and `group`) carrying Entry references. See
+[Typed Entry references and reverse usage](references.md) and
+[`src/examples/references.blood`](../src/examples/references.blood).
 
 ## Verification
 

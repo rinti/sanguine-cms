@@ -12,6 +12,31 @@ pub enum Error {
     PublishedBranch,
     PathTaken,
     UnpublishedParent,
+    Archived,
+    HasChildren,
+    Referenced,
+    Forbidden,
+    InvalidQuery,
+}
+
+pub fn Error.code(err: Error) -> str {
+    match err {
+        .Missing => "not_found",
+        .Conflict => "version_conflict",
+        .InvalidDraft => "invalid_draft",
+        .DuplicateSlug => "duplicate_slug",
+        .InvalidPosition => "invalid_position",
+        .Root => "cannot_modify_root",
+        .Cycle => "tree_cycle",
+        .PublishedBranch => "published_branch",
+        .PathTaken => "path_taken",
+        .UnpublishedParent => "unpublished_parent",
+        .Archived => "entry_archived",
+        .HasChildren => "entry_has_children",
+        .Referenced => "entry_referenced",
+        .Forbidden => "forbidden",
+        .InvalidQuery => "invalid_query",
+    }
 }
 
 @derive(Eq, Show)
@@ -32,6 +57,7 @@ pub struct Entry {
     pub draft_id: str,
     pub published_id: Option<str>,
     pub published_path: Option<str>,
+    pub archived_at: Option<i64> = .None,
 }
 
 @derive(Eq, Show)
@@ -108,7 +134,8 @@ pub fn create(mut db: sanguine.storage.Connection, parent: Key, locale: str, typ
     validate(draft, false)?
     if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
     db.transaction { mut tx =>
-        let _ = read(mut tx, parent)?
+        let parent_entry = read(mut tx, parent)?
+        if parent_entry.archived_at.is_some() { fail Error.Archived }
         let pos = child_count(mut tx, parent)?
         let key = Key { space_id: parent.space_id.clone(), id: new_id(mut tx)? }
         let entry = insert_entry(mut tx, key, .Some(parent.id.clone()), pos, locale, type_key, draft)?
@@ -122,6 +149,7 @@ pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft:
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected { fail Error.Conflict }
         validate(draft, current.parent_id.is_none())?
         let id = new_id(mut tx)?
@@ -133,6 +161,64 @@ pub fn save(mut db: sanguine.storage.Connection, key: Key, expected: i64, draft:
     }?
 }
 
+priv fn persist_space_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    locale: str, type_key: str, normalized: Draft, request_id: str) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    validate(normalized, true)?
+    if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
+    let refs = registry.extract_references(type_key, normalized.schema_version, normalized.content)?
+    db.transaction { mut tx =>
+        let key = insert_space(mut tx)?
+        validate_extracted_references(mut tx, key.space_id, refs, .None)?
+        let entry = insert_entry(mut tx, key, .None, 0, locale, type_key, normalized)?
+        insert_entry_references(mut tx, key, entry.draft_id, refs)?
+        record(mut tx, entry, "space.create", normalized.author_id, request_id, .None)?
+        entry
+    }?
+}
+
+priv fn persist_create_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: Option<sanguine.identity.Identity>, parent: Key, locale: str, type_key: str,
+    normalized: Draft, request_id: str) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor is .Some(id) {
+        if id.scope != "manage" { fail .Forbidden }
+        if id.space_id != parent.space_id { fail .Missing }
+    }
+    validate(normalized, false)?
+    if !valid_label(locale) || !valid_label(type_key) { fail .InvalidDraft }
+    let refs = registry.extract_references(type_key, normalized.schema_version, normalized.content)?
+    db.transaction { mut tx =>
+        let parent_entry = read(mut tx, parent)?
+        if parent_entry.archived_at.is_some() { fail Error.Archived }
+        validate_extracted_references(mut tx, parent.space_id, refs, actor)?
+        let pos = child_count(mut tx, parent)?
+        let key = Key { space_id: parent.space_id.clone(), id: new_id(mut tx)? }
+        let entry = insert_entry(mut tx, key, .Some(parent.id.clone()), pos, locale, type_key, normalized)?
+        insert_entry_references(mut tx, key, entry.draft_id, refs)?
+        record(mut tx, entry, "entry.create", normalized.author_id, request_id, .None)?
+        entry
+    }?
+}
+
+priv fn persist_revision_typed(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: Option<sanguine.identity.Identity>, current: Entry, normalized: Draft, request_id: str) -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    validate(normalized, current.parent_id.is_none())?
+    let refs = registry.extract_references(current.type_key, normalized.schema_version, normalized.content)?
+    validate_extracted_references(mut tx, current.key.space_id, refs, actor)?
+    let id = new_id(mut tx)?
+    append_revision(mut tx, current.key, id, current.type_key, normalized)?
+    insert_entry_references(mut tx, current.key, id, refs)?
+    advance_draft(mut tx, current, id, normalized.slug)?
+    let saved = read(mut tx, current.key)?
+    record(mut tx, saved, "entry.save", normalized.author_id, request_id, .None)?
+    saved
+}
+
 /// Create a Space and its sole root Entry after validating and normalizing `draft.content`
 /// against the schema registry (generating OS-random opaque IDs for Composition Parts omitting `id`).
 pub fn create_space_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
@@ -141,7 +227,7 @@ pub fn create_space_typed(mut db: sanguine.storage.Connection, registry: sanguin
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     let content = registry.normalize_json(type_key, draft.schema_version, draft.content)?
     let normalized = Draft { content, ..draft.clone() }
-    create_space(mut db, locale, type_key, normalized, request_id)?
+    persist_space_typed(mut db, registry, locale, type_key, normalized, request_id)?
 }
 
 /// Create a Space and its sole root Entry with a deterministic Part ID generator.
@@ -152,21 +238,21 @@ pub fn create_space_typed_with(mut db: sanguine.storage.Connection, registry: sa
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     let content = registry.normalize_json_with(type_key, draft.schema_version, draft.content, mut gen)?
     let normalized = Draft { content, ..draft.clone() }
-    create_space(mut db, locale, type_key, normalized, request_id)?
+    persist_space_typed(mut db, registry, locale, type_key, normalized, request_id)?
 }
 
 /// Append a child Entry after validating and normalizing `draft.content` against the schema registry
-/// (generating OS-random opaque IDs for Composition Parts omitting `id`).
+/// (generating OS-random opaque IDs for Composition Parts omitting `id`) and indexing Entry references.
 pub fn create_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     parent: Key, locale: str, type_key: str, draft: Draft, request_id: str = "") -> Entry
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     let content = registry.normalize_json(type_key, draft.schema_version, draft.content)?
     let normalized = Draft { content, ..draft.clone() }
-    create(mut db, parent, locale, type_key, normalized, request_id)?
+    persist_create_typed(mut db, registry, .None, parent, locale, type_key, normalized, request_id)?
 }
 
-/// Append a child Entry with a deterministic Part ID generator.
+/// Append a child Entry with a deterministic Part ID generator and atomic reference indexing.
 pub fn create_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     parent: Key, locale: str, type_key: str, draft: Draft, mut gen: sanguine.schema.PartIdGenerator,
     request_id: str = "") -> Entry
@@ -174,31 +260,51 @@ pub fn create_typed_with(mut db: sanguine.storage.Connection, registry: sanguine
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     let content = registry.normalize_json_with(type_key, draft.schema_version, draft.content, mut gen)?
     let normalized = Draft { content, ..draft.clone() }
-    create(mut db, parent, locale, type_key, normalized, request_id)?
+    persist_create_typed(mut db, registry, .None, parent, locale, type_key, normalized, request_id)?
+}
+
+/// Actor-authorized child Entry creation: enforces `view_draft` permission on every referenced target
+/// Entry (in addition to same-Space, non-archived, and `allowed_types` checks) and updates
+/// `entry_references` in the same SQLite transaction.
+pub fn create_typed_for(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, parent: Key, locale: str, type_key: str, draft: Draft,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let content = registry.normalize_json(type_key, draft.schema_version, draft.content)?
+    let normalized = Draft { content, ..draft.clone() }
+    persist_create_typed(mut db, registry, .Some(actor.clone()), parent, locale, type_key, normalized, request_id)?
+}
+
+/// Actor-authorized child Entry creation using a deterministic Part ID generator.
+pub fn create_typed_for_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, parent: Key, locale: str, type_key: str, draft: Draft,
+    mut gen: sanguine.schema.PartIdGenerator, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    let content = registry.normalize_json_with(type_key, draft.schema_version, draft.content, mut gen)?
+    let normalized = Draft { content, ..draft.clone() }
+    persist_create_typed(mut db, registry, .Some(actor.clone()), parent, locale, type_key, normalized, request_id)?
 }
 
 /// Save a new immutable draft revision after validating and normalizing `draft.content`
-/// against the Entry's registered schema (generating OS-random opaque IDs for new Parts omitting `id`).
+/// against the Entry's registered schema, validating Entry references, and indexing reverse usage
+/// atomically in the same transaction.
 pub fn save_typed(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     key: Key, expected: i64, draft: Draft, request_id: str = "") -> Entry
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected { fail Error.Conflict }
         let content = registry.normalize_json(current.type_key, draft.schema_version, draft.content)?
         let normalized = Draft { content, ..draft.clone() }
-        validate(normalized, current.parent_id.is_none())?
-        let id = new_id(mut tx)?
-        append_revision(mut tx, key, id, current.type_key, normalized)?
-        advance_draft(mut tx, current, id, normalized.slug)?
-        let saved = read(mut tx, key)?
-        record(mut tx, saved, "entry.save", normalized.author_id, request_id, .None)?
-        saved
+        persist_revision_typed(mut tx, registry, .None, current, normalized, request_id)?
     }?
 }
 
-/// Save a new immutable draft revision with a deterministic Part ID generator.
+/// Save a new immutable draft revision with a deterministic Part ID generator and atomic reference indexing.
 pub fn save_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     key: Key, expected: i64, draft: Draft, mut gen: sanguine.schema.PartIdGenerator,
     request_id: str = "") -> Entry
@@ -206,23 +312,56 @@ pub fn save_typed_with(mut db: sanguine.storage.Connection, registry: sanguine.s
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected { fail Error.Conflict }
         let content = registry.normalize_json_with(current.type_key, draft.schema_version, draft.content, mut gen)?
         let normalized = Draft { content, ..draft.clone() }
-        validate(normalized, current.parent_id.is_none())?
-        let id = new_id(mut tx)?
-        append_revision(mut tx, key, id, current.type_key, normalized)?
-        advance_draft(mut tx, current, id, normalized.slug)?
-        let saved = read(mut tx, key)?
-        record(mut tx, saved, "entry.save", normalized.author_id, request_id, .None)?
-        saved
+        persist_revision_typed(mut tx, registry, .None, current, normalized, request_id)?
+    }?
+}
+
+/// Actor-authorized typed draft save: enforces live `view_draft` permission on every referenced
+/// target Entry alongside same-Space, non-archived, and `allowed_types` checks, and records
+/// `entry_references` atomically with the new revision.
+pub fn save_typed_for(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, key: Key, expected: i64, draft: Draft,
+    request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if actor.space_id != key.space_id { fail .Missing }
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected { fail Error.Conflict }
+        let content = registry.normalize_json(current.type_key, draft.schema_version, draft.content)?
+        let normalized = Draft { content, ..draft.clone() }
+        persist_revision_typed(mut tx, registry, .Some(actor.clone()), current, normalized, request_id)?
+    }?
+}
+
+/// Actor-authorized typed draft save using a deterministic Part ID generator.
+pub fn save_typed_for_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, key: Key, expected: i64, draft: Draft,
+    mut gen: sanguine.schema.PartIdGenerator, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if actor.space_id != key.space_id { fail .Missing }
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected { fail Error.Conflict }
+        let content = registry.normalize_json_with(current.type_key, draft.schema_version, draft.content, mut gen)?
+        let normalized = Draft { content, ..draft.clone() }
+        persist_revision_typed(mut tx, registry, .Some(actor.clone()), current, normalized, request_id)?
     }?
 }
 
 /// Apply one structural `CompositionOp` (`Insert`, `Move`, `Duplicate`, or `Delete`) to the
-/// Entry's current draft revision in memory, run full schema, uniqueness, count, and safety-limit
-/// validation, and persist the new immutable revision atomically with expected-version optimistic
-/// concurrency (using OS randomness for fresh Part IDs).
+/// Entry's current draft revision in memory, run full schema, uniqueness, count, safety-limit,
+/// and reference validation, and persist the new immutable revision and reverse-usage rows
+/// atomically with expected-version optimistic concurrency (using OS randomness for fresh Part IDs).
 pub fn edit_composition(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
     key: Key, expected: i64, op: sanguine.schema.CompositionOp, author_id: str, created_ms: i64,
     request_id: str = "") -> Entry
@@ -230,6 +369,7 @@ pub fn edit_composition(mut db: sanguine.storage.Connection, registry: sanguine.
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected { fail Error.Conflict }
         let rev = revision(mut tx, key, current.draft_id)?
         let content = registry.apply_composition_op(
@@ -245,13 +385,7 @@ pub fn edit_composition(mut db: sanguine.storage.Connection, registry: sanguine.
             schema_version: rev.snapshot.schema_version,
             content,
         }
-        validate(next_draft, current.parent_id.is_none())?
-        let id = new_id(mut tx)?
-        append_revision(mut tx, key, id, current.type_key, next_draft)?
-        advance_draft(mut tx, current, id, next_draft.slug)?
-        let saved = read(mut tx, key)?
-        record(mut tx, saved, "entry.save", next_draft.author_id, request_id, .None)?
-        saved
+        persist_revision_typed(mut tx, registry, .None, current, next_draft, request_id)?
     }?
 }
 
@@ -264,6 +398,7 @@ pub fn edit_composition_with(mut db: sanguine.storage.Connection, registry: sang
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
         if current.version != expected { fail Error.Conflict }
         let rev = revision(mut tx, key, current.draft_id)?
         let content = registry.apply_composition_op_with(
@@ -280,13 +415,91 @@ pub fn edit_composition_with(mut db: sanguine.storage.Connection, registry: sang
             schema_version: rev.snapshot.schema_version,
             content,
         }
-        validate(next_draft, current.parent_id.is_none())?
-        let id = new_id(mut tx)?
-        append_revision(mut tx, key, id, current.type_key, next_draft)?
-        advance_draft(mut tx, current, id, next_draft.slug)?
-        let saved = read(mut tx, key)?
-        record(mut tx, saved, "entry.save", next_draft.author_id, request_id, .None)?
-        saved
+        persist_revision_typed(mut tx, registry, .None, current, next_draft, request_id)?
+    }?
+}
+
+/// Actor-authorized structural `CompositionOp`: validates target `view_draft` permissions on all
+/// resulting Entry references and updates `entry_references` atomically with the new revision.
+pub fn edit_composition_for(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, key: Key, expected: i64, op: sanguine.schema.CompositionOp,
+    created_ms: i64, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if actor.space_id != key.space_id { fail .Missing }
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected { fail Error.Conflict }
+        let rev = revision(mut tx, key, current.draft_id)?
+        let content = registry.apply_composition_op(
+            current.type_key,
+            rev.snapshot.schema_version,
+            rev.snapshot.content,
+            op,
+        )?
+        let next_draft = Draft {
+            slug: current.slug.clone(),
+            author_id: actor.principal_id.clone(),
+            created_ms,
+            schema_version: rev.snapshot.schema_version,
+            content,
+        }
+        persist_revision_typed(mut tx, registry, .Some(actor.clone()), current, next_draft, request_id)?
+    }?
+}
+
+/// Actor-authorized structural `CompositionOp` using a deterministic `PartIdGenerator`.
+pub fn edit_composition_for_with(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, key: Key, expected: i64, op: sanguine.schema.CompositionOp,
+    created_ms: i64, mut gen: sanguine.schema.PartIdGenerator, request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if actor.space_id != key.space_id { fail .Missing }
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected { fail Error.Conflict }
+        let rev = revision(mut tx, key, current.draft_id)?
+        let content = registry.apply_composition_op_with(
+            current.type_key,
+            rev.snapshot.schema_version,
+            rev.snapshot.content,
+            op,
+            mut gen,
+        )?
+        let next_draft = Draft {
+            slug: current.slug.clone(),
+            author_id: actor.principal_id.clone(),
+            created_ms,
+            schema_version: rev.snapshot.schema_version,
+            content,
+        }
+        persist_revision_typed(mut tx, registry, .Some(actor.clone()), current, next_draft, request_id)?
+    }?
+}
+
+/// Archive an unpublished, childless, unreferenced non-root Entry atomically with optimistic
+/// concurrency and an audit/outbox event. Rejects archival with `Error.Referenced` while any
+/// other non-archived Entry in the Space references it in an active draft or published revision.
+pub fn archive(mut db: sanguine.storage.Connection, key: Key, expected: i64,
+    actor: str = "local", request_id: str = "") -> Entry
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let current = read(mut tx, key)?
+        if current.archived_at.is_some() { fail Error.Archived }
+        if current.version != expected { fail Error.Conflict }
+        if current.parent_id.is_none() { fail Error.Root }
+        if current.published_id.is_some() { fail Error.PublishedBranch }
+        if has_active_children(mut tx, key)? { fail Error.HasChildren }
+        check_unreferenced(mut tx, key)?
+        let now = sanguine.storage.now_ms()
+        mark_archived(mut tx, current, now)?
+        let archived = read(mut tx, key)?
+        record(mut tx, archived, "entry.archive", actor, request_id, .None)?
+        archived
     }?
 }
 
@@ -309,6 +522,7 @@ priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, d
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let entry = read(mut tx, key)?
+        if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected { fail Error.Conflict }
         let .Some(id) = entry.parent_id else { fail Error.Root }
         let source = Key { space_id: key.space_id.clone(), id: id.clone() }
@@ -325,7 +539,8 @@ priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, d
                 shift(mut tx, source, count, entry.position + 1, position + 1, -1)?
             }
         } else {
-            let _ = read(mut tx, target)?
+            let dest_entry = read(mut tx, target)?
+            if dest_entry.archived_at.is_some() { fail Error.Archived }
             check_branch(mut tx, key, target.id)?
             let size = child_count(mut tx, target)?
             if position > size { fail Error.InvalidPosition }
@@ -348,6 +563,7 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
         let entry = read(mut tx, key)?
+        if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
         let path = "/"
         if entry.parent_id is .Some(id) {
