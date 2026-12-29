@@ -383,7 +383,7 @@ pub fn valid_entry_id(s: str) -> bool {
     true
 }
 
-priv fn valid_key(s: str) -> bool {
+pub fn valid_key(s: str) -> bool {
     s.len() <= MAX_KEY_LEN && valid_slug(s)
 }
 

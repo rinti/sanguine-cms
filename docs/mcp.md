@@ -94,6 +94,8 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | Tool | OpenAPI `operationId` | HTTP Route | Read-only | Destructive | Idempotent | Summary |
 | --- | --- | --- | --- | --- | --- | --- |
 | `sanguine_health` | `health` | `GET /v1/health` | `true` | `false` | `true` | Process liveness check (no credential required). |
+| `sanguine_list_published_entries` | `listPublishedEntries` | `GET /v1/delivery/entries` | `true` | `false` | `true` | Browse [published Entries](delivery.md#browse-published-entries) by type and parent, newest first. |
+| `sanguine_resolve_published_entry` | `resolvePublishedEntry` | `GET /v1/delivery/resolve` | `true` | `false` | `true` | Resolve a [published path](delivery.md#resolve-a-path) in the Space root locale. |
 | `sanguine_get_published_entry` | `getPublishedEntry` | `GET /v1/delivery/entries/{id}` | `true` | `false` | `true` | Supply only `id` to read [published JSON](delivery.md). Hidden and missing Entries return the same `404 not_found`. |
 | `sanguine_current_identity` | `currentIdentity` | `GET /v1/manage/me` | `true` | `false` | `true` | Read principal, Space, credential ID, scope and expiry. |
 | `sanguine_current_spaces` | `currentSpaces` | `GET /v1/manage/spaces` | `true` | `false` | `true` | List Space IDs bound to the `manage` credential. |
@@ -153,6 +155,23 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
+
+### Browse and resolve published Entries
+
+Use `SANGUINE_DELIVERY_TOKEN` for all three delivery tools. Call
+`sanguine_list_published_entries` with `{"type":"index","limit":2}`.
+The payload contains `items` and `next_cursor`. An empty result is
+`{"items":[],"next_cursor":null}`. Pass any non-null continuation as
+`cursor` with the same `type` and `parent_id` filters. Page size defaults
+to 20 and ranges from 1 to 100. Restart pagination if the server restarts
+or rejects the cursor with `400 bad_request`.
+
+Pass an unencoded path to `sanguine_resolve_published_entry`. For example,
+`{"path":"guide//map/"}` looks up `/guide/map`. The result matches
+`sanguine_get_published_entry` for the published ID. A hidden or missing
+reservation returns `404 not_found`. Dot segments and control characters
+return `400 bad_request`. Unknown tool arguments fail locally with
+`invalid_arguments`.
 
 ### Read scoped audit history
 
@@ -263,6 +282,7 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://me` | `GET /v1/manage/me` | `SANGUINE_API_TOKEN` | Authenticated principal and Space metadata. |
 | `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
+| `sanguine://delivery/entries` | `GET /v1/delivery/entries` | `SANGUINE_DELIVERY_TOKEN` | First 20 visible published Entries. |
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
 | `sanguine://review-policies` | `GET /v1/manage/review-policies` | `SANGUINE_API_TOKEN` | Space admin policy directory and assignments. |
 | `sanguine://editorial-actions` | `GET /v1/manage/policy/editorial-actions` | `SANGUINE_API_TOKEN` | Current editorial actions across the Space. |
@@ -270,11 +290,13 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://audit` | `GET /v1/manage/audit` | `SANGUINE_API_TOKEN` | First 50 visible audit summaries. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
-Use `resources/templates/list` to discover read-only templates for generated
-Entry and revision IDs. The delivery template and tool use only
-`SANGUINE_DELIVERY_TOKEN`. If it is unset, both report `missing_credential`.
+Use `resources/templates/list` to discover read-only templates for queries,
+Entry IDs and revision IDs. Delivery templates and tools use only
+`SANGUINE_DELIVERY_TOKEN`. If it is unset, they report `missing_credential`.
 The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 
+- `sanguine://delivery/entries{?type,parent_id,limit,cursor}` accepts the same filters and cursor as the list tool.
+- `sanguine://delivery/resolve{?path}` accepts a query-encoded path such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap`.
 - `sanguine://delivery/entries/{id}` returns the [public projection](delivery-example.json) in the service's Space.
 - `sanguine://entries/{id}/reviews` returns the current draft review gate.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.

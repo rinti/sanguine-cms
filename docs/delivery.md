@@ -1,8 +1,15 @@
-# Deliver a published Entry
+# Deliver published Entries
 
-Use `GET /v1/delivery/entries/{id}` from a frontend server. Send one
-`Authorization: Bearer TOKEN` header and no query parameters or body.
-`HEAD` uses the same checks, status and headers and omits the body.
+Send one `Authorization: Bearer TOKEN` header from a frontend server.
+These routes accept `GET` without a body. `HEAD` applies the same checks
+and returns the same status and headers without a body.
+
+| Route | Result |
+| --- | --- |
+| `/v1/delivery/entries/{id}` | One published Entry by ID. No query parameters. |
+| [`/v1/delivery/entries`](#browse-published-entries) | A page of published Entries. |
+| [`/v1/delivery/resolve?path=/guide`](#resolve-a-path) | One published Entry by path. |
+
 The service returns JSON and leaves rendering to the client.
 
 ## Credentials and migration
@@ -61,6 +68,75 @@ Restrictions and archival apply at every level, including the root.
 A request already reading its snapshot can finish after a concurrent
 change. The next request sees the committed change.
 
+## Browse published Entries
+
+`GET /v1/delivery/entries?type=index&limit=1` returns the newest visible
+index. Each item uses the exact detail projection. For a Space with one
+published index the response looks like this, with IDs shortened.
+
+```json
+{
+  "items": [
+    {
+      "id": "article", "space_id": "site", "type": "index", "schema_version": 1,
+      "slug": "guide", "path": "/guide", "title": "Field guide",
+      "published_at_ms": 1000, "revision_id": "first", "content": {}
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+All parameters are optional and may appear once.
+
+| Parameter | Meaning |
+| --- | --- |
+| `type` | Exact schema key, 1–64 lowercase ASCII letters, digits, underscores or hyphens. |
+| `parent_id` | Only direct children of this Entry. Accepts 1–128 printable ASCII characters without spaces. Omit to browse the whole Space. |
+| `limit` | Page size from 1 to 100. Defaults to 20. |
+| `cursor` | Opaque continuation from the preceding response, up to 512 characters. |
+
+Sort by `published_at_ms` descending, then `id` ascending in binary order.
+Reusable Entries participate with `path: null`. A valid filter with no
+visible matches returns `{"items":[],"next_cursor":null}`. There is no
+total count. Hidden results never consume page slots or generate a cursor.
+
+Pass a non-null `next_cursor` back as `cursor` with the same Space, `type`
+and `parent_id`. You may change `limit`. Each page reads a fresh snapshot.
+If the content changes, a new publication ahead of your cursor requires
+a new traversal. The cursor continues after the last returned sort key,
+even if that Entry has since been withdrawn.
+
+All workers in one service process share a random key for platform
+HMAC-SHA256 verification (CommonCrypto on macOS, OpenSSL on Linux).
+A service restart invalidates cursors. Keep a traversal on one process.
+A malformed, altered or mismatched cursor returns `400`. Retry
+from the first page without a cursor. No additional migration or key
+configuration is required.
+
+## Resolve a path
+
+`GET /v1/delivery/resolve?path=guide%2F%2F` resolves to `/guide` and
+returns the Entry object shown inside `items` above. The lookup uses
+the published path reservation in the Space root's locale with no fallback.
+Saving a draft rename keeps the old public URL. Publishing the rename
+switches the reservation atomically. For a move between parents, withdraw,
+[move and republish](entries.md). Reusable Entries have no reservation.
+
+Send exactly one `path`. Encode it as a UTF-8 query value once. Both the
+decoded input and normalized path must occupy 1–2048 UTF-8 bytes.
+Add a leading slash if missing, collapse runs of slashes and remove
+trailing slashes except at the root. Preserve case and internal spaces.
+Reject `.` and `..` segments, surrounding segment whitespace, C0 and C1
+controls, DEL, backslash, percent, question mark and hash.
+
+| Query | Outcome |
+| --- | --- |
+| `path=guide//map/` or `path=%2Fguide%2Fmap` | Look up `/guide/map`. |
+| `path=///` | Look up `/`. An unpublished root returns `404`. |
+| `path=caf%C3%A9%20%2B%20tea` | Look up `/café + tea`. |
+| `path=guide/%2E%2E/map`, `path=%00` or `path=` | Return `400` with `{"error":{"code":"bad_request","path":""}}`. |
+
 ## Errors
 
 An eligible caller gets exactly `404` and
@@ -71,10 +147,10 @@ persisted content or a routable Entry without a reserved path.
 
 | Status | Meaning |
 | --- | --- |
-| 400 | Unexpected query parameter or JSON body |
+| 400 | Invalid, duplicate or unknown query parameter, or unexpected JSON body |
 | 401 | Missing, invalid, expired or revoked credential, or a disabled service |
 | 403 | Wrong scope, wrong principal kind or an Origin header |
-| 405 | Unsupported method on the detail route |
+| 405 | Unsupported method on a delivery route |
 | 429 | Shared authentication failure budget exhausted |
 | 500 | Internal failure, including unavailable storage |
 
@@ -124,9 +200,14 @@ with local_server() as server:
     reply = server.request("GET", path, headers=reader)
     assert reply.status == 200 and reply.json()["revision_id"] == draft["draft_revision_id"]
     assert server.request("HEAD", path, headers=reader).body == b""
-    print(reply.json())
+    page = server.request("GET", "/v1/delivery/entries?type=index&limit=1", headers=reader)
+    assert page.json() == {"items": [reply.json()], "next_cursor": None}
+    resolved = server.request("GET", "/v1/delivery/resolve?path=guide%2F%2F", headers=reader)
+    assert resolved.body == reply.body
+    print(json.dumps(page.json()))
 PY
 ```
 
-Run `blood test`, `python3 -B tests/test_delivery.py` and
+Run `blood test`, `python3 -B tests/test_delivery.py`,
+`python3 -B tests/test_delivery_browse.py` and
 `(cd mcp && npm test)` for the regression suite.

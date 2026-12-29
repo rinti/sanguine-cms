@@ -284,7 +284,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 60);
+  assert.equal(toolsList.result.tools.length, 62);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -327,6 +327,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
       "sanguine://review-policies",
       "sanguine://editorial-actions",
       "sanguine://reviews",
+      "sanguine://delivery/entries",
       "sanguine://audit",
     ],
   );
@@ -578,7 +579,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 8);
+  assert.equal(templates.result.resourceTemplates.length, 10);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1369,4 +1370,85 @@ test("delivery tool and resource use only the service token and return the publi
   await missing(id);
   await call("archive_entry", { id, expected_version: off.version });
   await missing(id);
+});
+
+test("delivery browse and resolve share the public projection and validate continuations", async (t) => {
+  const srv = await setupServer(t);
+  const service = srv.manage("provision", "--kind", "service", "--name", "Reader");
+  const client = new StdioMcpClient({
+    ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: srv.issue(srv.owner).token,
+    SANGUINE_DELIVERY_TOKEN: srv.issue(service, "delivery").token,
+  }, srv.secrets);
+  t.after(() => client.close());
+  await client.initialize();
+  const list = "list_published_entries";
+  const resolve = "resolve_published_entry";
+  const call = async (name, args, expectedError) => {
+    const { isError, payload } = await client.callTool(`sanguine_${name}`, args);
+    assert.equal(isError, !!expectedError, JSON.stringify(payload.error));
+    if (expectedError) {
+      assert.equal(payload.error.code, expectedError);
+      if (expectedError === "bad_request") assert.equal(payload.error.status, 400);
+      if (expectedError === "not_found") assert.equal(payload.error.status, 404);
+    }
+    return payload;
+  };
+  const resource = async (suffix) => {
+    const reply = await client.request("resources/read", { uri: `sanguine://delivery/${suffix}` });
+    assert.equal(reply.error, undefined);
+    return JSON.parse(reply.result.contents[0].text);
+  };
+  const create = (slug) => call("create_entry", { type_key: "index", title: slug, slug, content: {} });
+  const publish = (e) => call("publish_entry", {
+    id: e.id, expected_version: e.version, revision_id: e.draft_revision_id,
+  });
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(srv.dbPath);
+  t.after(() => db.close());
+  const restrict = db.prepare("UPDATE entries SET restricted=1 WHERE space_id=? AND id=?");
+  const expected = [];
+  let live;
+  for (let i = 0; i < 9; i++) {
+    const draft = await create(`guide-${i}`);
+    if (i === 1) continue;
+    const item = await publish(draft);
+    if (i === 3) {
+      await call("withdraw_entry", { id: item.id, expected_version: item.version, revision_id: draft.draft_revision_id });
+    } else if (i === 5) {
+      restrict.run(srv.space, item.id);
+    } else {
+      expected.push(await call("get_published_entry", { id: item.id }));
+      live = item;
+    }
+  }
+  expected.sort((a, b) => b.published_at_ms - a.published_at_ms || a.id.localeCompare(b.id));
+  assert.deepEqual(await resource("entries"), { items: expected, next_cursor: null });
+  const filters = { type: "index", parent_id: live.parent_id, limit: 2 };
+  const first = await call(list, filters);
+  assert.deepEqual(await resource(`entries?${new URLSearchParams(filters)}`), first);
+  const cursor = first.next_cursor;
+  assert.ok(cursor);
+  const second = await call(list, { ...filters, cursor });
+  assert.ok(second.next_cursor);
+  const third = await call(list, { ...filters, cursor: second.next_cursor });
+  assert.equal(third.next_cursor, null);
+  assert.deepEqual([first, second, third].map((p) => p.items.length), [2, 2, 2]);
+  assert.deepEqual([...first.items, ...second.items, ...third.items], expected);
+  await call(list, { ...filters, cursor, type: "article" }, "bad_request");
+  await call(list, { ...filters, cursor: cursor + "x" }, "bad_request");
+  await call(list, { extra: 1 }, "invalid_arguments");
+  const unknown = await client.request("resources/read", { uri: "sanguine://delivery/entries?extra=x" });
+  assert.equal(unknown.error.data.error.status, 400);
+  for (const path of ["guide-1", "guide-3", "guide-5"]) await call(resolve, { path }, "not_found");
+  for (const path of ["a/../b", "/a\tb", "a/%2e%2e"]) await call(resolve, { path }, "bad_request");
+  const old = await call(resolve, { path: "guide-8//" });
+  assert.deepEqual(await resource("resolve?path=%2F%2Fguide-8%2F"), old);
+  const edit = await call("save_entry_draft", {
+    id: live.id, expected_version: live.version, slug: "atlas", content: { title: "Next" },
+  });
+  assert.deepEqual(await call(resolve, { path: old.path }), old);
+  await call(resolve, { path: "/atlas" }, "not_found");
+  await publish(edit);
+  await call(resolve, { path: old.path }, "not_found");
+  assert.deepEqual(await call(resolve, { path: "atlas" }), await call("get_published_entry", { id: live.id }));
 });

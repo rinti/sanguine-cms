@@ -13,7 +13,7 @@ pub fn read_published(mut db: sanguine.storage.Connection, registry: sanguine.sc
 
 /// Write only the public wire fields. Callers can embed this object in a
 /// larger document without re-encoding content or serializing resolver state.
-priv fn ResolvedEntry.write_public(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.json.Bad } {
+priv fn write_public(entry: ResolvedEntry, mut w: std.json.Writer) fails { std.json.Bad } {
     w.begin_object()
     w.field_str("id", entry.entry_id)
     w.field_str("space_id", entry.space_id)
@@ -41,6 +41,6 @@ pub fn published_json(mut db: sanguine.storage.Connection, registry: sanguine.sc
     fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
     let entry = read_published(mut db, registry, key)?
     let w = std.json.Writer.new()
-    entry.write_public(mut w)?
+    write_public(entry, mut w)?
     w.finish()
 }

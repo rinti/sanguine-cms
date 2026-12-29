@@ -105,7 +105,7 @@ priv fn bearer(req: http.Request) -> Option<str> {
 
 // Scope is an upper bound. Management actions still require policy checks.
 priv fn in_scope(scope: str, route: u32) -> bool {
-    if route == DELIVERY_ENTRY { return scope == "delivery" }
+    if delivery_route(route) { return scope == "delivery" }
     scope == "manage" || (scope == "identity" && route == ME)
 }
 
@@ -172,10 +172,12 @@ priv fn failure_budget() -> ratelimit.AtomicLimiter {
 
 priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str,
     failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight,
-    registry: sanguine.schema.Registry): http.App
+    registry: sanguine.schema.Registry, cursor_key: Vec<u8>): http.App
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
+        builder.add(.Get, "/v1/delivery/entries", DELIVERY_LIST)?
+        builder.add(.Get, "/v1/delivery/resolve", DELIVERY_RESOLVE)?
         builder.add(.Get, "/v1/delivery/entries/{id}", DELIVERY_ENTRY)?
         builder.add(.Get, "/v1/manage/me", ME)?
         builder.add(.Get, "/v1/manage/audit", AUDIT_LIST)?
@@ -249,7 +251,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         if req.route_id != ASSETS_UPLOAD && body.len() > 0 {
             if !json_type(req.header("Content-Type") ?? "") { return problem(.UnsupportedMedia) }
             validate_json(body) catch { fault => return problem(fault) }
-            if req.route_id == DELIVERY_ENTRY || req.route_id == HEALTH || req.route_id == AUDIT_LIST || req.route_id == ME || req.route_id == SPACES ||
+            if delivery_route(req.route_id) || req.route_id == HEALTH || req.route_id == AUDIT_LIST || req.route_id == ME || req.route_id == SPACES ||
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
@@ -264,7 +266,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         }
         match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),
-            DELIVERY_ENTRY => delivery(path, registry, req, failures) catch { fault => problem(fault) },
+            DELIVERY_ENTRY | DELIVERY_LIST | DELIVERY_RESOLVE => delivery(path, registry, req, failures, cursor_key) catch { fault => problem(fault) },
             _ => management(req, path, media_dir, max_upload_bytes, failures, variants, registry, request_id),
         }
     }

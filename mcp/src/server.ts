@@ -467,6 +467,12 @@ export class McpServer {
       return this.#err(id, ERR_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'");
     }
 
+    // Forward only the query to a fixed delivery endpoint. The API decodes
+    // it once and rejects duplicates and unrecognized parameters.
+    const browse = /^sanguine:\/\/delivery\/(entries|resolve)(\?[^#\s]*)?$/.exec(uri);
+    if (browse) {
+      return this.#readApiResource(id, uri, `/v1/delivery/${browse[1]}${browse[2] ?? ""}`, "delivery");
+    }
     // Match only the advertised templates, excluding dot segments and encoded separators.
     const published = /^sanguine:\/\/delivery\/entries\/([A-Za-z0-9_-]{1,128})$/.exec(uri);
     if (published) {

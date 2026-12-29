@@ -70,3 +70,79 @@ test "delivery keeps one snapshot across a concurrent ancestor restriction" {
         assert delivery_missing(mut reader, reg, key)?
     }
 }
+
+test "delivery browse continues from the last public result across hidden publications" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, parent, admin, _, _) = setup_manage_space(mut db)?
+        let secret = std.sys.Random.bytes(32)?
+        let visible: Vec<str> = []
+        for i in 0..10 {
+            std.sys.Clock.TestControl.advance(std.time.millis(1))
+            let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+                type_key: "index", slug: "entry-$i", title: "Entry $i", content: "{}",
+            })?
+            if i == 2 { continue }
+            let key = Key { space_id: space.clone(), id: item.id.clone() }
+            let live = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?
+            if i == 4 {
+                let _ = change_publication(mut db, reg, admin, item.id, .Withdraw, live.version, item.draft_revision_id)?
+            } else if i == 0 || i == 7 {
+                let _ = set_restricted(mut db, key, live.version, true)?
+            } else {
+                visible.push(published_json(mut db, reg, key)?)
+            }
+        }
+        let query = PublishedQuery { limit: 2, filters: PublishedFilters { type_key: "index", parent_id: parent } }
+        for i in 0..3 {
+            let page = db.snapshot { mut tx => browse_published(mut tx, reg, space, query, secret)? }?
+            let raw = std.json.Cursor.new(page).field("next_cursor")?.raw()?
+            let token = std.json.decode<Option<str>>(std.text.from_utf8_slice(raw)?)?
+            let expected = "[${visible[5 - 2 * i]},${visible[4 - 2 * i]}]"
+            assert page == "{\"items\":$expected,\"next_cursor\":${std.json.encode(token)}}"
+            assert token.is_some() == (i < 2)
+            query.cursor = token
+        }
+        let token = published_cursor(secret, space, query.filters, PublishedBoundary { time: 1, id: "last" })?
+        for (scope, filters, cursor) in [
+            ("foreign", query.filters.clone(), token.clone()),
+            (space.clone(), PublishedFilters {}, token.clone()),
+            (space.clone(), query.filters.clone(), "$token!"),
+        ] {
+            assert (try {
+                let _ = published_boundary(secret, scope, filters, cursor)?
+                false
+            } catch { Error.InvalidQuery => true, _ => ? })
+        }
+    }
+}
+
+test "delivery path lookup changes only when the new revision is published" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let item = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "old", title: "Old", content: "{}",
+        })?
+        let live = change_publication(mut db, reg, admin, item.id, .Publish, 1, item.draft_revision_id)?
+        let before = resolve_published(mut db, reg, space, "/old")?
+        let next = save_draft_managed(mut db, reg, admin, item.id, SaveDraftInput {
+            expected_version: live.version, slug: .Some("new"), content: "{}",
+        })?
+        assert resolve_published(mut db, reg, space, "/old")? == before
+        for path in ["/new", "/old"] {
+            assert (try {
+                let _ = resolve_published(mut db, reg, space, path)?
+                false
+            } catch { Error.Missing => true, _ => ? })
+            if path == "/new" {
+                let _ = change_publication(mut db, reg, admin, item.id, .Publish, next.version, next.draft_revision_id)?
+            }
+        }
+        assert resolve_published(mut db, reg, space, "/new")?.contains(next.draft_revision_id)
+    }
+}

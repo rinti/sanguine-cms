@@ -5,9 +5,11 @@
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 typedef CC_SHA256_CTX sanguine_sha256_ctx_t;
 #else
 #include <openssl/crypto.h>
+#include <openssl/hmac.h>
 #include <openssl/sha.h>
 typedef SHA256_CTX sanguine_sha256_ctx_t;
 #endif
@@ -34,6 +36,19 @@ int sanguine_ct_equal(const unsigned char *a, size_t a_len,
 #define SANGUINE_SHA256_STATE_BYTES 256
 _Static_assert(sizeof(sanguine_sha256_ctx_t) <= SANGUINE_SHA256_STATE_BYTES,
                "SHA-256 context exceeds fixed state buffer");
+
+int sanguine_hmac_sha256(const unsigned char *key, size_t key_len,
+                         const unsigned char *data, size_t length,
+                         unsigned char *out, size_t capacity) {
+    if (key_len != 32 || capacity != 32) return 0;
+#ifdef __APPLE__
+    CCHmac(kCCHmacAlgSHA256, key, key_len, data, length, out);
+    return 1;
+#else
+    unsigned int written = 0;
+    return HMAC(EVP_sha256(), key, (int)key_len, data, length, out, &written) != NULL && written == 32;
+#endif
+}
 
 int sanguine_sha256(const unsigned char *data, size_t length,
                     unsigned char *out, size_t capacity) {

@@ -912,6 +912,41 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
   },
   {
+    name: "sanguine_list_published_entries",
+    description: "Browse public Entries by publication time descending and ID ascending. Continue with next_cursor and the same filters.",
+    operationId: "listPublishedEntries",
+    method: "GET",
+    path: "/v1/delivery/entries",
+    auth: "delivery",
+    requestKind: "query",
+    queryParams: ["type", "parent_id", "limit", "cursor"],
+    inputSchema: {
+      type: "object", required: [], additionalProperties: false,
+      properties: {
+        type: { type: "string", minLength: 1, maxLength: 64, description: "Exact schema key." },
+        parent_id: { ...ENTRY_ID, description: "Return only direct children of this Entry." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Page size, default 20." },
+        cursor: { type: "string", minLength: 1, maxLength: 512 },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_resolve_published_entry",
+    description: "Read a public Entry by its reserved path in the Space root locale. For example, guide//map/ resolves to /guide/map.",
+    operationId: "resolvePublishedEntry",
+    method: "GET",
+    path: "/v1/delivery/resolve",
+    auth: "delivery",
+    requestKind: "query",
+    queryParams: ["path"],
+    inputSchema: {
+      type: "object", required: ["path"], additionalProperties: false,
+      properties: { path: { type: "string", minLength: 1, maxLength: 2048, description: "Unencoded path, up to 2048 UTF-8 bytes." } },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_get_published_entry",
     description: "Read a published Entry with public content only in the configured delivery Space.",
     operationId: "getPublishedEntry",
@@ -1624,6 +1659,12 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     mimeType: "application/json",
   },
   {
+    uri: "sanguine://delivery/entries",
+    name: "Published Entries",
+    description: "First page of visible published Entries in the delivery Space.",
+    mimeType: "application/json",
+  },
+  {
     uri: "sanguine://audit",
     name: "Audit history",
     description: "First page of audit events within current grants.",
@@ -1632,6 +1673,8 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 ];
 
 export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://delivery/entries{?type,parent_id,limit,cursor}", name: "Browse published Entries", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/resolve{?path}", name: "Resolve published path", mimeType: "application/json" },
   { uriTemplate: "sanguine://delivery/entries/{id}", name: "Published Entry", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/reviews", name: "Draft review status", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },

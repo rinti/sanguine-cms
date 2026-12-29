@@ -3,6 +3,76 @@
   "info": {"title": "Sanguine HTTP API", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8080"}],
   "paths": {
+    "/v1/delivery/entries": {
+      "parameters": [
+        {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
+        {"in": "query", "name": "parent_id", "description": "Direct children only", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
+        {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}},
+        {"in": "query", "name": "cursor", "description": "Opaque next_cursor from the same running service, Space, type and parent filters", "schema": {"type": "string", "minLength": 1, "maxLength": 512}}
+      ],
+      "get": {
+        "operationId": "listPublishedEntries",
+        "summary": "Browse visible published Entries in the delivery Space",
+        "description": "Order by published_at_ms descending then id ascending. Apply detail visibility before paging. No body. Unknown, repeated or invalid arguments and invalid or mismatched cursors return 400.",
+        "security": [{"deliveryBearer": []}],
+        "responses": {
+          "200": {
+            "description": "Visible page without a total count",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryPage"}, "example": {"items": [], "next_cursor": null}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "405": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listPublishedEntriesHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"deliveryBearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      }
+    },
+    "/v1/delivery/resolve": {
+      "parameters": [
+        {"in": "query", "name": "path", "required": true, "example": "guide//", "description": "Decoded and normalized paths each allow 1 to 2048 UTF-8 bytes. Add a leading slash, collapse repeated slashes and remove trailing slashes except at root. For example, guide// resolves to /guide. Reject dot segments, controls, surrounding segment whitespace, backslash, percent, question mark and hash.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}}
+      ],
+      "get": {
+        "operationId": "resolvePublishedEntry",
+        "summary": "Read the visible published reservation for a canonical path",
+        "description": "Use the delivery Space root locale without fallback. Apply detail visibility in the same snapshot. No body. Invalid, repeated or unknown query parameters return 400.",
+        "security": [{"deliveryBearer": []}],
+        "responses": {
+          "200": {
+            "description": "Published JSON with public fields only",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntry"}, "example": {"id": "article", "space_id": "site", "type": "index", "schema_version": 1, "slug": "guide", "path": "/guide", "title": "Field guide", "published_at_ms": 1000, "revision_id": "first", "content": {}}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {
+            "description": "Missing, foreign, draft-only, withdrawn, archived or restricted Entry, including a hidden ancestor",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}, "example": {"error": {"code": "not_found", "path": ""}}}}
+          },
+          "405": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "resolvePublishedEntryHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"deliveryBearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      }
+    },
     "/v1/delivery/entries/{id}": {
       "parameters": [
         {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
@@ -1760,6 +1830,15 @@
       }
     },
     "schemas": {
+      "PublicEntryPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/PublicEntry"}},
+          "next_cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 512, "description": "Null when no more visible results exist in this snapshot"}
+        }
+      },
       "PublicEntry": {
         "type": "object",
         "additionalProperties": false,
