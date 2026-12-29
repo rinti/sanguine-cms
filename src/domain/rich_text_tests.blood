@@ -1,0 +1,801 @@
+namespace sanguine.schema
+
+priv fn rt_make_draft(slug: str, version: i64, content: str) -> sanguine.entries.Draft {
+    sanguine.entries.Draft {
+        slug: slug.clone(),
+        author_id: "editor",
+        created_ms: 1700000000000,
+        schema_version: version,
+        content: content.clone(),
+    }
+}
+
+priv fn rt_table_counts(mut db: sanguine.storage.Connection) -> (i64, i64, i64, i64)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let entries_rows = db.query("SELECT count(*) FROM entries", [])?
+    let rev_rows = db.query("SELECT count(*) FROM revisions", [])?
+    let audit_rows = db.query("SELECT count(*) FROM audit_events", [])?
+    let outbox_rows = db.query("SELECT count(*) FROM outbox", [])?
+    let .Integer(e) = entries_rows[0][0] else { fail .InvalidValue }
+    let .Integer(r) = rev_rows[0][0] else { fail .InvalidValue }
+    let .Integer(a) = audit_rows[0][0] else { fail .InvalidValue }
+    let .Integer(o) = outbox_rows[0][0] else { fail .InvalidValue }
+    (e, r, a, o)
+}
+
+priv fn rt_single_field_schema(constraints: RichTextConstraints) -> Schema {
+    Schema {
+        type_key: "rt_doc",
+        version: 1,
+        label: "RT Doc",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                kind: .RichText(constraints.clone()),
+            },
+        ],
+    }
+}
+
+priv fn rt_assert_validation_err(res: Result<(), ValidationError>, expected_code: str, expected_path: str) {
+    let .Err(err) = res else {
+        assert false
+        return
+    }
+    assert err.code == expected_code
+    assert err.path == expected_path
+}
+
+priv fn rt_complex_doc_json() -> str {
+    r#"{"version":1,"blocks":[{"type":"heading","level":1,"children":[{"type":"text","text":"Release Notes 雪"}]},{"type":"heading","level":6,"children":[{"type":"text","text":"Subheading 😀","marks":["emphasis","strong"]}]},{"type":"paragraph","children":[{"type":"text","text":"Visit "},{"type":"link","href":"https://example.com:8443/docs/guide?v=1&q=hello%20world#top","children":[{"type":"text","text":"Sanguine ","marks":["strong"]},{"type":"text","text":"docs","marks":["emphasis"]}]},{"type":"text","text":" and keep literal <script>alert(1)</script> &amp; plain."}]} ,{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Outer bullet"}]},{"type":"ordered_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Nested one","marks":["emphasis"]}]}]},{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"link","href":"http://[2001:db8::1]:8080/ref","children":[{"type":"text","text":"Nested two"}]}]}]}]}]},{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Second bullet","marks":["strong"]}]}]}]}]}"#
+}
+
+test "rich_text schema registration, canonical JSON round-trip, and feature rejection" {
+    let reg_a = Registry.new()
+    reg_a.register(index_v1())?
+    reg_a.register(rich_article_v1())?
+
+    let reg_b = Registry.new()
+    reg_b.register(rich_article_v1())?
+    reg_b.register(index_v1())?
+
+    let json_a = reg_a.to_json()
+    let json_b = reg_b.to_json()
+    assert json_a == json_b
+
+    // Canonical schema JSON contains deterministic lexicographical keys for rich_text constraints.
+    let single_json = rich_article_v1().to_json()
+    assert single_json.contains(r#""constraints":{"blocks":["paragraph"],"links":true,"marks":["emphasis","strong"],"max_chars":1000,"max_depth":1}"#)
+    assert single_json.contains(r#""kind":"rich_text""#)
+
+    let reloaded_reg = Registry.from_json(json_a)?
+    assert reloaded_reg == reg_a
+    assert reloaded_reg.to_json() == json_a
+
+    let reloaded_schema = Schema.from_json(single_json)?
+    assert reloaded_schema == rich_article_v1()
+
+    // Minimal config with empty marks and links=false is accepted.
+    let minimal = rt_single_field_schema(RichTextConstraints {
+        blocks: ["paragraph"],
+        marks: [],
+        links: false,
+        max_depth: 1,
+        max_chars: 0,
+    })
+    minimal.validate_definition()?
+    assert Schema.from_json(minimal.to_json())? == minimal
+
+    // Empty blocks rejected.
+    let empty_blocks = rt_single_field_schema(RichTextConstraints {
+        blocks: [],
+        marks: [],
+        links: false,
+    })
+    let eb_res = try empty_blocks.validate_definition()
+    assert eb_res is .Err(.EmptyRichTextBlocks { path: "/body" })
+    if eb_res is .Err(e) {
+        assert e.code() == "empty_rich_text_blocks"
+        assert e.path() == "/body"
+    }
+
+    // Unknown block feature names rejected.
+    for bad_block in ["html", "raw_html", "script", "blockquote", "Paragraph", ""] {
+        let s = rt_single_field_schema(RichTextConstraints {
+            blocks: ["paragraph", bad_block.clone()],
+        })
+        let res = try s.validate_definition()
+        assert res is .Err(.InvalidRichTextFeature { path: "/body/blocks", .. })
+        if res is .Err(e) {
+            assert e.code() == "invalid_rich_text_feature"
+            assert e.path() == "/body/blocks"
+        }
+    }
+
+    // Duplicate block feature rejected.
+    let dup_block = rt_single_field_schema(RichTextConstraints {
+        blocks: ["paragraph", "paragraph"],
+    })
+    assert (try dup_block.validate_definition()) is .Err(.DuplicateRichTextFeature { path: "/body/blocks", feature: "paragraph" })
+
+    // Unknown mark feature names rejected.
+    for bad_mark in ["bold", "italic", "underline", "code", "html", ""] {
+        let s = rt_single_field_schema(RichTextConstraints {
+            blocks: ["paragraph"],
+            marks: [bad_mark.clone()],
+        })
+        let res = try s.validate_definition()
+        assert res is .Err(.InvalidRichTextFeature { path: "/body/marks", .. })
+    }
+
+    // Duplicate mark feature rejected.
+    let dup_mark = rt_single_field_schema(RichTextConstraints {
+        blocks: ["paragraph"],
+        marks: ["strong", "strong"],
+    })
+    assert (try dup_mark.validate_definition()) is .Err(.DuplicateRichTextFeature { path: "/body/marks", feature: "strong" })
+
+    // Invalid max_depth and max_chars bounds rejected.
+    let bad_depths: Vec<i64> = [0, -1, MAX_RICH_TEXT_DEPTH + 1]
+    for d in bad_depths {
+        let s = rt_single_field_schema(RichTextConstraints {
+            blocks: ["paragraph"],
+            max_depth: d,
+        })
+        assert (try s.validate_definition()) is .Err(.InvalidBounds { path: "/body/max_depth", .. })
+    }
+    let bad_chars: Vec<i64> = [-1, MAX_RICH_TEXT_CHARS + 1]
+    for c in bad_chars {
+        let s = rt_single_field_schema(RichTextConstraints {
+            blocks: ["paragraph"],
+            max_chars: c,
+        })
+        assert (try s.validate_definition()) is .Err(.InvalidBounds { path: "/body/max_chars", .. })
+    }
+
+    // Unknown feature in Schema.from_json rejected at registration check.
+    let bad_schema_json = r#"{"fields":[{"constraints":{"blocks":["paragraph","raw_html"],"links":false,"marks":[],"max_chars":100,"max_depth":2},"help":"","key":"body","kind":"rich_text","label":"Body","required":true}],"help":"","label":"Bad","type_key":"bad_rt","version":1}"#
+    let bad_schema_rejected = try {
+        let _ = Schema.from_json(bad_schema_json)?
+        false
+    } catch {
+        RegisterError.InvalidRichTextFeature { path: "/body/blocks", feature: "raw_html" } => true,
+        _ => ?,
+    }
+    assert bad_schema_rejected
+
+    // Invalid default value on rich_text field rejected at registration.
+    let bad_default_val = std.json.Value.parse(r#"{"version":2,"blocks":[]}"#)?
+    let bad_default_schema = Schema {
+        type_key: "bad_def",
+        version: 1,
+        label: "Bad Def",
+        fields: [
+            Field {
+                key: "body",
+                label: "Body",
+                required: true,
+                default: .Some(bad_default_val),
+                kind: .RichText(RichTextConstraints.standard()),
+            },
+        ],
+    }
+    assert (try bad_default_schema.validate_definition()) is .Err(.InvalidDefault { path: "/body", .. })
+}
+
+test "rich_text round-trips mixed marks, headings, nested lists, links, Unicode, and literal script text through SQLite" {
+    provide { std.sys.Host, sanguine.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("rich_text.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(rich_article_v1())?
+        let reloaded = Registry.from_json(reg.to_json())?
+
+        let body_doc = rt_complex_doc_json()
+        let intro_doc = r#"{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"Lead with &amp; and "},{"type":"text","text":"<script>alert(1)</script>","marks":["emphasis"]}]}]}"#
+        let part_doc = r#"{"version":1,"blocks":[{"type":"heading","level":2,"children":[{"type":"text","text":"Part Heading"}]},{"type":"paragraph","children":[{"type":"text","text":"Part body text"}]}]}"#
+        let payload = "{\"title\":\"Structured Rich Text\",\"intro\":${intro_doc},\"body\":${body_doc},\"sections\":[{\"kind\":\"rich_block\",\"value\":{\"heading\":\"Sidebar\",\"content\":${part_doc}}}]}"
+
+        let gen = PartIdGenerator.sequential("rt_")
+        let (entry_v1, entry_v2, entry_v3) = {
+            let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+
+            let home = sanguine.entries.create_space_typed_with(
+                mut db, reloaded, "en", "index", rt_make_draft("", 1, r#"{"title":"Home"}"#), mut gen,
+            )?
+            let created = sanguine.entries.create_typed_with(
+                mut db, reloaded, home.key, "en", "rich_article", rt_make_draft("post", 1, payload), mut gen,
+            )?
+
+            // Structural Composition edit inserting another rich_block Part containing rich_text.
+            let insert_part = r#"{"kind":"rich_block","value":{"content":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"Inserted Part <script>x</script>"}]}]}}}"#
+            let inserted = sanguine.entries.edit_composition_with(
+                mut db, reloaded, created.key, created.version,
+                .Insert { container: .Root { field: "sections" }, index: 1, part_json: insert_part },
+                "editor", 1700000001000, mut gen,
+            )?
+
+            // Structural Duplicate on rich_block Part assigns fresh ID and preserves rich_text content.
+            let duplicated = sanguine.entries.edit_composition_with(
+                mut db, reloaded, inserted.key, inserted.version,
+                .Duplicate { part_id: "rt_1", container: .Root { field: "sections" }, index: 2 },
+                "editor", 1700000002000, mut gen,
+            )?
+
+            // Verify atomic rollback on invalid rich_text write (disallowed link scheme in Part).
+            let before = rt_table_counts(mut db)?
+            let bad_insert = r#"{"kind":"rich_block","value":{"content":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"javascript:alert(1)","children":[{"type":"text","text":"bad"}]}]}]}}}"#
+            let bad_rejected = try {
+                let _ = sanguine.entries.edit_composition_with(
+                    mut db, reloaded, duplicated.key, duplicated.version,
+                    .Insert { container: .Root { field: "sections" }, index: 0, part_json: bad_insert },
+                    "editor", 1700000003000, mut gen,
+                )?
+                false
+            } catch {
+                ValidationError { code: "invalid_href", path: "/sections/0/value/content/blocks/0/children/0/href", .. } => true,
+                _ => ?,
+            }
+            assert bad_rejected
+            assert rt_table_counts(mut db)? == before
+
+            (created, inserted, duplicated)
+        }
+
+        // Reopen read-only and verify all revisions round-trip cleanly with zero HTML generation.
+        let db = sanguine.storage.Connection.open(db_path, .ReadOnly)?
+        defer sanguine.storage.Connection.close(move db)
+
+        let rev1 = sanguine.entries.revision(mut db, entry_v1.key, entry_v1.draft_id)?
+        reloaded.validate_persisted_json(rev1.type_key, rev1.snapshot.schema_version, rev1.snapshot.content)?
+        assert rev1.snapshot.content.contains("<script>alert(1)</script>")
+        assert rev1.snapshot.content.contains("&amp;")
+        assert rev1.snapshot.content.contains("雪")
+        assert rev1.snapshot.content.contains("😀")
+        // Confirm zero HTML tags or HTML entity escaping were generated in stored JSON.
+        assert !rev1.snapshot.content.contains("<p>")
+        assert !rev1.snapshot.content.contains("<h1>")
+        assert !rev1.snapshot.content.contains("<ul>")
+        assert !rev1.snapshot.content.contains("<li>")
+        assert !rev1.snapshot.content.contains("<a ")
+        assert !rev1.snapshot.content.contains("<em>")
+        assert !rev1.snapshot.content.contains("<strong>")
+        assert !rev1.snapshot.content.contains("&lt;")
+
+        let rev2 = sanguine.entries.revision(mut db, entry_v2.key, entry_v2.draft_id)?
+        reloaded.validate_persisted_json(rev2.type_key, rev2.snapshot.schema_version, rev2.snapshot.content)?
+        assert rev2.snapshot.content.contains(r#""id":"rt_2""#)
+        assert rev2.snapshot.content.contains("Inserted Part <script>x</script>")
+
+        let rev3 = sanguine.entries.revision(mut db, entry_v3.key, entry_v3.draft_id)?
+        reloaded.validate_persisted_json(rev3.type_key, rev3.snapshot.schema_version, rev3.snapshot.content)?
+        assert rev3.snapshot.content.contains(r#""id":"rt_3""#)
+
+        // Plain-text extraction across the full revision (top-level text, intro, body, and Parts).
+        let plain = reloaded.extract_plain_text("rich_article", 1, rev1.snapshot.content)?
+        let expected_plain = "Structured Rich Text\nLead with &amp; and <script>alert(1)</script>\nRelease Notes 雪\nSubheading 😀\nVisit Sanguine docs and keep literal <script>alert(1)</script> &amp; plain.\nOuter bullet\nNested one\nNested two\nSecond bullet\nSidebar\nPart Heading\nPart body text"
+        assert plain == expected_plain
+        assert !plain.contains("https://example.com")
+        assert !plain.contains("<p>")
+        assert !plain.contains("&lt;")
+    }
+}
+
+test "plain-text projection preserves word boundaries across paragraphs, headings, and list items with zero HTML" {
+    let doc_json = r#"{"version":1,"blocks":[{"type":"heading","level":2,"children":[{"type":"text","text":"Heading"}]},{"type":"paragraph","children":[{"type":"text","text":"First"}]},{"type":"paragraph","children":[]},{"type":"paragraph","children":[{"type":"text","text":"Sec"},{"type":"text","text":"ond","marks":["strong"]},{"type":"text","text":" "},{"type":"link","href":"https://example.com/path","children":[{"type":"text","text":"link","marks":["emphasis"]},{"type":"text","text":"ed"}]}]},{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Alpha"}]},{"type":"ordered_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Beta"}]}]},{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Gamma"}]}]}]}]},{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Delta <script>alert(1)</script> &amp;"}]}]}]}]}"#
+
+    let projected = rich_text_json_to_plain_text(doc_json)?
+    assert projected == "Heading\nFirst\nSecond linked\nAlpha\nBeta\nGamma\nDelta <script>alert(1)</script> &amp;"
+    assert !projected.contains("FirstSecond")
+    assert !projected.contains("AlphaBeta")
+    assert !projected.contains("BetaGamma")
+    assert !projected.contains("GammaDelta")
+    assert !projected.contains("https://example.com")
+    assert !projected.contains("<p>")
+    assert !projected.contains("<li>")
+    assert !projected.contains("&lt;")
+
+    // Empty document projects to empty string.
+    assert rich_text_json_to_plain_text(r#"{"version":1,"blocks":[]}"#)? == ""
+
+    // Invalid rich_text JSON fails cleanly.
+    rt_assert_validation_err(
+        match (try rich_text_json_to_plain_text(r#"{"version":9,"blocks":[]}"#)) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(e),
+        },
+        "unsupported_version",
+        "/version",
+    )
+}
+
+test "rich_text validation reports exact JSON Pointer paths for malformed trees, hierarchy violations, and unknown properties" {
+    let schema = rt_single_field_schema(RichTextConstraints.standard())
+
+    // Unsupported version & bad version types.
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"version":2,"blocks":[]}}"#), "unsupported_version", "/body/version")
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"version":"1","blocks":[]}}"#), "invalid_type", "/body/version")
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"version":1.5,"blocks":[]}}"#), "invalid_type", "/body/version")
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"version":null,"blocks":[]}}"#), "null_not_allowed", "/body/version")
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"blocks":[]}}"#), "missing_required", "/body/version")
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"version":1}}"#), "missing_required", "/body/blocks")
+    rt_assert_validation_err(try schema.validate_json(r#"{"body":{"version":1,"blocks":{}}}"#), "invalid_type", "/body/blocks")
+
+    // List item outside list (at root blocks).
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"list_item","children":[]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/type",
+    )
+
+    // Paragraph directly inside bullet_list (only list_item allowed).
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"paragraph","children":[]}]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/children/0/type",
+    )
+
+    // List item directly inside list_item.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"ordered_list","children":[{"type":"list_item","children":[{"type":"list_item","children":[]}]}]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/children/0/children/0/type",
+    )
+
+    // Inline node directly at root blocks and directly inside list_item.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"text","text":"oops"}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/type",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"text","text":"oops"}]}]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/children/0/children/0/type",
+    )
+
+    // Block node inside paragraph or heading.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"paragraph","children":[]}]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/children/0/type",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","level":2,"children":[{"type":"bullet_list","children":[]}]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/children/0/type",
+    )
+
+    // Heading level bounds and type checks.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","level":0,"children":[]}]}}"#),
+        "out_of_range",
+        "/body/blocks/0/level",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","level":7,"children":[]}]}}"#),
+        "out_of_range",
+        "/body/blocks/0/level",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","level":2.5,"children":[]}]}}"#),
+        "invalid_type",
+        "/body/blocks/0/level",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","children":[]}]}}"#),
+        "missing_required",
+        "/body/blocks/0/level",
+    )
+
+    // Nested link inside link.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"link","href":"https://example.org","children":[{"type":"text","text":"inner"}]}]}]}]}}"#),
+        "nested_link",
+        "/body/blocks/0/children/0/children/0/type",
+    )
+
+    // Empty link children and empty link text.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[]}]}]}}"#),
+        "empty_link_children",
+        "/body/blocks/0/children/0/children",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"text","text":""}]}]}]}}"#),
+        "empty_link_children",
+        "/body/blocks/0/children/0/children",
+    )
+
+    // Marks: unknown, duplicate, unsorted.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"x","marks":["underline"]}]}]}}"#),
+        "unknown_mark",
+        "/body/blocks/0/children/0/marks/0",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"x","marks":["strong","strong"]}]}]}}"#),
+        "duplicate_mark",
+        "/body/blocks/0/children/0/marks/1",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"x","marks":["strong","emphasis"]}]}]}}"#),
+        "unsorted_marks",
+        "/body/blocks/0/children/0/marks/1",
+    )
+
+    // Unknown properties on root doc and every node kind (including RFC 6901 escaping).
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[],"a/b~c":1}}"#),
+        "unknown_property",
+        "/body/a~1b~0c",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[],"html":"<b>x</b>"}]}}"#),
+        "unknown_property",
+        "/body/blocks/0/html",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","level":2,"children":[],"align":"center"}]}}"#),
+        "unknown_property",
+        "/body/blocks/0/align",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"ok","style":"color:red"}]}]}}"#),
+        "unknown_property",
+        "/body/blocks/0/children/0/style",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","target":"_blank","children":[{"type":"text","text":"ok"}]}]}]}}"#),
+        "unknown_property",
+        "/body/blocks/0/children/0/target",
+    )
+
+    // Duplicate property on node.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[],"children":[]}]}}"#),
+        "duplicate_property",
+        "/body/blocks/0/children",
+    )
+
+    // Unknown non-HTML node type.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"callout","children":[]}]}}"#),
+        "unknown_node_type",
+        "/body/blocks/0/type",
+    )
+}
+
+test "rich_text validation reports exact JSON Pointer paths for disabled features" {
+    let restricted = rt_single_field_schema(RichTextConstraints {
+        blocks: ["paragraph", "bullet_list"],
+        marks: ["emphasis"],
+        links: false,
+        max_depth: 5,
+        max_chars: 1000,
+    })
+
+    // Disabled heading block.
+    rt_assert_validation_err(
+        try restricted.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"heading","level":2,"children":[{"type":"text","text":"No"}]}]}}"#),
+        "feature_disabled",
+        "/body/blocks/0/type",
+    )
+
+    // Disabled ordered_list nested inside an enabled bullet_list.
+    rt_assert_validation_err(
+        try restricted.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"ordered_list","children":[]}]}]}]}}"#),
+        "feature_disabled",
+        "/body/blocks/0/children/0/children/0/type",
+    )
+
+    // Disabled mark (`strong`).
+    rt_assert_validation_err(
+        try restricted.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"bold","marks":["strong"]}]}]}}"#),
+        "feature_disabled",
+        "/body/blocks/0/children/0/marks/0",
+    )
+
+    // Disabled link.
+    rt_assert_validation_err(
+        try restricted.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"text","text":"click"}]}]}]}}"#),
+        "feature_disabled",
+        "/body/blocks/0/children/0/type",
+    )
+
+    // Enabled features still pass (including list_item inside enabled bullet_list even when list_item wasn't listed).
+    restricted.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"allowed","marks":["emphasis"]}]}]}]}]}}"#)?
+}
+
+test "rich_text strictly validates external link hrefs and rejects unsafe schemes, disguises, and control chars" {
+    let schema = rt_single_field_schema(RichTextConstraints.standard())
+
+    // Valid external URLs.
+    let valid_hrefs: Vec<str> = [
+        "https://example.com",
+        "http://example.com",
+        "https://sub.example.org:8443/a/b?c=1&d=hello%20world#frag",
+        "http://127.0.0.1:8080/health",
+        "https://[2001:db8::1]/ipv6",
+        "http://[::1]:8080/local",
+    ]
+    for href in valid_hrefs {
+        assert valid_rich_text_href(href)
+        let doc = "{\"body\":{\"version\":1,\"blocks\":[{\"type\":\"paragraph\",\"children\":[{\"type\":\"link\",\"href\":\"${href}\",\"children\":[{\"type\":\"text\",\"text\":\"ok\"}]}]}]}}"
+        schema.validate_json(doc)?
+    }
+
+    // Disallowed schemes, case/percent disguises, relative/protocol-relative, empty host, userinfo, whitespace/controls.
+    let bad_hrefs: Vec<str> = [
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "jAvAsCrIpT:alert(1)",
+        "java%73cript:alert(1)",
+        "%6a%61%76%61%73%63%72%69%70%74:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "DATA:text/plain,hi",
+        "vbscript:msgbox(1)",
+        "VbScript:msgbox(1)",
+        "file:///etc/passwd",
+        "FILE:///etc/passwd",
+        "ftp://example.com/a",
+        "mailto:editor@example.com",
+        "HTTP://example.com",
+        "HTTPS://example.com",
+        "Http://example.com",
+        "http%3a//example.com",
+        "https%3A//example.com",
+        "//example.com/protocol-relative",
+        "/relative/path",
+        "./relative",
+        "../parent",
+        "example.com/no-scheme",
+        "?query-only",
+        "#fragment-only",
+        "http://",
+        "https://",
+        "https:///empty-host",
+        "https://?empty-host",
+        "https://user:pass@example.com",
+        " https://example.com",
+        "https://example.com ",
+        "https://example.com/a b",
+        "https://example.com/a\tb",
+        "https://example.com/a\nb",
+        "https://example.com/a\rb",
+        "https://example.com/a\u{0007}b",
+        "https://example.com/a\u{0085}b",
+        "https://example.com/a\u{00a0}b",
+        "https://example.com/a\u{200b}b",
+        "https://example.com\\evil",
+        "https://example.com/<script>",
+        "https://example.com/%0d%0a",
+        "https://example.com/%00",
+        "https://example.com/%zz",
+        "https://example.com/%2",
+        "https://example.com:0",
+        "https://example.com:70000",
+        "https://-bad.example.com",
+        "https://bad-.example.com",
+    ]
+    for href in bad_hrefs {
+        assert !valid_rich_text_href(href)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("body")
+        w.begin_object()
+        w.field_i64("version", 1)
+        w.key("blocks")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "paragraph")
+        w.key("children")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "link")
+        w.field_str("href", href)
+        w.key("children")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", "click")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        rt_assert_validation_err(
+            try schema.validate_json(w.finish()),
+            "invalid_href",
+            "/body/blocks/0/children/0/href",
+        )
+    }
+}
+
+test "rich_text rejects raw HTML and markup node types at exact JSON Pointer paths while preserving literal text" {
+    let schema = rt_single_field_schema(RichTextConstraints.standard())
+
+    // Raw markup node types at block level.
+    for raw_type in ["html", "raw_html", "HTML", "RawHtml", "script", "iframe", "svg", "markdown", "div", "<script>"] {
+        let doc = "{\"body\":{\"version\":1,\"blocks\":[{\"type\":\"${raw_type}\",\"content\":\"<b>bad</b>\"}]}}"
+        rt_assert_validation_err(try schema.validate_json(doc), "raw_markup_not_allowed", "/body/blocks/0/type")
+    }
+
+    // Raw markup node types at inline level and inside a link.
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"raw_html","html":"<span>bad</span>"}]}]}}"#),
+        "raw_markup_not_allowed",
+        "/body/blocks/0/children/0/type",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"script","text":"alert(1)"}]}]}]}}"#),
+        "raw_markup_not_allowed",
+        "/body/blocks/0/children/0/children/0/type",
+    )
+
+    // Raw markup node inside a Composition Part's rich_text field reports nested Part JSON Pointer.
+    let part_payload = r#"{"title":"Test","body":{"version":1,"blocks":[]},"sections":[{"kind":"rich_block","value":{"content":{"version":1,"blocks":[{"type":"html","html":"<p>nope</p>"}]}}}]}"#
+    rt_assert_validation_err(
+        try rich_article_v1().validate_json(part_payload),
+        "raw_markup_not_allowed",
+        "/sections/0/value/content/blocks/0/type",
+    )
+
+    // Literal markup characters inside text nodes remain valid plain text.
+    let literal_doc = r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"<script>alert(1)</script> &amp; <img src=x onerror=alert(1)>"}]}]}}"#
+    schema.validate_json(literal_doc)?
+    let normalized = schema.normalize_json_with(literal_doc, mut PartIdGenerator.sequential("p_"))?
+    assert normalized.contains("<script>alert(1)</script> &amp; <img src=x onerror=alert(1)>")
+}
+
+test "rich_text enforces exact tree depth and Unicode scalar character limits with exact JSON Pointer paths" {
+    // Depth boundary: max_depth=3 permits bullet_list(1) -> list_item(2) -> paragraph(3),
+    // and rejects bullet_list(1) -> list_item(2) -> ordered_list(3) -> list_item(4).
+    let depth_schema = rt_single_field_schema(RichTextConstraints {
+        blocks: ["paragraph", "bullet_list", "ordered_list", "list_item"],
+        marks: ["emphasis", "strong"],
+        links: true,
+        max_depth: 3,
+        max_chars: 1000,
+    })
+    let depth3_ok = r#"{"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Depth 3 ok"}]}]}]}]}}"#
+    depth_schema.validate_json(depth3_ok)?
+
+    let depth4_bad = r#"{"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Outer"}]},{"type":"ordered_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Too deep"}]}]}]}]}]}]}}"#
+    rt_assert_validation_err(
+        try depth_schema.validate_json(depth4_bad),
+        "max_depth_exceeded",
+        "/body/blocks/0/children/0/children/1/children/0",
+    )
+
+    // Character limit boundary: counts Unicode scalar values across all text nodes (including inside links).
+    let char_schema = rt_single_field_schema(RichTextConstraints {
+        blocks: ["paragraph"],
+        marks: ["emphasis", "strong"],
+        links: true,
+        max_depth: 1,
+        max_chars: 10,
+    })
+    // "雪😀1234" = 6 scalars, "5678" inside link = 4 scalars -> total 10 (exact boundary allowed).
+    let exact_10 = r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"雪😀1234"}]},{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"text","text":"5678"}]}]}]}}"#
+    char_schema.validate_json(exact_10)?
+
+    // Adding one more scalar crosses max_chars=10 inside the link's text node.
+    let over_11_in_link = r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"雪😀1234"}]},{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"text","text":"56789"}]}]}]}}"#
+    rt_assert_validation_err(
+        try char_schema.validate_json(over_11_in_link),
+        "max_chars_exceeded",
+        "/body/blocks/1/children/0/children/0/text",
+    )
+
+    // Crossing max_chars in a second paragraph text node reports its exact /text pointer.
+    let over_11_in_para = r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"123456"}]},{"type":"paragraph","children":[{"type":"text","text":"78901"}]}]}}"#
+    rt_assert_validation_err(
+        try char_schema.validate_json(over_11_in_para),
+        "max_chars_exceeded",
+        "/body/blocks/1/children/0/text",
+    )
+}
+
+test "rich_text covers all heading levels, nested records, valid defaults, empty marks, href length bound, and null/missing fields" {
+    // All heading levels 1..=6 succeed; empty marks array succeeds; standalone validate_rich_text_json works.
+    let all_headings = r#"{"version":1,"blocks":[{"type":"heading","level":1,"children":[{"type":"text","text":"H1","marks":[]}]},{"type":"heading","level":2,"children":[{"type":"text","text":"H2"}]},{"type":"heading","level":3,"children":[{"type":"text","text":"H3"}]},{"type":"heading","level":4,"children":[{"type":"text","text":"H4"}]},{"type":"heading","level":5,"children":[{"type":"text","text":"H5"}]},{"type":"heading","level":6,"children":[{"type":"text","text":"H6"}]}]}"#
+    validate_rich_text_json(RichTextConstraints.standard(), all_headings)?
+    assert rich_text_json_to_plain_text(all_headings)? == "H1\nH2\nH3\nH4\nH5\nH6"
+
+    // Valid default rich_text value round-trips through Schema.to_json / Schema.from_json.
+    let empty_doc = std.json.Value.parse(r#"{"version":1,"blocks":[]}"#)?
+    let with_default = Schema {
+        type_key: "note_rt",
+        version: 1,
+        label: "Note RT",
+        fields: [
+            Field {
+                key: "meta",
+                label: "Meta",
+                required: true,
+                kind: .Record([
+                    Field {
+                        key: "notes",
+                        label: "Notes",
+                        required: false,
+                        default: .Some(empty_doc),
+                        kind: .RichText(RichTextConstraints {
+                            blocks: ["paragraph"],
+                            marks: ["emphasis", "strong"],
+                            links: true,
+                            max_depth: 1,
+                            max_chars: 200,
+                        }),
+                    },
+                ]),
+            },
+        ],
+    }
+    with_default.validate_definition()?
+    let with_default_json = with_default.to_json()
+    let reloaded_default = Schema.from_json(with_default_json)?
+    assert reloaded_default.to_json() == with_default_json
+    assert Schema.from_json(reloaded_default.to_json())? == reloaded_default
+
+    // Optional rich_text omitted is valid; null is rejected.
+    with_default.validate_json(r#"{"meta":{}}"#)?
+    rt_assert_validation_err(
+        try with_default.validate_json(r#"{"meta":{"notes":null}}"#),
+        "null_not_allowed",
+        "/meta/notes",
+    )
+
+    // Oversized href (> MAX_RICH_TEXT_HREF_BYTES) rejected.
+    let long_buf = std.bytes.Bytes.new()
+    long_buf.push_str("https://example.com/")
+    for _ in 0..MAX_RICH_TEXT_HREF_BYTES {
+        long_buf.push_byte(97)
+    }
+    let long_href = long_buf.to_str()?
+    assert !valid_rich_text_href(long_href)
+
+    // Missing/null/wrong-type text, marks, link href, link children, and block inside link.
+    let schema = rt_single_field_schema(RichTextConstraints.standard())
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text"}]}]}}"#),
+        "missing_required",
+        "/body/blocks/0/children/0/text",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"a","marks":null}]}]}}"#),
+        "null_not_allowed",
+        "/body/blocks/0/children/0/marks",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"a","marks":[123]}]}]}}"#),
+        "invalid_type",
+        "/body/blocks/0/children/0/marks/0",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","children":[{"type":"text","text":"x"}]}]}]}}"#),
+        "missing_required",
+        "/body/blocks/0/children/0/href",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com"}]}]}}"#),
+        "missing_required",
+        "/body/blocks/0/children/0/children",
+    )
+    rt_assert_validation_err(
+        try schema.validate_json(r#"{"body":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"link","href":"https://example.com","children":[{"type":"paragraph","children":[]}]}]}]}}"#),
+        "invalid_child_type",
+        "/body/blocks/0/children/0/children/0/type",
+    )
+}

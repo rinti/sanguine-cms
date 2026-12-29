@@ -47,6 +47,7 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 | `enum` | `values` | Non-empty list of unique, non-empty string values without ASCII control characters. |
 | `record` | `fields` | Ordered nested fields validated as a JSON object. Nesting depth is bounded by `MAX_NESTING_DEPTH = 8` (`MAX_RECORD_DEPTH = 8`; top-level Entry fields are depth `0`; each nested `record` or `composition` Part record increments depth by `1`). |
 | `composition` | `min_items`, `max_items`, `parts` (per-kind `kind`, `label`, `help`, `min_count`, `max_count`, `fields`) | Ordered JSON array of typed Part objects shaped strictly as `{"id":"<opaque-id>","kind":"<part-kind>","value":{...}}`. Part records may contain nested `composition` fields (groups and single-kind homogeneous lists) up to `MAX_NESTING_DEPTH = 8`, `MAX_PARTS_PER_REVISION = 500`, and `MAX_REVISION_JSON_BYTES = 1048576`. See [Ordered Compositions of typed Parts](composition.md) for the wire format, Part ID lifecycle, structural operations, and fixtures. |
+| `rich_text` | `blocks`, `marks`, `links`, `max_depth`, `max_chars` | Versioned structured JSON document (`{"version":1,"blocks":[...]}`) supporting `paragraph`, `heading` (`level` 1–6), `bullet_list`, `ordered_list`, `list_item`, inline `text` with sorted unique `marks` (`emphasis`, `strong`), and non-nested `link` nodes with strict `http://`/`https://` `href` validation. Zero HTML storage or generation; includes deterministic plain-text projection. See [Structured rich text](rich-text.md). |
 
 ### Registration rejections
 
@@ -58,6 +59,7 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 - Impossible bounds: negative `min_length`/`max_length`, `min_length > max_length`, `max_length == 0` with `slug`/`url` format, or integer `min > max` (`invalid_bounds`).
 - Empty `enum` value lists (`empty_enum`), duplicate enum values (`duplicate_enum_value`), or blank/control enum options (`invalid_enum_value`).
 - Empty `composition` `parts` lists (`empty_composition`), invalid Part `kind` keys (`invalid_part_kind`), duplicate Part `kind` keys (`duplicate_part_kind`), or impossible total/per-kind count bounds (`min_items > max_items`, `min_count > max_count`, `sum(min_count) > max_items`, or all-bounded `sum(max_count) < min_items`).
+- Empty `rich_text` `blocks` lists (`empty_rich_text_blocks`), unknown `rich_text` block/mark feature names (`invalid_rich_text_feature`), duplicate feature names (`duplicate_rich_text_feature`), or out-of-range `max_depth` (`1..=16`) / `max_chars` (`0..=500000`) bounds (`invalid_bounds`).
 - Nested `record` or `composition` Part field depth exceeding `MAX_RECORD_DEPTH` (`max_depth_exceeded`).
 - Any `default` value that fails its own field's kind or constraints, including `null` defaults, unknown Part kinds, bad Part IDs, or invalid nested records (`invalid_default`).
 
@@ -138,6 +140,18 @@ Paths follow RFC 6901 JSON Pointer syntax (`""` for the root document,
 | `not_a_composition` | Destination `ContainerPath` field is not a `composition` field |
 | `out_of_range_index` | Target 0-based index is outside `0..=len` for the destination container |
 | `cyclic_move` | `Move` targets the Part itself or one of its descendants |
+| `unsupported_version` | `rich_text` document `version` is not `1` |
+| `invalid_child_type` | `rich_text` node violates block/inline/list parent-child rules |
+| `unknown_node_type` | Unrecognized non-markup `rich_text` node `type` |
+| `raw_markup_not_allowed` | Raw HTML or markup node `type` in `rich_text` |
+| `feature_disabled` | `rich_text` block, mark, or `link` is disabled in the field's schema constraints |
+| `nested_link` | `rich_text` `link` nested inside another `link` |
+| `empty_link_children` | `rich_text` `link` has empty `children` or zero text characters |
+| `invalid_href` | `rich_text` `link.href` fails strict external `http://`/`https://` URL validation |
+| `unknown_mark` | `rich_text` `text` mark is not `"emphasis"` or `"strong"` |
+| `duplicate_mark` | Duplicate mark on a `rich_text` `text` node |
+| `unsorted_marks` | `rich_text` `text` marks are not in ascending lexicographical order |
+| `max_chars_exceeded` | `rich_text` total Unicode scalar character count exceeds `max_chars` |
 
 ## Persistence and migration 8
 
@@ -173,6 +187,12 @@ homogeneous single-kind list Part (`gallery` allowing only `image` Parts). See
 [Ordered Compositions of typed Parts](composition.md),
 [`src/examples/composition.blood`](../src/examples/composition.blood), and
 [`src/examples/nested_parts.blood`](../src/examples/nested_parts.blood).
+
+`sanguine.schema.rich_article_v1()` demonstrates `rich_text` fields both at the
+top level (`intro` and `body` with distinct per-field feature bounds) and
+inside a Composition Part (`sections` -> `rich_block` -> `content`). See
+[Structured rich text](rich-text.md) and
+[`src/examples/rich_text.blood`](../src/examples/rich_text.blood).
 
 ## Verification
 

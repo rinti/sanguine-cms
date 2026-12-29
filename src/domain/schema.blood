@@ -30,6 +30,24 @@ pub const MAX_PART_ID_LEN: u64 = 64
 /// Maximum retry attempts when drawing a fresh non-colliding Part ID.
 priv const MAX_PART_ID_ATTEMPTS: u64 = 1024
 
+/// Supported structured `rich_text` document format version.
+pub const RICH_TEXT_VERSION: i64 = 1
+
+/// Default maximum block nesting depth for a `rich_text` field.
+pub const DEFAULT_RICH_TEXT_MAX_DEPTH: i64 = 8
+
+/// Hard upper bound on configurable `rich_text` block nesting depth (`max_depth`).
+pub const MAX_RICH_TEXT_DEPTH: i64 = 16
+
+/// Default maximum total Unicode scalar character count across all `text` nodes in a `rich_text` field.
+pub const DEFAULT_RICH_TEXT_MAX_CHARS: i64 = 50000
+
+/// Hard upper bound on configurable `rich_text` character limit (`max_chars`).
+pub const MAX_RICH_TEXT_CHARS: i64 = 500000
+
+/// Maximum UTF-8 byte length of a single external link `href` inside a `rich_text` field.
+pub const MAX_RICH_TEXT_HREF_BYTES: u64 = 2048
+
 @derive(Copy, Eq, Show)
 pub enum TextFormat {
     Plain,
@@ -73,6 +91,26 @@ pub struct CompositionConstraints {
 }
 
 @derive(Eq, Show)
+pub struct RichTextConstraints {
+    pub blocks: Vec<str>,
+    pub marks: Vec<str> = [],
+    pub links: bool = false,
+    pub max_depth: i64 = DEFAULT_RICH_TEXT_MAX_DEPTH,
+    pub max_chars: i64 = DEFAULT_RICH_TEXT_MAX_CHARS,
+}
+
+/// Full standard `rich_text` feature set (all v1 blocks, marks, links, default depth and char bounds).
+pub fn RichTextConstraints.standard() -> RichTextConstraints {
+    RichTextConstraints {
+        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
+        marks: ["emphasis", "strong"],
+        links: true,
+        max_depth: DEFAULT_RICH_TEXT_MAX_DEPTH,
+        max_chars: DEFAULT_RICH_TEXT_MAX_CHARS,
+    }
+}
+
+@derive(Eq, Show)
 pub enum FieldKind {
     Text(TextConstraints),
     Integer(IntegerConstraints),
@@ -80,6 +118,7 @@ pub enum FieldKind {
     Enum(EnumConstraints),
     Record(Vec<Field>),
     Composition(CompositionConstraints),
+    RichText(RichTextConstraints),
 }
 
 @derive(Eq, Show)
@@ -132,6 +171,9 @@ pub enum RegisterError {
     EmptyComposition { path: str },
     InvalidPartKind { path: str, kind: str },
     DuplicatePartKind { path: str, kind: str },
+    EmptyRichTextBlocks { path: str },
+    InvalidRichTextFeature { path: str, feature: str },
+    DuplicateRichTextFeature { path: str, feature: str },
     MaxDepthExceeded { path: str, limit: u64 },
     InvalidDefault { path: str, error: ValidationIssue },
 }
@@ -152,6 +194,9 @@ pub fn RegisterError.code(err: RegisterError) -> str {
         .EmptyComposition { .. } => "empty_composition",
         .InvalidPartKind { .. } => "invalid_part_kind",
         .DuplicatePartKind { .. } => "duplicate_part_kind",
+        .EmptyRichTextBlocks { .. } => "empty_rich_text_blocks",
+        .InvalidRichTextFeature { .. } => "invalid_rich_text_feature",
+        .DuplicateRichTextFeature { .. } => "duplicate_rich_text_feature",
         .MaxDepthExceeded { .. } => "max_depth_exceeded",
         .InvalidDefault { .. } => "invalid_default",
     }
@@ -164,6 +209,8 @@ pub fn RegisterError.path(err: RegisterError) -> str {
         .DuplicateFieldKey { path } | .InvalidBounds { path, .. } | .EmptyEnum { path } |
         .DuplicateEnumValue { path, .. } | .InvalidEnumValue { path, .. } |
         .EmptyComposition { path } | .InvalidPartKind { path, .. } | .DuplicatePartKind { path, .. } |
+        .EmptyRichTextBlocks { path } | .InvalidRichTextFeature { path, .. } |
+        .DuplicateRichTextFeature { path, .. } |
         .MaxDepthExceeded { path, .. } | .InvalidDefault { path, .. } => path.clone(),
     }
 }
@@ -403,6 +450,7 @@ priv fn kind_name(kind: FieldKind) -> str {
         .Enum(_) => "enum",
         .Record(_) => "record",
         .Composition(_) => "composition",
+        .RichText(_) => "rich_text",
     }
 }
 
@@ -911,6 +959,9 @@ priv fn validate_field_value(field: Field, value: std.json.Value, path: str, dep
         .Composition(constraints) => {
             validate_composition_value(constraints, value, path, depth, require_part_ids, mut seen_ids, mut part_count, mut issues)
         },
+        .RichText(constraints) => {
+            validate_rich_text_value(constraints, value, path, mut issues)
+        },
     }
 }
 
@@ -1069,6 +1120,9 @@ priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fail
                         }
                     }
                 }
+            },
+            .RichText(c) => {
+                validate_rich_text_constraints(c, path)?
             },
         }
         if field.default is .Some(default_val) {
@@ -1473,6 +1527,19 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
             for part in c.parts { write_part_kind(mut w, part) }
             w.end_array()
         },
+        .RichText(c) => {
+            w.key("blocks")
+            w.begin_array()
+            for b in c.blocks { w.str(b) }
+            w.end_array()
+            w.field_bool("links", c.links)
+            w.key("marks")
+            w.begin_array()
+            for m in c.marks { w.str(m) }
+            w.end_array()
+            w.field_i64("max_chars", c.max_chars)
+            w.field_i64("max_depth", c.max_depth)
+        },
     }
     w.end_object()
     if field.default is .Some(val) {
@@ -1709,6 +1776,47 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
             })
         }
         .Composition(CompositionConstraints { min_items, max_items, parts })
+    } else if kind_str == "rich_text" {
+        reject_extra_keys(c_obj, ["blocks", "links", "marks", "max_chars", "max_depth"], c_path)?
+        let b_path = pointer_push(c_path, "blocks")
+        let .Some(b_val) = c_obj.lookup("blocks") else {
+            fail single_error("missing_required", b_path, "required rich_text blocks array is missing")
+        }
+        let .List { items: b_items } = b_val else {
+            fail single_error("invalid_type", b_path, "expected array of strings")
+        }
+        let blocks: Vec<str> = []
+        for i in 0..b_items.len() {
+            let .Str { value: s } = b_items.get(i) else {
+                fail single_error("invalid_type", pointer_push(b_path, std.text.show(i)), "expected string")
+            }
+            blocks.push(s.clone())
+        }
+        let marks: Vec<str> = []
+        if c_obj.lookup("marks") is .Some(m_val) {
+            let m_path = pointer_push(c_path, "marks")
+            let .List { items: m_items } = m_val else {
+                fail single_error("invalid_type", m_path, "expected array of strings")
+            }
+            for i in 0..m_items.len() {
+                let .Str { value: s } = m_items.get(i) else {
+                    fail single_error("invalid_type", pointer_push(m_path, std.text.show(i)), "expected string")
+                }
+                marks.push(s.clone())
+            }
+        }
+        let links = match c_obj.lookup("links") {
+            .None => false,
+            .Some(v) => {
+                let .Bool { value: b } = v else {
+                    fail single_error("invalid_type", pointer_push(c_path, "links"), "expected boolean")
+                }
+                b
+            },
+        }
+        let max_depth = opt_i64(c_obj, "max_depth", c_path)? ?? DEFAULT_RICH_TEXT_MAX_DEPTH
+        let max_chars = opt_i64(c_obj, "max_chars", c_path)? ?? DEFAULT_RICH_TEXT_MAX_CHARS
+        .RichText(RichTextConstraints { blocks, marks, links, max_depth, max_chars })
     } else {
         fail single_error("invalid_enum_value", pointer_push(path, "kind"), "unknown field kind")
     }
@@ -2261,6 +2369,93 @@ pub fn layout_page_v1() -> Schema {
                     min_items: .Some(0),
                     max_items: .Some(50),
                     parts: [heading_part, paragraph_part, columns_part, section_part, gallery_part],
+                }),
+            },
+        ],
+    }
+}
+
+/// Sample `rich_article` schema definition (v1) demonstrating `rich_text` fields at both the
+/// top level and inside Composition Parts with distinct per-field feature configurations.
+pub fn rich_article_v1() -> Schema {
+    Schema {
+        type_key: "rich_article",
+        version: 1,
+        label: "Rich Article",
+        help: "Editorial article with structured rich text fields and rich text Composition Parts.",
+        fields: [
+            Field {
+                key: "title",
+                label: "Title",
+                help: "Article headline.",
+                required: true,
+                kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
+            },
+            Field {
+                key: "intro",
+                label: "Intro",
+                help: "Optional short lead paragraph with inline marks and links.",
+                required: false,
+                kind: .RichText(RichTextConstraints {
+                    blocks: ["paragraph"],
+                    marks: ["emphasis", "strong"],
+                    links: true,
+                    max_depth: 1,
+                    max_chars: 1000,
+                }),
+            },
+            Field {
+                key: "body",
+                label: "Body",
+                help: "Main structured rich text body.",
+                required: true,
+                kind: .RichText(RichTextConstraints.standard()),
+            },
+            Field {
+                key: "sections",
+                label: "Sections",
+                help: "Optional ordered Composition containing rich text Parts.",
+                required: false,
+                kind: .Composition(CompositionConstraints {
+                    min_items: .Some(0),
+                    max_items: .Some(20),
+                    parts: [
+                        PartKind {
+                            kind: "rich_block",
+                            label: "Rich Block",
+                            help: "Structured rich text content block inside a Composition.",
+                            fields: [
+                                Field {
+                                    key: "heading",
+                                    label: "Section Heading",
+                                    help: "Optional plain-text section label.",
+                                    required: false,
+                                    kind: .Text(TextConstraints { max_length: .Some(160), format: .Plain }),
+                                },
+                                Field {
+                                    key: "content",
+                                    label: "Content",
+                                    help: "Structured rich text content for this Part.",
+                                    required: true,
+                                    kind: .RichText(RichTextConstraints.standard()),
+                                },
+                            ],
+                        },
+                        PartKind {
+                            kind: "note",
+                            label: "Note",
+                            help: "Short plain text note.",
+                            fields: [
+                                Field {
+                                    key: "text",
+                                    label: "Text",
+                                    help: "Note text.",
+                                    required: true,
+                                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(500), format: .Plain }),
+                                },
+                            ],
+                        },
+                    ],
                 }),
             },
         ],

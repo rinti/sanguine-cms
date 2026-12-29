@@ -1,0 +1,1077 @@
+namespace sanguine.schema
+
+@derive(Copy, Eq, Show)
+priv enum BlockContext {
+    Blocks,
+    ListChildren,
+}
+
+/// Known `rich_text` block feature names accepted at schema registration.
+pub fn is_known_rich_text_block(name: str) -> bool {
+    name == "paragraph" || name == "heading" || name == "bullet_list" ||
+        name == "ordered_list" || name == "list_item"
+}
+
+/// Known `rich_text` inline mark feature names accepted at schema registration.
+pub fn is_known_rich_text_mark(name: str) -> bool {
+    name == "emphasis" || name == "strong"
+}
+
+priv fn validate_rich_text_constraints(c: RichTextConstraints, path: str) fails { RegisterError } {
+    if c.blocks.is_empty() {
+        fail .EmptyRichTextBlocks { path: path.clone() }
+    }
+    let seen_blocks: Set<str> = Set.new()
+    for b in c.blocks {
+        if !is_known_rich_text_block(b) {
+            fail .InvalidRichTextFeature { path: pointer_push(path, "blocks"), feature: b.clone() }
+        }
+        if !seen_blocks.insert(b.clone()) {
+            fail .DuplicateRichTextFeature { path: pointer_push(path, "blocks"), feature: b.clone() }
+        }
+    }
+    let seen_marks: Set<str> = Set.new()
+    for m in c.marks {
+        if !is_known_rich_text_mark(m) {
+            fail .InvalidRichTextFeature { path: pointer_push(path, "marks"), feature: m.clone() }
+        }
+        if !seen_marks.insert(m.clone()) {
+            fail .DuplicateRichTextFeature { path: pointer_push(path, "marks"), feature: m.clone() }
+        }
+    }
+    if c.max_depth < 1 || c.max_depth > MAX_RICH_TEXT_DEPTH {
+        fail .InvalidBounds {
+            path: pointer_push(path, "max_depth"),
+            reason: "max_depth must be between 1 and MAX_RICH_TEXT_DEPTH",
+        }
+    }
+    if c.max_chars < 0 || c.max_chars > MAX_RICH_TEXT_CHARS {
+        fail .InvalidBounds {
+            path: pointer_push(path, "max_chars"),
+            reason: "max_chars must be between 0 and MAX_RICH_TEXT_CHARS",
+        }
+    }
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 97 && b <= 102 { return .Some(b - 97 + 10) }
+    if b >= 65 && b <= 70 { return .Some(b - 65 + 10) }
+    .None
+}
+
+priv fn is_disallowed_href_scalar(c: u32) -> bool {
+    if c <= 32 || c == 127 { return true }
+    if c >= 128 && c <= 159 { return true } // C1 control characters
+    if c == 160 || c == 5760 { return true } // NBSP, Ogham space
+    if c >= 8192 && c <= 8207 { return true } // U+2000..U+200F spaces & bidi marks
+    if c >= 8232 && c <= 8239 { return true } // U+2028..U+202F line/para sep, bidi overrides, NNBSP
+    if c == 8287 { return true } // U+205F medium mathematical space
+    if c >= 8288 && c <= 8303 { return true } // U+2060..U+206F invisible format / bidi isolates
+    if c == 12288 || c == 65279 { return true } // U+3000 ideographic space, U+FEFF BOM
+    if c >= 65520 && c <= 65535 { return true } // U+FFF0..U+FFFF specials
+    false
+}
+
+/// Strict regex-free external link `href` validator for `rich_text` link nodes:
+/// - Requires exact lowercase `http://` or `https://` scheme prefix (rejects `javascript:`,
+///   `data:`, `vbscript:`, `file:`, uppercase/mixed-case schemes, percent-encoded schemes,
+///   relative URLs, and protocol-relative URLs).
+/// - Requires a non-empty valid hostname or bracketed IPv6 host with optional port `1..=65535`
+///   and forbids userinfo (`@`), backslashes, angle brackets, quotes, backticks, ASCII/C1/Unicode
+///   whitespace and control characters, malformed percent-escapes, and percent-encoded control
+///   characters (`%00`..`%1F`, `%7F`).
+pub fn valid_rich_text_href(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_RICH_TEXT_HREF_BYTES { return false }
+    let prefix_len: u64 = if s.starts_with("https://") {
+        8
+    } else if s.starts_with("http://") {
+        7
+    } else {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == 92 || b == 60 || b == 62 || b == 34 || b == 96 {
+            return false
+        }
+    }
+    for c in s.chars() {
+        if is_disallowed_href_scalar(c) { return false }
+    }
+    let auth_end: u64 = s.len()
+    for i in prefix_len..s.len() {
+        let b = s.byte(i)
+        if b == 47 || b == 63 || b == 35 { // '/', '?', '#'
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= prefix_len { return false }
+    let auth = s[prefix_len..auth_end]
+    if auth.contains("@") || auth.contains("%") { return false }
+    let host_ok = if auth.byte(0) == 91 { // '['
+        let close = auth.find("]") ?? return false
+        if close <= 1 { return false }
+        if !valid_ipv6_host(auth[1..close]) { return false }
+        let after = close + 1
+        if after == auth.len() {
+            true
+        } else if auth.byte(after) != 58 {
+            false
+        } else {
+            valid_port(auth[after + 1..auth.len()])
+        }
+    } else {
+        match (try auth.find(":")) {
+            .Err(_) => valid_hostname(auth),
+            .Ok(colon) => {
+                let rest = auth[colon + 1..auth.len()]
+                if rest.contains(":") {
+                    false
+                } else {
+                    valid_hostname(auth[0..colon]) && valid_port(rest)
+                }
+            },
+        }
+    }
+    if !host_ok { return false }
+    // Validate percent-encoding in path/query/fragment: require 2 hex digits and reject encoded controls.
+    let i = auth_end
+    while i < s.len() {
+        if s.byte(i) == 37 { // '%'
+            if i + 2 >= s.len() { return false }
+            let .Some(hi) = hex_val(s.byte(i + 1)) else { return false }
+            let .Some(lo) = hex_val(s.byte(i + 2)) else { return false }
+            let decoded: u8 = hi * 16 + lo
+            if decoded < 32 || decoded == 127 { return false }
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn is_raw_markup_node_type(node_type: str) -> bool {
+    if node_type.contains("<") || node_type.contains(">") { return true }
+    let lower = ascii_lowercase(node_type)
+    lower == "html" || lower == "raw_html" || lower == "rawhtml" || lower == "raw" ||
+        lower == "markup" || lower == "raw_markup" || lower == "rawmarkup" ||
+        lower == "script" || lower == "iframe" || lower == "style" || lower == "svg" ||
+        lower == "xml" || lower == "markdown" || lower == "md" || lower == "mdx" ||
+        lower == "embed" || lower == "object" || lower == "applet" || lower == "form" ||
+        lower == "input" || lower == "textarea" || lower == "button" || lower == "div" ||
+        lower == "span" || lower == "a" || lower == "p" || lower == "br" || lower == "hr" ||
+        lower == "img" || lower == "video" || lower == "audio" || lower == "table" ||
+        lower == "template" || lower == "noscript" || lower == "dangerously_set_inner_html"
+}
+
+priv fn index_object(keys: buf<str>, values: buf<std.json.Value>, allowed: Vec<str>,
+    mut present: Map<str, u64>, mut duplicates: Vec<str>, mut unknowns: Vec<str>) {
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if present.contains(k) {
+            if !duplicates.contains(k) { duplicates.push(k.clone()) }
+        } else {
+            present.insert(k.clone(), i)
+            if !allowed.contains(k) {
+                unknowns.push(k.clone())
+            }
+        }
+    }
+}
+
+priv fn push_dups_and_unknowns(base_path: str, mut duplicates: Vec<str>, mut unknowns: Vec<str>,
+    mut issues: Vec<ValidationIssue>) {
+    duplicates.sort()
+    for dup in duplicates {
+        issues.push(ValidationIssue {
+            code: "duplicate_property",
+            path: pointer_push(base_path, dup),
+            message: "duplicate property in rich_text JSON object",
+        })
+    }
+    unknowns.sort()
+    for extra in unknowns {
+        issues.push(ValidationIssue {
+            code: "unknown_property",
+            path: pointer_push(base_path, extra),
+            message: "unknown property on rich_text node",
+        })
+    }
+}
+
+priv fn validate_rich_text_inline(constraints: RichTextConstraints, node: std.json.Value, node_path: str,
+    in_link: bool, mut total_chars: i64, mut char_limit_reported: bool, mut link_chars: i64,
+    mut issues: Vec<ValidationIssue>) {
+    if node is .Null {
+        issues.push(ValidationIssue {
+            code: "null_not_allowed",
+            path: node_path.clone(),
+            message: "null inline node is not allowed",
+        })
+        return
+    }
+    let .Object { keys, values } = node else {
+        issues.push(ValidationIssue {
+            code: "invalid_type",
+            path: node_path.clone(),
+            message: "expected inline node JSON object",
+        })
+        return
+    }
+    let present: Map<str, u64> = Map.new()
+    let duplicates: Vec<str> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if present.contains(k) {
+            if !duplicates.contains(k) { duplicates.push(k.clone()) }
+        } else {
+            present.insert(k.clone(), i)
+        }
+    }
+    let type_path = pointer_push(node_path, "type")
+    let node_type: str = match present.lookup("type") {
+        .None => {
+            issues.push(ValidationIssue {
+                code: "missing_required",
+                path: type_path,
+                message: "required node type is missing",
+            })
+            let no_unknowns: Vec<str> = []
+            push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+            return
+        },
+        .Some(idx) => {
+            let tv = values.get(idx)
+            if tv is .Null {
+                issues.push(ValidationIssue {
+                    code: "null_not_allowed",
+                    path: type_path,
+                    message: "null value is not allowed",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            let .Str { value: s } = tv else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: type_path,
+                    message: "expected string node type",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            s.clone()
+        },
+    }
+
+    if is_raw_markup_node_type(node_type) {
+        issues.push(ValidationIssue {
+            code: "raw_markup_not_allowed",
+            path: type_path,
+            message: "raw HTML or markup node types are not allowed",
+        })
+        let no_unknowns: Vec<str> = []
+        push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+        return
+    }
+    if is_known_rich_text_block(node_type) {
+        issues.push(ValidationIssue {
+            code: "invalid_child_type",
+            path: type_path,
+            message: "block node is not allowed inside inline children",
+        })
+        let no_unknowns: Vec<str> = []
+        push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+        return
+    }
+
+    if node_type == "text" {
+        let allowed: Vec<str> = ["type", "text", "marks"]
+        let unknowns: Vec<str> = []
+        for k in present.keys_view() {
+            if !allowed.contains(k) { unknowns.push(k.clone()) }
+        }
+        let text_path = pointer_push(node_path, "text")
+        match present.lookup("text") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: text_path,
+                    message: "required text property is missing",
+                })
+            },
+            .Some(idx) => {
+                let tv = values.get(idx)
+                if tv is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: text_path,
+                        message: "null value is not allowed",
+                    })
+                } else if tv is .Str { value: s } {
+                    let chars = scalar_len(s)
+                    link_chars += chars
+                    if !char_limit_reported && total_chars + chars > constraints.max_chars {
+                        char_limit_reported = true
+                        issues.push(ValidationIssue {
+                            code: "max_chars_exceeded",
+                            path: text_path,
+                            message: "rich_text exceeds maximum character limit",
+                        })
+                    }
+                    total_chars += chars
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: text_path,
+                        message: "expected string text",
+                    })
+                }
+            },
+        }
+        if present.lookup("marks") is .Some(idx) {
+            let marks_path = pointer_push(node_path, "marks")
+            let mv = values.get(idx)
+            if mv is .Null {
+                issues.push(ValidationIssue {
+                    code: "null_not_allowed",
+                    path: marks_path,
+                    message: "null value is not allowed",
+                })
+            } else if mv is .List { items } {
+                let seen_marks: Set<str> = Set.new()
+                let prev_mark: Option<str> = .None
+                for mi in 0..items.len() {
+                    let m_path = pointer_push(marks_path, std.text.show(mi))
+                    let m_val = items.get(mi)
+                    if m_val is .Null {
+                        issues.push(ValidationIssue {
+                            code: "null_not_allowed",
+                            path: m_path,
+                            message: "null mark is not allowed",
+                        })
+                    } else if m_val is .Str { value: m_str } {
+                        if !is_known_rich_text_mark(m_str) {
+                            issues.push(ValidationIssue {
+                                code: "unknown_mark",
+                                path: m_path,
+                                message: "unknown inline mark",
+                            })
+                        } else if !constraints.marks.contains(m_str) {
+                            issues.push(ValidationIssue {
+                                code: "feature_disabled",
+                                path: m_path,
+                                message: "inline mark is not enabled for this field",
+                            })
+                        } else if !seen_marks.insert(m_str.clone()) {
+                            issues.push(ValidationIssue {
+                                code: "duplicate_mark",
+                                path: m_path,
+                                message: "duplicate inline mark on text node",
+                            })
+                        } else {
+                            if prev_mark is .Some(pm) {
+                                if m_str < pm {
+                                    issues.push(ValidationIssue {
+                                        code: "unsorted_marks",
+                                        path: m_path,
+                                        message: "inline marks must be sorted in ascending lexicographical order",
+                                    })
+                                }
+                            }
+                            prev_mark = .Some(m_str.clone())
+                        }
+                    } else {
+                        issues.push(ValidationIssue {
+                            code: "invalid_type",
+                            path: m_path,
+                            message: "expected string mark name",
+                        })
+                    }
+                }
+            } else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: marks_path,
+                    message: "expected array of marks",
+                })
+            }
+        }
+        push_dups_and_unknowns(node_path, mut duplicates, mut unknowns, mut issues)
+        return
+    }
+
+    if node_type == "link" {
+        if in_link {
+            issues.push(ValidationIssue {
+                code: "nested_link",
+                path: type_path,
+                message: "nested links are not allowed",
+            })
+            let no_unknowns: Vec<str> = []
+            push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+            return
+        }
+        if !constraints.links {
+            issues.push(ValidationIssue {
+                code: "feature_disabled",
+                path: type_path,
+                message: "links are not enabled for this field",
+            })
+        }
+        let allowed: Vec<str> = ["type", "href", "children"]
+        let unknowns: Vec<str> = []
+        for k in present.keys_view() {
+            if !allowed.contains(k) { unknowns.push(k.clone()) }
+        }
+        let href_path = pointer_push(node_path, "href")
+        match present.lookup("href") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: href_path,
+                    message: "required link href is missing",
+                })
+            },
+            .Some(idx) => {
+                let hv = values.get(idx)
+                if hv is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: href_path,
+                        message: "null value is not allowed",
+                    })
+                } else if hv is .Str { value: href } {
+                    if !valid_rich_text_href(href) {
+                        issues.push(ValidationIssue {
+                            code: "invalid_href",
+                            path: href_path,
+                            message: "link href must be an absolute http:// or https:// URL with a non-empty host",
+                        })
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: href_path,
+                        message: "expected string link href",
+                    })
+                }
+            },
+        }
+        let children_path = pointer_push(node_path, "children")
+        match present.lookup("children") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: children_path,
+                    message: "required link children array is missing",
+                })
+            },
+            .Some(idx) => {
+                let cv = values.get(idx)
+                if cv is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: children_path,
+                        message: "null value is not allowed",
+                    })
+                } else if cv is .List { items } {
+                    if items.len() == 0 {
+                        issues.push(ValidationIssue {
+                            code: "empty_link_children",
+                            path: children_path,
+                            message: "link must contain at least one non-empty text child",
+                        })
+                    } else {
+                        let before_issues = issues.len()
+                        let child_chars: i64 = 0
+                        for ci in 0..items.len() {
+                            validate_rich_text_inline(
+                                constraints,
+                                items.get(ci),
+                                pointer_push(children_path, std.text.show(ci)),
+                                true,
+                                mut total_chars,
+                                mut char_limit_reported,
+                                mut child_chars,
+                                mut issues,
+                            )
+                        }
+                        if child_chars == 0 && issues.len() == before_issues {
+                            issues.push(ValidationIssue {
+                                code: "empty_link_children",
+                                path: children_path,
+                                message: "link must contain non-empty text",
+                            })
+                        }
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: children_path,
+                        message: "expected array of inline text nodes",
+                    })
+                }
+            },
+        }
+        push_dups_and_unknowns(node_path, mut duplicates, mut unknowns, mut issues)
+        return
+    }
+
+    issues.push(ValidationIssue {
+        code: "unknown_node_type",
+        path: type_path,
+        message: "unknown inline node type",
+    })
+    let no_unknowns: Vec<str> = []
+    push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+}
+
+priv fn validate_rich_text_block(constraints: RichTextConstraints, node: std.json.Value, node_path: str,
+    context: BlockContext, depth: i64, mut total_chars: i64, mut char_limit_reported: bool,
+    mut issues: Vec<ValidationIssue>) {
+    if depth > constraints.max_depth {
+        issues.push(ValidationIssue {
+            code: "max_depth_exceeded",
+            path: node_path.clone(),
+            message: "rich_text nesting depth exceeds maximum limit",
+        })
+        return
+    }
+    if node is .Null {
+        issues.push(ValidationIssue {
+            code: "null_not_allowed",
+            path: node_path.clone(),
+            message: "null block node is not allowed",
+        })
+        return
+    }
+    let .Object { keys, values } = node else {
+        issues.push(ValidationIssue {
+            code: "invalid_type",
+            path: node_path.clone(),
+            message: "expected block node JSON object",
+        })
+        return
+    }
+    let present: Map<str, u64> = Map.new()
+    let duplicates: Vec<str> = []
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if present.contains(k) {
+            if !duplicates.contains(k) { duplicates.push(k.clone()) }
+        } else {
+            present.insert(k.clone(), i)
+        }
+    }
+    let type_path = pointer_push(node_path, "type")
+    let node_type: str = match present.lookup("type") {
+        .None => {
+            issues.push(ValidationIssue {
+                code: "missing_required",
+                path: type_path,
+                message: "required node type is missing",
+            })
+            let no_unknowns: Vec<str> = []
+            push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+            return
+        },
+        .Some(idx) => {
+            let tv = values.get(idx)
+            if tv is .Null {
+                issues.push(ValidationIssue {
+                    code: "null_not_allowed",
+                    path: type_path,
+                    message: "null value is not allowed",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            let .Str { value: s } = tv else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: type_path,
+                    message: "expected string node type",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            s.clone()
+        },
+    }
+
+    if is_raw_markup_node_type(node_type) {
+        issues.push(ValidationIssue {
+            code: "raw_markup_not_allowed",
+            path: type_path,
+            message: "raw HTML or markup node types are not allowed",
+        })
+        let no_unknowns: Vec<str> = []
+        push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+        return
+    }
+
+    match context {
+        .ListChildren => {
+            if node_type != "list_item" {
+                let code = if is_known_rich_text_block(node_type) || node_type == "text" || node_type == "link" {
+                    "invalid_child_type"
+                } else {
+                    "unknown_node_type"
+                }
+                issues.push(ValidationIssue {
+                    code,
+                    path: type_path,
+                    message: "only list_item nodes are allowed directly inside a list",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+        },
+        .Blocks => {
+            if node_type == "list_item" {
+                issues.push(ValidationIssue {
+                    code: "invalid_child_type",
+                    path: type_path,
+                    message: "list_item is only allowed inside bullet_list or ordered_list",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            if node_type == "text" || node_type == "link" {
+                issues.push(ValidationIssue {
+                    code: "invalid_child_type",
+                    path: type_path,
+                    message: "inline node is not allowed where a block node is expected",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            if !is_known_rich_text_block(node_type) {
+                issues.push(ValidationIssue {
+                    code: "unknown_node_type",
+                    path: type_path,
+                    message: "unknown block node type",
+                })
+                let no_unknowns: Vec<str> = []
+                push_dups_and_unknowns(node_path, mut duplicates, mut no_unknowns, mut issues)
+                return
+            }
+            if !constraints.blocks.contains(node_type) {
+                issues.push(ValidationIssue {
+                    code: "feature_disabled",
+                    path: type_path,
+                    message: "block node type is not enabled for this field",
+                })
+            }
+        },
+    }
+
+    let allowed: Vec<str> = if node_type == "heading" {
+        ["type", "level", "children"]
+    } else {
+        ["type", "children"]
+    }
+    let unknowns: Vec<str> = []
+    for k in present.keys_view() {
+        if !allowed.contains(k) { unknowns.push(k.clone()) }
+    }
+
+    if node_type == "heading" {
+        let level_path = pointer_push(node_path, "level")
+        match present.lookup("level") {
+            .None => {
+                issues.push(ValidationIssue {
+                    code: "missing_required",
+                    path: level_path,
+                    message: "required heading level is missing",
+                })
+            },
+            .Some(idx) => {
+                let lv = values.get(idx)
+                if lv is .Null {
+                    issues.push(ValidationIssue {
+                        code: "null_not_allowed",
+                        path: level_path,
+                        message: "null value is not allowed",
+                    })
+                } else if lv is .Number { value: num } {
+                    match lv.as_i64() {
+                        .Some(lvl) => {
+                            if lvl < 1 || lvl > 6 {
+                                issues.push(ValidationIssue {
+                                    code: "out_of_range",
+                                    path: level_path,
+                                    message: "heading level must be between 1 and 6",
+                                })
+                            }
+                        },
+                        .None => {
+                            if is_integer_syntax(num.text) {
+                                issues.push(ValidationIssue {
+                                    code: "out_of_range",
+                                    path: level_path,
+                                    message: "heading level must be between 1 and 6",
+                                })
+                            } else {
+                                issues.push(ValidationIssue {
+                                    code: "invalid_type",
+                                    path: level_path,
+                                    message: "expected integer heading level",
+                                })
+                            }
+                        },
+                    }
+                } else {
+                    issues.push(ValidationIssue {
+                        code: "invalid_type",
+                        path: level_path,
+                        message: "expected integer heading level",
+                    })
+                }
+            },
+        }
+    }
+
+    let children_path = pointer_push(node_path, "children")
+    match present.lookup("children") {
+        .None => {
+            issues.push(ValidationIssue {
+                code: "missing_required",
+                path: children_path,
+                message: "required children array is missing",
+            })
+        },
+        .Some(idx) => {
+            let cv = values.get(idx)
+            if cv is .Null {
+                issues.push(ValidationIssue {
+                    code: "null_not_allowed",
+                    path: children_path,
+                    message: "null value is not allowed",
+                })
+            } else if cv is .List { items } {
+                if node_type == "paragraph" || node_type == "heading" {
+                    let ignored_link_chars: i64 = 0
+                    for ci in 0..items.len() {
+                        validate_rich_text_inline(
+                            constraints,
+                            items.get(ci),
+                            pointer_push(children_path, std.text.show(ci)),
+                            false,
+                            mut total_chars,
+                            mut char_limit_reported,
+                            mut ignored_link_chars,
+                            mut issues,
+                        )
+                    }
+                } else if node_type == "bullet_list" || node_type == "ordered_list" {
+                    for ci in 0..items.len() {
+                        validate_rich_text_block(
+                            constraints,
+                            items.get(ci),
+                            pointer_push(children_path, std.text.show(ci)),
+                            .ListChildren,
+                            depth + 1,
+                            mut total_chars,
+                            mut char_limit_reported,
+                            mut issues,
+                        )
+                    }
+                } else if node_type == "list_item" {
+                    for ci in 0..items.len() {
+                        validate_rich_text_block(
+                            constraints,
+                            items.get(ci),
+                            pointer_push(children_path, std.text.show(ci)),
+                            .Blocks,
+                            depth + 1,
+                            mut total_chars,
+                            mut char_limit_reported,
+                            mut issues,
+                        )
+                    }
+                }
+            } else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: children_path,
+                    message: "expected array of child nodes",
+                })
+            }
+        },
+    }
+
+    push_dups_and_unknowns(node_path, mut duplicates, mut unknowns, mut issues)
+}
+
+priv fn validate_rich_text_value(constraints: RichTextConstraints, value: std.json.Value, base_path: str,
+    mut issues: Vec<ValidationIssue>) {
+    let .Object { keys, values } = value else {
+        issues.push(ValidationIssue {
+            code: "invalid_type",
+            path: base_path.clone(),
+            message: "expected rich_text JSON document object",
+        })
+        return
+    }
+    let present: Map<str, u64> = Map.new()
+    let duplicates: Vec<str> = []
+    let unknowns: Vec<str> = []
+    index_object(keys, values, ["version", "blocks"], mut present, mut duplicates, mut unknowns)
+
+    let version_path = pointer_push(base_path, "version")
+    match present.lookup("version") {
+        .None => {
+            issues.push(ValidationIssue {
+                code: "missing_required",
+                path: version_path,
+                message: "required rich_text version is missing",
+            })
+        },
+        .Some(idx) => {
+            let vv = values.get(idx)
+            if vv is .Null {
+                issues.push(ValidationIssue {
+                    code: "null_not_allowed",
+                    path: version_path,
+                    message: "null value is not allowed",
+                })
+            } else if vv is .Number { value: num } {
+                match vv.as_i64() {
+                    .Some(ver) => {
+                        if ver != RICH_TEXT_VERSION {
+                            issues.push(ValidationIssue {
+                                code: "unsupported_version",
+                                path: version_path,
+                                message: "unsupported rich_text document version",
+                            })
+                        }
+                    },
+                    .None => {
+                        if is_integer_syntax(num.text) {
+                            issues.push(ValidationIssue {
+                                code: "unsupported_version",
+                                path: version_path,
+                                message: "unsupported rich_text document version",
+                            })
+                        } else {
+                            issues.push(ValidationIssue {
+                                code: "invalid_type",
+                                path: version_path,
+                                message: "expected integer rich_text version",
+                            })
+                        }
+                    },
+                }
+            } else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: version_path,
+                    message: "expected integer rich_text version",
+                })
+            }
+        },
+    }
+
+    let blocks_path = pointer_push(base_path, "blocks")
+    match present.lookup("blocks") {
+        .None => {
+            issues.push(ValidationIssue {
+                code: "missing_required",
+                path: blocks_path,
+                message: "required rich_text blocks array is missing",
+            })
+        },
+        .Some(idx) => {
+            let bv = values.get(idx)
+            if bv is .Null {
+                issues.push(ValidationIssue {
+                    code: "null_not_allowed",
+                    path: blocks_path,
+                    message: "null value is not allowed",
+                })
+            } else if bv is .List { items } {
+                let total_chars: i64 = 0
+                let char_limit_reported = false
+                for i in 0..items.len() {
+                    validate_rich_text_block(
+                        constraints,
+                        items.get(i),
+                        pointer_push(blocks_path, std.text.show(i)),
+                        .Blocks,
+                        1,
+                        mut total_chars,
+                        mut char_limit_reported,
+                        mut issues,
+                    )
+                }
+            } else {
+                issues.push(ValidationIssue {
+                    code: "invalid_type",
+                    path: blocks_path,
+                    message: "expected array of block nodes",
+                })
+            }
+        },
+    }
+
+    push_dups_and_unknowns(base_path, mut duplicates, mut unknowns, mut issues)
+}
+
+/// Validate a standalone raw JSON `rich_text` document against `constraints`.
+pub fn validate_rich_text_json(constraints: RichTextConstraints, raw: str) fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    let issues: Vec<ValidationIssue> = []
+    validate_rich_text_value(constraints, value, "", mut issues)
+    finalize_issues(issues)?
+}
+
+priv fn collect_inline_text(node: std.json.Value, mut out: str) {
+    let .Some(std.json.Value.Str { value: node_type }) = lookup_object_field(node, "type") else { return }
+    if node_type == "text" {
+        if lookup_object_field(node, "text") is .Some(std.json.Value.Str { value: s }) {
+            out.push(s)
+        }
+    } else if node_type == "link" {
+        if lookup_object_field(node, "children") is .Some(std.json.Value.List { items }) {
+            for i in 0..items.len() {
+                collect_inline_text(items.get(i), mut out)
+            }
+        }
+    }
+}
+
+priv fn collect_block_segments(node: std.json.Value, depth: u64, mut segments: Vec<str>) {
+    if depth > MAX_JSON_DEPTH { return }
+    let .Some(std.json.Value.Str { value: node_type }) = lookup_object_field(node, "type") else { return }
+    let .Some(std.json.Value.List { items }) = lookup_object_field(node, "children") else { return }
+    if node_type == "paragraph" || node_type == "heading" {
+        let text: str = ""
+        for i in 0..items.len() {
+            collect_inline_text(items.get(i), mut text)
+        }
+        if !text.is_empty() {
+            segments.push(text)
+        }
+    } else if node_type == "bullet_list" || node_type == "ordered_list" || node_type == "list_item" {
+        for i in 0..items.len() {
+            collect_block_segments(items.get(i), depth + 1, mut segments)
+        }
+    }
+}
+
+/// Deterministically project a structured `rich_text` JSON value into plain text for search
+/// indexing. Inline text and link text children within a paragraph or heading concatenate
+/// directly; distinct block nodes (paragraphs, headings, list items, and nested list items)
+/// are separated by `\n` so adjacent words never merge. Produces zero HTML output and
+/// preserves literal text characters such as `<script>` and `&amp;` verbatim.
+pub fn rich_text_to_plain_text(value: std.json.Value) -> str {
+    let .Some(std.json.Value.List { items }) = lookup_object_field(value, "blocks") else {
+        return ""
+    }
+    let segments: Vec<str> = []
+    for i in 0..items.len() {
+        collect_block_segments(items.get(i), 1, mut segments)
+    }
+    std.text.join(segments, "\n")
+}
+
+/// Strictly parse and validate a raw `rich_text` v1 JSON string (under the full v1 feature set
+/// and hard depth/char ceilings) and return its deterministic plain-text projection.
+pub fn rich_text_json_to_plain_text(raw: str) -> str fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    let permissive = RichTextConstraints {
+        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
+        marks: ["emphasis", "strong"],
+        links: true,
+        max_depth: MAX_RICH_TEXT_DEPTH,
+        max_chars: MAX_RICH_TEXT_CHARS,
+    }
+    let issues: Vec<ValidationIssue> = []
+    validate_rich_text_value(permissive, value, "", mut issues)
+    finalize_issues(issues)?
+    rich_text_to_plain_text(value)
+}
+
+priv fn collect_record_plain_text(fields: Vec<Field>, value: std.json.Value, depth: u64, mut segments: Vec<str>) {
+    if depth > MAX_NESTING_DEPTH { return }
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .Text(c) => {
+                if c.format is .Plain {
+                    if fv is .Str { value: s } {
+                        if !s.is_empty() { segments.push(s.clone()) }
+                    }
+                }
+            },
+            .RichText(_) => {
+                let projected = rich_text_to_plain_text(fv)
+                if !projected.is_empty() { segments.push(projected) }
+            },
+            .Record(nested) => {
+                collect_record_plain_text(nested, fv, depth + 1, mut segments)
+            },
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    if lookup_object_field(item, "kind") is .Some(std.json.Value.Str { value: k_str }) {
+                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
+                            if lookup_object_field(item, "value") is .Some(v_val) {
+                                collect_record_plain_text(c.parts[part_idx].fields, v_val, depth + 1, mut segments)
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Extract deterministic plain text from a validated Entry revision JSON payload across plain
+/// `text` fields, `rich_text` fields, nested `record` fields, and `composition` Parts (for
+/// downstream search indexing). Produces zero HTML output.
+pub fn Schema.extract_plain_text(schema: Schema, raw: str) -> str fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    let segments: Vec<str> = []
+    collect_record_plain_text(schema.fields, value, 0, mut segments)
+    std.text.join(segments, "\n")
+}
+
+/// Look up `(type_key, version)` in `reg` and extract deterministic plain text from `raw`.
+pub fn Registry.extract_plain_text(reg: Registry, type_key: str, version: i64, raw: str) -> str
+    fails { ValidationError } {
+    let .Some(schema) = reg.get(type_key, version) else {
+        fail single_error("unknown_schema", "", "content type or schema version is not registered")
+    }
+    schema.extract_plain_text(raw)?
+}

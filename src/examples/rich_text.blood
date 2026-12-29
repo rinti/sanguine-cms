@@ -1,0 +1,73 @@
+namespace sanguine.example.rich_text
+
+/// Run with blood run sanguine.example.rich_text.main. Uses an isolated in-memory store.
+pub fn main() needs { std.sys.Stdio }
+    fails { std.sys.IoError, sanguine.storage.Error, sanguine.entries.Error, sanguine.schema.RegisterError, sanguine.schema.ValidationError } {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let registry = sanguine.schema.Registry.new()
+        registry.register(sanguine.schema.index_v1())?
+        registry.register(sanguine.schema.rich_article_v1())?
+
+        // Verify unknown feature names fail registration with stable code and path.
+        let bad_schema = sanguine.schema.Schema {
+            type_key: "bad_rich",
+            version: 1,
+            label: "Bad Rich",
+            fields: [
+                sanguine.schema.Field {
+                    key: "body",
+                    label: "Body",
+                    required: true,
+                    kind: .RichText(sanguine.schema.RichTextConstraints { blocks: ["paragraph", "raw_html"] }),
+                },
+            ],
+        }
+        let rejected_info = match (try registry.register(bad_schema)) {
+            .Ok(_) => "unexpected_ok",
+            .Err(err) => "${err.code()}@${err.path()}",
+        }
+
+        // Validate and project a standalone rich_text v1 document.
+        let standalone_doc = r#"{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"Standalone block"}]}]}"#
+        sanguine.schema.validate_rich_text_json(sanguine.schema.RichTextConstraints.standard(), standalone_doc)?
+        let standalone_plain = sanguine.schema.rich_text_json_to_plain_text(standalone_doc)?
+
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let gen = sanguine.schema.PartIdGenerator.sequential("rt_")
+        let home = sanguine.entries.create_space_typed_with(
+            mut db,
+            registry,
+            "en",
+            "index",
+            sanguine.entries.Draft {
+                slug: "", author_id: "editor", created_ms: 1700000000000,
+                schema_version: 1, content: r#"{"title":"Editorial"}"#,
+            },
+            mut gen,
+        )?
+
+        let article = sanguine.entries.create_typed_with(
+            mut db,
+            registry,
+            home.key,
+            "en",
+            "rich_article",
+            sanguine.entries.Draft {
+                slug: "structured-text", author_id: "editor", created_ms: 1700000000001,
+                schema_version: 1,
+                content: r#"{"title":"Structured Rich Text","intro":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"Plain data with "},{"type":"text","text":"<script>alert(1)</script>","marks":["emphasis"]},{"type":"text","text":" &amp; zero HTML."}]}]},"body":{"version":1,"blocks":[{"type":"heading","level":2,"children":[{"type":"text","text":"Highlights"}]},{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Read "},{"type":"link","href":"https://example.com/docs","children":[{"type":"text","text":"the guide","marks":["strong"]}]}]}]},{"type":"list_item","children":[{"type":"paragraph","children":[{"type":"text","text":"Nested lists stay structured."}]}]}]}]},"sections":[{"kind":"rich_block","value":{"heading":"Appendix","content":{"blocks":[{"children":[{"text":"Works inside Composition Parts.","type":"text"}],"type":"paragraph"}],"version":1}}}]}"#,
+            },
+            mut gen,
+        )?
+
+        let rev = sanguine.entries.revision(mut db, article.key, article.draft_id)?
+        registry.validate_persisted_json(rev.type_key, rev.snapshot.schema_version, rev.snapshot.content)?
+        let plain = registry.extract_plain_text(rev.type_key, rev.snapshot.schema_version, rev.snapshot.content)?
+
+        std.sys.Stdio.write_out(
+            "rejected ${rejected_info}\nstandalone ${standalone_plain}\nschema ${sanguine.schema.rich_article_v1().to_json()}\nrev ${rev.snapshot.content}\nplain:\n${plain}\n",
+        )?
+    }
+}
