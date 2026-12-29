@@ -174,6 +174,9 @@ pub struct Field {
     pub help: str = "",
     pub required: bool = false,
     pub default: Option<std.json.Value> = .None,
+    pub public: bool = false,
+    pub read_actions: Vec<str> = [],
+    pub write_actions: Vec<str> = [],
     pub kind: FieldKind,
 }
 
@@ -229,6 +232,8 @@ pub enum RegisterError {
     DuplicateRichTextFeature { path: str, feature: str },
     InvalidAllowedType { path: str, type_key: str },
     DuplicateAllowedType { path: str, type_key: str },
+    InvalidPolicyAction { path: str, action: str },
+    DuplicatePolicyAction { path: str, action: str },
     MaxDepthExceeded { path: str, limit: u64 },
     InvalidDefault { path: str, error: ValidationIssue },
 }
@@ -255,6 +260,8 @@ pub fn RegisterError.code(err: RegisterError) -> str {
         .DuplicateRichTextFeature { .. } => "duplicate_rich_text_feature",
         .InvalidAllowedType { .. } => "invalid_allowed_type",
         .DuplicateAllowedType { .. } => "duplicate_allowed_type",
+        .InvalidPolicyAction { .. } => "invalid_policy_action",
+        .DuplicatePolicyAction { .. } => "duplicate_policy_action",
         .MaxDepthExceeded { .. } => "max_depth_exceeded",
         .InvalidDefault { .. } => "invalid_default",
     }
@@ -270,6 +277,7 @@ pub fn RegisterError.path(err: RegisterError) -> str {
         .EmptyRichTextBlocks { path } | .InvalidRichTextFeature { path, .. } |
         .DuplicateRichTextFeature { path, .. } |
         .InvalidAllowedType { path, .. } | .DuplicateAllowedType { path, .. } |
+        .InvalidPolicyAction { path, .. } | .DuplicatePolicyAction { path, .. } |
         .MaxDepthExceeded { path, .. } | .InvalidDefault { path, .. } => path.clone(),
     }
 }
@@ -1182,6 +1190,8 @@ priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fail
         if !valid_help(field.help) {
             fail .InvalidHelp { path }
         }
+        validate_policy_actions_list(field.read_actions, pointer_push(path, "read_actions"))?
+        validate_policy_actions_list(field.write_actions, pointer_push(path, "write_actions"))?
         match field.kind {
             .Text(c) => {
                 if c.min_length is .Some(lo) {
@@ -1770,7 +1780,20 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
     w.field_str("key", field.key)
     w.field_str("kind", kind_name(field.kind))
     w.field_str("label", field.label)
+    w.field_bool("public", field.public)
+    if !field.read_actions.is_empty() {
+        w.key("read_actions")
+        w.begin_array()
+        for a in field.read_actions { w.str(a) }
+        w.end_array()
+    }
     w.field_bool("required", field.required)
+    if !field.write_actions.is_empty() {
+        w.key("write_actions")
+        w.begin_array()
+        for a in field.write_actions { w.str(a) }
+        w.end_array()
+    }
     w.end_object()
 }
 
@@ -1868,7 +1891,7 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
         fail single_error("max_depth_exceeded", path, "nested record exceeds maximum depth")
     }
     let obj = object_map(value, path)?
-    reject_extra_keys(obj, ["constraints", "default", "help", "key", "kind", "label", "required"], path)?
+    reject_extra_keys(obj, ["constraints", "default", "help", "key", "kind", "label", "public", "read_actions", "required", "write_actions"], path)?
     let key = req_str(obj, "key", path)?
     let label = req_str(obj, "label", path)?
     let help = match obj.lookup("help") {
@@ -1880,6 +1903,17 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
             s
         },
     }
+    let public = match obj.lookup("public") {
+        .None => false,
+        .Some(v) => {
+            let .Bool { value: b } = v else {
+                fail single_error("invalid_type", pointer_push(path, "public"), "expected boolean")
+            }
+            b
+        },
+    }
+    let read_actions = parse_str_list_opt(obj, "read_actions", path)?
+    let write_actions = parse_str_list_opt(obj, "write_actions", path)?
     let required = req_bool(obj, "required", path)?
     let default = obj.lookup("default")
     let kind_str = req_str(obj, "kind", path)?
@@ -2099,7 +2133,7 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
     } else {
         fail single_error("invalid_enum_value", pointer_push(path, "kind"), "unknown field kind")
     }
-    Field { key, label, help, required, default, kind }
+    Field { key, label, help, required, default, public, read_actions, write_actions, kind }
 }
 
 priv fn parse_schema_value(value: std.json.Value, path: str) -> Schema fails { ValidationError, RegisterError } {
@@ -2330,13 +2364,16 @@ pub fn index_v1() -> Schema {
                 label: "Title",
                 help: "Optional section heading.",
                 required: false,
+                public: true,
                 kind: .Text(TextConstraints { max_length: .Some(160) }),
             },
         ],
     }
 }
 
-/// Sample `article` schema definition (v1) exercising every supported field kind and constraint.
+/// Sample `article` schema definition (v1) exercising every supported field kind, constraint,
+/// and per-field visibility/editability policy (public, read-only, and admin-hidden fields at
+/// both top level and inside the nested `author` record).
 pub fn article_v1() -> Schema {
     Schema {
         type_key: "article",
@@ -2349,6 +2386,7 @@ pub fn article_v1() -> Schema {
                 label: "Title",
                 help: "Headline shown to readers.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -2356,6 +2394,7 @@ pub fn article_v1() -> Schema {
                 label: "Summary",
                 help: "Optional short teaser text.",
                 required: false,
+                public: true,
                 kind: .Text(TextConstraints { max_length: .Some(320), format: .Plain }),
             },
             Field {
@@ -2363,6 +2402,7 @@ pub fn article_v1() -> Schema {
                 label: "Canonical Slug",
                 help: "Optional normalized slug identifier.",
                 required: false,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(64), format: .Slug }),
             },
             Field {
@@ -2370,6 +2410,7 @@ pub fn article_v1() -> Schema {
                 label: "Source URL",
                 help: "Optional external reference URL.",
                 required: false,
+                public: true,
                 kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
             },
             Field {
@@ -2378,6 +2419,7 @@ pub fn article_v1() -> Schema {
                 help: "Estimated reading duration in minutes.",
                 required: true,
                 default: default_integer(5),
+                public: true,
                 kind: .Integer(IntegerConstraints { min: .Some(0), max: .Some(240) }),
             },
             Field {
@@ -2386,6 +2428,7 @@ pub fn article_v1() -> Schema {
                 help: "Highlight this article in editorial feeds.",
                 required: true,
                 default: default_boolean(false),
+                public: true,
                 kind: .Boolean,
             },
             Field {
@@ -2394,19 +2437,41 @@ pub fn article_v1() -> Schema {
                 help: "Primary editorial classification.",
                 required: true,
                 default: default_text("news"),
+                public: true,
                 kind: .Enum(EnumConstraints { values: ["news", "guide", "release"] }),
+            },
+            Field {
+                key: "editorial_status",
+                label: "Editorial Status",
+                help: "Internal review state editable only by reviewers or administrators.",
+                required: false,
+                public: false,
+                write_actions: ["review", "admin"],
+                kind: .Enum(EnumConstraints { values: ["draft", "approved", "embargoed"] }),
+            },
+            Field {
+                key: "internal_notes",
+                label: "Internal Notes",
+                help: "Private administrator notes hidden from standard authors and public delivery.",
+                required: false,
+                public: false,
+                read_actions: ["admin"],
+                write_actions: ["admin"],
+                kind: .Text(TextConstraints { max_length: .Some(2000), format: .Plain }),
             },
             Field {
                 key: "author",
                 label: "Author",
                 help: "Nested byline details.",
                 required: true,
+                public: true,
                 kind: .Record([
                     Field {
                         key: "name",
                         label: "Name",
                         help: "Author display name.",
                         required: true,
+                        public: true,
                         kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(120), format: .Plain }),
                     },
                     Field {
@@ -2414,6 +2479,7 @@ pub fn article_v1() -> Schema {
                         label: "Bio",
                         help: "Optional short biography.",
                         required: false,
+                        public: true,
                         kind: .Text(TextConstraints { max_length: .Some(500), format: .Plain }),
                     },
                     Field {
@@ -2421,7 +2487,27 @@ pub fn article_v1() -> Schema {
                         label: "Website",
                         help: "Optional author website URL.",
                         required: false,
+                        public: true,
                         kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
+                    },
+                    Field {
+                        key: "verified",
+                        label: "Verified Byline",
+                        help: "Administrator-controlled author verification badge.",
+                        required: false,
+                        public: true,
+                        write_actions: ["admin"],
+                        kind: .Boolean,
+                    },
+                    Field {
+                        key: "internal_email",
+                        label: "Internal Contact Email",
+                        help: "Private administrator-only contact email for the author.",
+                        required: false,
+                        public: false,
+                        read_actions: ["admin"],
+                        write_actions: ["admin"],
+                        kind: .Text(TextConstraints { max_length: .Some(200), format: .Plain }),
                     },
                 ]),
             },
@@ -2429,7 +2515,8 @@ pub fn article_v1() -> Schema {
     }
 }
 
-/// Sample `page` schema definition (v1) demonstrating an ordered `composition` of typed Parts.
+/// Sample `page` schema definition (v1) demonstrating an ordered `composition` of typed Parts,
+/// including read-only and hidden fields inside the `callout` Part.
 pub fn page_v1() -> Schema {
     Schema {
         type_key: "page",
@@ -2442,6 +2529,7 @@ pub fn page_v1() -> Schema {
                 label: "Title",
                 help: "Page title shown to readers.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -2449,6 +2537,7 @@ pub fn page_v1() -> Schema {
                 label: "Body",
                 help: "Ordered sequence of content Parts.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(1),
                     max_items: .Some(20),
@@ -2466,6 +2555,7 @@ pub fn page_v1() -> Schema {
                                     help: "Heading level from 2 to 4.",
                                     required: true,
                                     default: default_integer(2),
+                                    public: true,
                                     kind: .Integer(IntegerConstraints { min: .Some(2), max: .Some(4) }),
                                 },
                                 Field {
@@ -2473,6 +2563,7 @@ pub fn page_v1() -> Schema {
                                     label: "Text",
                                     help: "Heading text.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
                                 },
                             ],
@@ -2487,6 +2578,7 @@ pub fn page_v1() -> Schema {
                                     label: "Text",
                                     help: "Paragraph body text.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
                                 },
                             ],
@@ -2503,6 +2595,7 @@ pub fn page_v1() -> Schema {
                                     help: "Visual emphasis level.",
                                     required: true,
                                     default: default_text("info"),
+                                    public: true,
                                     kind: .Enum(EnumConstraints { values: ["info", "warning"] }),
                                 },
                                 Field {
@@ -2510,7 +2603,27 @@ pub fn page_v1() -> Schema {
                                     label: "Text",
                                     help: "Callout message.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(500), format: .Plain }),
+                                },
+                                Field {
+                                    key: "review_note",
+                                    label: "Review Note",
+                                    help: "Internal reviewer note read-only to authors.",
+                                    required: false,
+                                    public: false,
+                                    write_actions: ["review", "admin"],
+                                    kind: .Text(TextConstraints { max_length: .Some(500), format: .Plain }),
+                                },
+                                Field {
+                                    key: "internal_note",
+                                    label: "Internal Note",
+                                    help: "Administrator-only note hidden from authors and public delivery.",
+                                    required: false,
+                                    public: false,
+                                    read_actions: ["admin"],
+                                    write_actions: ["admin"],
+                                    kind: .Text(TextConstraints { max_length: .Some(500), format: .Plain }),
                                 },
                             ],
                         },
@@ -2535,6 +2648,7 @@ pub fn layout_page_v1() -> Schema {
                 help: "Heading level from 2 to 4.",
                 required: true,
                 default: default_integer(2),
+                public: true,
                 kind: .Integer(IntegerConstraints { min: .Some(2), max: .Some(4) }),
             },
             Field {
@@ -2542,6 +2656,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Text",
                 help: "Heading text.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
         ],
@@ -2556,6 +2671,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Text",
                 help: "Paragraph body text.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
             },
         ],
@@ -2570,6 +2686,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Title",
                 help: "Optional gallery heading.",
                 required: false,
+                public: true,
                 kind: .Text(TextConstraints { max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -2577,6 +2694,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Photos",
                 help: "Ordered list of image Parts.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(12),
@@ -2591,6 +2709,7 @@ pub fn layout_page_v1() -> Schema {
                                     label: "Caption",
                                     help: "Image caption text.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(200), format: .Plain }),
                                 },
                                 Field {
@@ -2598,6 +2717,7 @@ pub fn layout_page_v1() -> Schema {
                                     label: "URL",
                                     help: "Image source URL.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
                                 },
                             ],
@@ -2617,6 +2737,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Title",
                 help: "Section title.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -2624,6 +2745,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Items",
                 help: "Nested Parts inside this section.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(20),
@@ -2647,6 +2769,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Left Column",
                 help: "Parts rendered in the left column.",
                 required: true,
+                public: true,
                 kind: .Composition(column_constraints.clone()),
             },
             Field {
@@ -2654,6 +2777,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Right Column",
                 help: "Parts rendered in the right column.",
                 required: true,
+                public: true,
                 kind: .Composition(column_constraints),
             },
         ],
@@ -2669,6 +2793,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Title",
                 help: "Page title shown to readers.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -2676,6 +2801,7 @@ pub fn layout_page_v1() -> Schema {
                 label: "Body",
                 help: "Top-level ordered Composition.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(50),
@@ -2700,6 +2826,7 @@ pub fn rich_article_v1() -> Schema {
                 label: "Title",
                 help: "Article headline.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -2707,6 +2834,7 @@ pub fn rich_article_v1() -> Schema {
                 label: "Intro",
                 help: "Optional short lead paragraph with inline marks and links.",
                 required: false,
+                public: true,
                 kind: .RichText(RichTextConstraints {
                     blocks: ["paragraph"],
                     marks: ["emphasis", "strong"],
@@ -2720,6 +2848,7 @@ pub fn rich_article_v1() -> Schema {
                 label: "Body",
                 help: "Main structured rich text body.",
                 required: true,
+                public: true,
                 kind: .RichText(RichTextConstraints.standard()),
             },
             Field {
@@ -2727,6 +2856,7 @@ pub fn rich_article_v1() -> Schema {
                 label: "Sections",
                 help: "Optional ordered Composition containing rich text Parts.",
                 required: false,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(20),
@@ -2741,6 +2871,7 @@ pub fn rich_article_v1() -> Schema {
                                     label: "Section Heading",
                                     help: "Optional plain-text section label.",
                                     required: false,
+                                    public: true,
                                     kind: .Text(TextConstraints { max_length: .Some(160), format: .Plain }),
                                 },
                                 Field {
@@ -2748,6 +2879,7 @@ pub fn rich_article_v1() -> Schema {
                                     label: "Content",
                                     help: "Structured rich text content for this Part.",
                                     required: true,
+                                    public: true,
                                     kind: .RichText(RichTextConstraints.standard()),
                                 },
                             ],
@@ -2762,6 +2894,7 @@ pub fn rich_article_v1() -> Schema {
                                     label: "Text",
                                     help: "Note text.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(500), format: .Plain }),
                                 },
                             ],
@@ -3222,6 +3355,7 @@ pub fn reusable_ref_part(allowed_types: Vec<str> = [], kind: str = "reusable_ref
                 label: "Reusable Entry",
                 help: "Stable ID of the reusable Entry to embed.",
                 required: true,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: allowed_types.clone(),
                     multiple: false,
@@ -3249,6 +3383,7 @@ pub fn callout_v1() -> Schema {
                 help: "Visual emphasis level.",
                 required: true,
                 default: default_text("info"),
+                public: true,
                 kind: .Enum(EnumConstraints { values: ["info", "warning", "promo"] }),
             },
             Field {
@@ -3256,6 +3391,7 @@ pub fn callout_v1() -> Schema {
                 label: "Heading",
                 help: "Callout heading.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -3263,6 +3399,7 @@ pub fn callout_v1() -> Schema {
                 label: "Body",
                 help: "Callout copy.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(2000), format: .Plain }),
             },
             Field {
@@ -3270,6 +3407,7 @@ pub fn callout_v1() -> Schema {
                 label: "Related Callouts",
                 help: "Optional nested reusable callouts.",
                 required: false,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(10),
@@ -3295,6 +3433,7 @@ pub fn reusable_article_v1() -> Schema {
                 label: "Title",
                 help: "Article headline.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -3302,6 +3441,7 @@ pub fn reusable_article_v1() -> Schema {
                 label: "Featured Callout",
                 help: "Optional top-level reference to a reusable callout.",
                 required: false,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["callout"],
                     multiple: false,
@@ -3313,6 +3453,7 @@ pub fn reusable_article_v1() -> Schema {
                 label: "Body",
                 help: "Ordered paragraphs and embedded reusable callouts.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(50),
@@ -3327,6 +3468,7 @@ pub fn reusable_article_v1() -> Schema {
                                     label: "Text",
                                     help: "Paragraph text.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
                                 },
                             ],
@@ -3353,6 +3495,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Target Entry",
                 help: "Referenced article or guide.",
                 required: true,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["article", "linked_article"],
                     multiple: false,
@@ -3363,6 +3506,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Summary",
                 help: "Optional rich text commentary with internal links.",
                 required: false,
+                public: true,
                 kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
             },
         ],
@@ -3377,6 +3521,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Heading",
                 help: "Group heading.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -3384,6 +3529,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Items",
                 help: "Nested reference cards.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(10),
@@ -3403,6 +3549,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Title",
                 help: "Article headline.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -3410,6 +3557,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Featured Reference",
                 help: "Optional single typed Entry reference.",
                 required: false,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["article", "linked_article"],
                     multiple: false,
@@ -3420,6 +3568,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Related Entries",
                 help: "Optional bounded list of related Entry references.",
                 required: false,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["article", "linked_article"],
                     multiple: true,
@@ -3432,6 +3581,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Body",
                 help: "Structured rich text body supporting internal entry_link inline nodes.",
                 required: false,
+                public: true,
                 kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
             },
             Field {
@@ -3439,6 +3589,7 @@ pub fn linked_article_v1() -> Schema {
                 label: "Sections",
                 help: "Optional Composition with reference cards and nested groups.",
                 required: false,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(20),

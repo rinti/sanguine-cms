@@ -958,6 +958,64 @@ export const TOOLS: readonly ToolDefinition[] = [
     },
     annotations: MUTATING_POLICY_ANNOTATIONS,
   },
+  {
+    name: "sanguine_list_schemas",
+    description: "List content types and schema versions available to the caller in their Space, filtered to permitted fields and annotated with editable and public flags.",
+    operationId: "listSchemas",
+    method: "GET",
+    path: "/v1/manage/schemas",
+    auth: "manage",
+    requestKind: "query",
+    queryParams: ["entry_id"],
+    inputSchema: {
+      type: "object",
+      required: [],
+      additionalProperties: false,
+      properties: {
+        entry_id: {
+          type: "string",
+          minLength: 1,
+          description: "Optional Entry ID within the authenticated Space to evaluate exact Entry-scoped field permissions.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_schema",
+    description: "Fetch the caller's permitted schema description for one content type and optional schema version.",
+    operationId: "getSchema",
+    method: "GET",
+    path: "/v1/manage/schemas/{type_key}",
+    auth: "manage",
+    requestKind: "query",
+    pathParams: ["type_key"],
+    queryParams: ["version", "entry_id"],
+    inputSchema: {
+      type: "object",
+      required: ["type_key"],
+      additionalProperties: false,
+      properties: {
+        type_key: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "Registered content type key (for example: article, page, layout_page).",
+        },
+        version: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional registered schema version (defaults to the latest version).",
+        },
+        entry_id: {
+          type: "string",
+          minLength: 1,
+          description: "Optional Entry ID within the authenticated Space to evaluate exact Entry-scoped field permissions.",
+        },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
 ];
 
 export const RESOURCES: readonly ResourceDefinition[] = [
@@ -995,6 +1053,12 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     uri: "sanguine://entries",
     name: "Authorized Root Entries",
     description: "Authorized Space-root child Entries from GET /v1/manage/entries.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "sanguine://schemas",
+    name: "Permitted Content Schemas",
+    description: "Caller-filtered content type schemas from GET /v1/manage/schemas.",
     mimeType: "application/json",
   },
 ];

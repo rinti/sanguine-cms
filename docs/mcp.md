@@ -118,6 +118,8 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_save_entry_draft` | `saveEntryDraft` | `PUT /v1/manage/entries/{id}/draft` | `false` | `false` | `false` | Append a schema-validated immutable draft revision guarded by `expected_version` without altering published pointers. |
 | `sanguine_move_entry` | `moveEntry` | `POST /v1/manage/entries/{id}/move` | `false` | `false` | `false` | Move or reorder an Entry under `destination_parent_id` at `position` guarded by `expected_version`. |
 | `sanguine_archive_entry` | `archiveEntry` | `POST /v1/manage/entries/{id}/archive` | `false` | `true` | `false` | Archive an empty, unpublished, unreferenced Entry guarded by `expected_version`. |
+| `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
+| `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
 
 ### Tool errors
 
@@ -145,6 +147,7 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root child Entries in the authenticated Space. |
+| `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
 Unknown resource URIs return JSON-RPC error `-32002`.
 

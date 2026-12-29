@@ -323,7 +323,7 @@ priv fn entries_request(
     request_id: str,
 ) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
-    fails { EntryHttpError, sanguine.entries.Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
     match req.route_id {
         ENTRIES_LIST => {
             let q = parse_list_entries_query(req.query())?
@@ -337,7 +337,7 @@ priv fn entries_request(
         },
         ENTRY_GET => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
-            let detail = sanguine.entries.get_entry_managed(mut db, actor, entry_id)?
+            let detail = sanguine.entries.get_entry_managed(mut db, registry, actor, entry_id)?
             entry_detail_response(200, detail)?
         },
         ENTRY_SAVE_DRAFT => {
@@ -349,13 +349,13 @@ priv fn entries_request(
         ENTRY_MOVE => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
             let input = decode_move_entry(req.body_bytes())?
-            let moved = sanguine.entries.move_entry_managed(mut db, actor, entry_id, input, request_id)?
+            let moved = sanguine.entries.move_entry_managed(mut db, registry, actor, entry_id, input, request_id)?
             entry_detail_response(200, moved)?
         },
         ENTRY_ARCHIVE => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
             let expected_version = decode_archive_entry(req.body_bytes())?
-            let archived = sanguine.entries.archive_entry_managed(mut db, actor, entry_id, expected_version, request_id)?
+            let archived = sanguine.entries.archive_entry_managed(mut db, registry, actor, entry_id, expected_version, request_id)?
             entry_detail_response(200, archived)?
         },
         _ => problem(.NotFound),
@@ -412,6 +412,9 @@ priv fn entries_api(
         sanguine.entries.Error.Archived => fail .Custom { status: 409, code: "entry_archived", path: "" },
         sanguine.entries.Error.HasChildren => fail .Custom { status: 409, code: "entry_has_children", path: "" },
         sanguine.entries.Error.Referenced => fail .Custom { status: 409, code: "entry_referenced", path: "" },
+        sanguine.schema.FieldPermissionError { code, path, .. } => {
+            fail .Custom { status: 403, code, path: join_content_pointer(path) }
+        },
         sanguine.schema.ValidationError { code, path, .. } => {
             let pointer = if code == "unknown_schema" { "" } else { join_content_pointer(path) }
             fail .Custom { status: 422, code, path: pointer }

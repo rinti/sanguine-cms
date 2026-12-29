@@ -128,3 +128,48 @@ pub fn visible(mut db: sanguine.storage.Connection, actor: sanguine.identity.Ide
     for row in rows { ids.push(text(row[0])?) }
     ids
 }
+
+/// Read the Space's monotonic `policy_version` counter inside the caller's transaction/snapshot.
+pub fn policy_version(mut db: sanguine.storage.Connection, space: str) -> i64
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("SELECT policy_version FROM spaces WHERE id=?", [.Text(space.clone())])?
+    if rows.is_empty() { fail .InvalidValue }
+    let .Integer(version) = rows[0][0] else { fail .InvalidValue }
+    version
+}
+
+/// Compute the sorted deduplicated set of editorial actions (`available("entry")`) held by an
+/// enabled principal anywhere in `space` (from Space-level grants, group memberships, or live
+/// Entry-level grants). Returns an empty list for disabled or unprivileged principals.
+pub fn space_editorial_actions(mut db: sanguine.storage.Connection, space: str, principal: str) -> Vec<str>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT DISTINCT g.kind, g.action
+        FROM principal_grants g
+        JOIN principals p ON p.space_id = g.space_id AND p.id = g.principal_id
+        LEFT JOIN entries e ON g.kind = 'entry' AND e.space_id = g.space_id AND e.id = g.target
+        WHERE g.space_id = ?1
+          AND p.id = ?2
+          AND p.disabled = 0
+          AND (
+              (g.kind = 'space' AND g.target = ?1)
+              OR (g.kind = 'entry' AND e.id IS NOT NULL)
+          )
+        ORDER BY g.action
+        """, [.Text(space.clone()), .Text(principal.clone())])?
+    let valid = available("entry")
+    let actions: Vec<str> = []
+    for row in rows {
+        let kind = text(row[0])?
+        let action = text(row[1])?
+        if kind == "space" && action == "admin" {
+            actions = valid.clone()
+            break
+        }
+        if valid.contains(action) && !actions.contains(action) {
+            actions.push(action)
+        }
+    }
+    actions.sort()
+    actions
+}

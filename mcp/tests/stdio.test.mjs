@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 26);
+  assert.equal(toolsList.result.tools.length, 28);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -301,6 +301,8 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(byName.get("sanguine_save_entry_draft").annotations.readOnlyHint, false);
   assert.equal(byName.get("sanguine_move_entry").annotations.readOnlyHint, false);
   assert.equal(byName.get("sanguine_archive_entry").annotations.destructiveHint, true);
+  assert.equal(byName.get("sanguine_list_schemas").annotations.readOnlyHint, true);
+  assert.equal(byName.get("sanguine_get_schema").annotations.readOnlyHint, true);
 
   // List resources
   const resourcesList = await client.request("resources/list");
@@ -314,6 +316,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
       "sanguine://spaces",
       "sanguine://folders",
       "sanguine://entries",
+      "sanguine://schemas",
     ],
   );
 
@@ -604,6 +607,36 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   assert.equal(archivedEntry.isError, false);
   assert.ok(typeof archivedEntry.payload.archived_at === "number");
 
+  // Schema discovery tools & resource: list schemas, get latest + explicit version, verify admin fields
+  const listedSchemas = await client.callTool("sanguine_list_schemas", {});
+  assert.equal(listedSchemas.isError, false);
+  assert.equal(typeof listedSchemas.payload.policy_version, "number");
+  assert.ok(listedSchemas.payload.schemas.some((s) => s.type_key === "article" && s.version === 1));
+
+  const articleSchema = await client.callTool("sanguine_get_schema", { type_key: "article" });
+  assert.equal(articleSchema.isError, false);
+  assert.equal(articleSchema.payload.type_key, "article");
+  assert.equal(articleSchema.payload.version, 1);
+  assert.deepEqual(articleSchema.payload.available_versions, [1]);
+  const notesField = articleSchema.payload.fields.find((f) => f.key === "internal_notes");
+  assert.ok(notesField);
+  assert.equal(notesField.editable, true);
+  assert.equal(notesField.public, false);
+
+  const layoutV2 = await client.callTool("sanguine_get_schema", { type_key: "layout_page", version: 2 });
+  assert.equal(layoutV2.isError, false);
+  assert.equal(layoutV2.payload.version, 2);
+  assert.deepEqual(layoutV2.payload.available_versions, [1, 2, 3]);
+
+  const missingSchema = await client.callTool("sanguine_get_schema", { type_key: "nonexistent" });
+  assert.equal(missingSchema.isError, true);
+  assert.equal(missingSchema.payload.error.status, 404);
+
+  const schemasRes = await client.request("resources/read", { uri: "sanguine://schemas" });
+  assert.equal(schemasRes.error, undefined);
+  const schemasResData = JSON.parse(schemasRes.result.contents[0].text);
+  assert.ok(schemasResData.schemas.some((s) => s.type_key === "article"));
+
   // Media workflow over MCP: create folders -> upload PNG & PDF -> list -> get -> patch -> stale 409 -> download -> archive
   const rootFolder = await client.callTool("sanguine_create_folder", { name: "Editorial" });
   assert.equal(rootFolder.isError, false);
@@ -787,6 +820,14 @@ test("stdio MCP permission denials, missing credentials, invalid credentials and
   assert.equal(deniedWrite.isError, true);
   assert.equal(deniedWrite.payload.error.status, 403);
   assert.equal(deniedWrite.payload.error.code, "forbidden");
+
+  // Unprivileged principal with zero editorial grants gets empty schema list and 404 on single schema
+  const emptySchemas = await editorClient.callTool("sanguine_list_schemas", {});
+  assert.equal(emptySchemas.isError, false);
+  assert.deepEqual(emptySchemas.payload.schemas, []);
+  const deniedSchema = await editorClient.callTool("sanguine_get_schema", { type_key: "article" });
+  assert.equal(deniedSchema.isError, true);
+  assert.equal(deniedSchema.payload.error.status, 404);
 
   // 2. Scope denial: identity-only token can read me, cannot list spaces
   const idOnly = srv.issue(srv.owner, "identity");

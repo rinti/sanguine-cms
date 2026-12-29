@@ -1,0 +1,928 @@
+namespace sanguine.schema
+
+/// Field-level authorization failure returned when a caller attempts to write a hidden or
+/// read-only field (at top level, inside a nested `record`, or inside a Composition Part).
+@derive(Eq, Show, std.Json)
+pub struct FieldPermissionError {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+}
+
+priv fn field_forbidden(path: str, message: str) -> FieldPermissionError {
+    FieldPermissionError {
+        code: "field_forbidden",
+        path: path.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn valid_policy_action(action: str) -> bool {
+    action == "admin" || action == "view_draft" || action == "create" ||
+    action == "edit_own" || action == "edit_any" || action == "move" ||
+    action == "delete" || action == "publish" || action == "review" ||
+    action == "preview" || action == "audit"
+}
+
+priv fn validate_policy_actions_list(actions: Vec<str>, path: str) fails { RegisterError } {
+    let seen: Set<str> = Set.new()
+    for action in actions {
+        if !valid_policy_action(action) {
+            fail .InvalidPolicyAction { path: path.clone(), action: action.clone() }
+        }
+        if !seen.insert(action.clone()) {
+            fail .DuplicatePolicyAction { path: path.clone(), action: action.clone() }
+        }
+    }
+}
+
+priv fn parse_str_list_opt(obj: Map<str, std.json.Value>, key: str, base: str) -> Vec<str> fails { ValidationError } {
+    let .Some(val) = obj.lookup(key) else { return [] }
+    let path = pointer_push(base, key)
+    let .List { items } = val else {
+        fail single_error("invalid_type", path, "expected array of strings")
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value: s } = items.get(i) else {
+            fail single_error("invalid_type", pointer_push(path, std.text.show(i)), "expected string")
+        }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// True when an actor holding `actor_actions` is permitted to read `field` in management views.
+pub fn Field.can_read(field: Field, actor_actions: Vec<str>) -> bool {
+    if field.read_actions.is_empty() { return true }
+    for req in field.read_actions {
+        if actor_actions.contains(req) { return true }
+    }
+    false
+}
+
+/// True when an actor with base write capability `base_can_edit` and effective `actor_actions`
+/// is permitted to write `field`. Hidden fields (`!can_read`) are never writable.
+pub fn Field.can_write(field: Field, actor_actions: Vec<str>, base_can_edit: bool) -> bool {
+    if !base_can_edit { return false }
+    if !field.can_read(actor_actions) { return false }
+    if field.write_actions.is_empty() { return true }
+    for req in field.write_actions {
+        if actor_actions.contains(req) { return true }
+    }
+    false
+}
+
+priv fn canonical_json_str(value: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    write_canonical_value(mut w, value)
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Caller-filtered schema discovery JSON (with `editable: bool` and `public: bool`)
+// ---------------------------------------------------------------------------
+
+priv fn write_permitted_part_kind(
+    mut w: std.json.Writer,
+    part: PartKind,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+    parent_editable: bool,
+) {
+    w.begin_object()
+    w.key("fields")
+    w.begin_array()
+    for child in part.fields {
+        write_permitted_field(mut w, child, actor_actions, base_can_edit, parent_editable)
+    }
+    w.end_array()
+    w.field_str("help", part.help)
+    w.field_str("kind", part.kind)
+    w.field_str("label", part.label)
+    if part.max_count is .Some(hi) { w.field_i64("max_count", hi) }
+    if part.min_count is .Some(lo) { w.field_i64("min_count", lo) }
+    w.end_object()
+}
+
+priv fn write_permitted_field(
+    mut w: std.json.Writer,
+    field: Field,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+    parent_editable: bool,
+) {
+    if !field.can_read(actor_actions) { return }
+    let editable = parent_editable && field.can_write(actor_actions, base_can_edit)
+    w.begin_object()
+    w.key("constraints")
+    w.begin_object()
+    match field.kind {
+        .Text(c) => {
+            w.field_str("format", format_name(c.format))
+            if c.max_length is .Some(hi) { w.field_i64("max_length", hi) }
+            if c.min_length is .Some(lo) { w.field_i64("min_length", lo) }
+        },
+        .Integer(c) => {
+            if c.max is .Some(hi) { w.field_i64("max", hi) }
+            if c.min is .Some(lo) { w.field_i64("min", lo) }
+        },
+        .Boolean => (),
+        .Enum(c) => {
+            w.key("values")
+            w.begin_array()
+            for v in c.values { w.str(v) }
+            w.end_array()
+        },
+        .Record(nested) => {
+            w.key("fields")
+            w.begin_array()
+            for child in nested {
+                write_permitted_field(mut w, child, actor_actions, base_can_edit, editable)
+            }
+            w.end_array()
+        },
+        .Composition(c) => {
+            if c.max_items is .Some(hi) { w.field_i64("max_items", hi) }
+            if c.min_items is .Some(lo) { w.field_i64("min_items", lo) }
+            w.key("parts")
+            w.begin_array()
+            for part in c.parts {
+                write_permitted_part_kind(mut w, part, actor_actions, base_can_edit, editable)
+            }
+            w.end_array()
+        },
+        .RichText(c) => {
+            if !c.allowed_types.is_empty() {
+                w.key("allowed_types")
+                w.begin_array()
+                for t in c.allowed_types { w.str(t) }
+                w.end_array()
+            }
+            w.key("blocks")
+            w.begin_array()
+            for b in c.blocks { w.str(b) }
+            w.end_array()
+            if c.entry_links { w.field_bool("entry_links", true) }
+            w.field_bool("links", c.links)
+            w.key("marks")
+            w.begin_array()
+            for m in c.marks { w.str(m) }
+            w.end_array()
+            w.field_i64("max_chars", c.max_chars)
+            w.field_i64("max_depth", c.max_depth)
+        },
+        .EntryRef(c) => {
+            w.key("allowed_types")
+            w.begin_array()
+            for t in c.allowed_types { w.str(t) }
+            w.end_array()
+            if c.max_items is .Some(hi) { w.field_i64("max_items", hi) }
+            if c.min_items is .Some(lo) { w.field_i64("min_items", lo) }
+            w.field_bool("multiple", c.multiple)
+            if c.reusable_only { w.field_bool("reusable_only", true) }
+        },
+    }
+    w.end_object()
+    if field.default is .Some(val) {
+        w.key("default")
+        write_redacted_field_value(mut w, field, val, actor_actions, 0)
+    }
+    w.field_bool("editable", editable)
+    w.field_str("help", field.help)
+    w.field_str("key", field.key)
+    w.field_str("kind", kind_name(field.kind))
+    w.field_str("label", field.label)
+    w.field_bool("public", field.public)
+    w.field_bool("required", field.required)
+    w.end_object()
+}
+
+priv fn write_permitted_schema_body(
+    mut w: std.json.Writer,
+    schema: Schema,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+) {
+    w.begin_object()
+    w.key("fields")
+    w.begin_array()
+    for field in schema.fields {
+        write_permitted_field(mut w, field, actor_actions, base_can_edit, true)
+    }
+    w.end_array()
+    w.field_str("help", schema.help)
+    w.field_str("label", schema.label)
+    w.field_bool("reusable", schema.reusable)
+    w.field_str("type_key", schema.type_key)
+    w.field_i64("version", schema.version)
+    w.end_object()
+}
+
+/// Caller permission context used when projecting caller-scoped schema discovery descriptions.
+@derive(Eq, Show)
+pub struct PermittedView {
+    pub actions: Vec<str>,
+    pub base_can_edit: bool,
+    pub policy_version: i64,
+    pub visible: bool = true,
+}
+
+/// Emit the caller-filtered JSON description for one schema version (for `GET /v1/manage/schemas/{type_key}`).
+pub fn Schema.to_permitted_json(
+    schema: Schema,
+    view: PermittedView,
+    available_versions: Vec<i64>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("available_versions")
+    w.begin_array()
+    for v in available_versions { w.i64(v) }
+    w.end_array()
+    w.key("fields")
+    w.begin_array()
+    for field in schema.fields {
+        write_permitted_field(mut w, field, view.actions, view.base_can_edit, true)
+    }
+    w.end_array()
+    w.field_str("help", schema.help)
+    w.field_str("label", schema.label)
+    w.field_i64("policy_version", view.policy_version)
+    w.field_bool("reusable", schema.reusable)
+    w.field_str("type_key", schema.type_key)
+    w.field_i64("version", schema.version)
+    w.end_object()
+    w.finish()
+}
+
+/// Emit the caller-filtered JSON list of registered schemas (for `GET /v1/manage/schemas`).
+/// When `view.visible` is `false` (caller holds no editorial permissions in the Space), emits an empty list.
+pub fn Registry.to_permitted_list_json(
+    reg: Registry,
+    view: PermittedView,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("policy_version", view.policy_version)
+    w.key("schemas")
+    w.begin_array()
+    if view.visible {
+        for schema in reg.schemas {
+            write_permitted_schema_body(mut w, schema, view.actions, view.base_can_edit)
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Management read redaction (omit unreadable fields) and public delivery projection
+// ---------------------------------------------------------------------------
+
+priv fn write_redacted_field_value(
+    mut w: std.json.Writer,
+    field: Field,
+    value: std.json.Value,
+    actor_actions: Vec<str>,
+    depth: u64,
+) {
+    match field.kind {
+        .Record(nested) => {
+            write_unreadable_redacted_record(mut w, nested, value, actor_actions, depth + 1)
+        },
+        .Composition(c) => {
+            let .List { items } = value else {
+                write_canonical_value(mut w, value)
+                return
+            }
+            w.begin_array()
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let pid = match lookup_object_field(item, "id") {
+                    .Some(std.json.Value.Str { value: existing }) => existing,
+                    _ => "",
+                }
+                let k_str = match lookup_object_field(item, "kind") {
+                    .Some(std.json.Value.Str { value: ks }) => ks,
+                    _ => "",
+                }
+                w.begin_object()
+                w.field_str("id", pid)
+                w.field_str("kind", k_str)
+                w.key("value")
+                match (find_part_kind(c.parts, k_str), lookup_object_field(item, "value")) {
+                    (.Some(part_idx), .Some(v_val)) => {
+                        write_unreadable_redacted_record(mut w, c.parts[part_idx].fields, v_val, actor_actions, depth + 1)
+                    },
+                    (_, .Some(v_val)) => write_canonical_value(mut w, v_val),
+                    _ => {
+                        w.begin_object()
+                        w.end_object()
+                    },
+                }
+                w.end_object()
+            }
+            w.end_array()
+        },
+        _ => write_canonical_value(mut w, value),
+    }
+}
+
+priv fn write_unreadable_redacted_record(
+    mut w: std.json.Writer,
+    fields: Vec<Field>,
+    value: std.json.Value,
+    actor_actions: Vec<str>,
+    depth: u64,
+) {
+    w.begin_object()
+    if depth > MAX_NESTING_DEPTH {
+        w.end_object()
+        return
+    }
+    for field in fields {
+        if !field.can_read(actor_actions) { continue }
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        w.key(field.key)
+        write_redacted_field_value(mut w, field, fv, actor_actions, depth)
+    }
+    w.end_object()
+}
+
+/// Redact fields that `actor_actions` cannot read across top-level fields, nested `record`s,
+/// and `composition` Parts.
+pub fn Schema.redact_unreadable_value(schema: Schema, value: std.json.Value, actor_actions: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    write_unreadable_redacted_record(mut w, schema.fields, value, actor_actions, 0)
+    w.finish()
+}
+
+/// Parse `raw` strictly and redact every field unreadable by `actor_actions`.
+pub fn Schema.redact_unreadable_json(schema: Schema, raw: str, actor_actions: Vec<str>) -> str fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.redact_unreadable_value(value, actor_actions)
+}
+
+priv fn write_public_field_value(
+    mut w: std.json.Writer,
+    field: Field,
+    value: std.json.Value,
+    depth: u64,
+) {
+    match field.kind {
+        .Record(nested) => {
+            write_public_record(mut w, nested, value, depth + 1)
+        },
+        .Composition(c) => {
+            let .List { items } = value else {
+                write_canonical_value(mut w, value)
+                return
+            }
+            w.begin_array()
+            for i in 0..items.len() {
+                let item = items.get(i)
+                let pid = match lookup_object_field(item, "id") {
+                    .Some(std.json.Value.Str { value: existing }) => existing,
+                    _ => "",
+                }
+                let k_str = match lookup_object_field(item, "kind") {
+                    .Some(std.json.Value.Str { value: ks }) => ks,
+                    _ => "",
+                }
+                w.begin_object()
+                w.field_str("id", pid)
+                w.field_str("kind", k_str)
+                w.key("value")
+                match (find_part_kind(c.parts, k_str), lookup_object_field(item, "value")) {
+                    (.Some(part_idx), .Some(v_val)) => {
+                        write_public_record(mut w, c.parts[part_idx].fields, v_val, depth + 1)
+                    },
+                    (_, .Some(v_val)) => write_canonical_value(mut w, v_val),
+                    _ => {
+                        w.begin_object()
+                        w.end_object()
+                    },
+                }
+                w.end_object()
+            }
+            w.end_array()
+        },
+        _ => write_canonical_value(mut w, value),
+    }
+}
+
+priv fn write_public_record(
+    mut w: std.json.Writer,
+    fields: Vec<Field>,
+    value: std.json.Value,
+    depth: u64,
+) {
+    w.begin_object()
+    if depth > MAX_NESTING_DEPTH {
+        w.end_object()
+        return
+    }
+    for field in fields {
+        if !field.public { continue }
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        w.key(field.key)
+        write_public_field_value(mut w, field, fv, depth)
+    }
+    w.end_object()
+}
+
+/// Project a revision value for public delivery (`/v1/delivery` and `ResolveContext.Public`),
+/// retaining ONLY fields explicitly configured with `public: true` (default deny).
+pub fn Schema.redact_non_public_value(schema: Schema, value: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    write_public_record(mut w, schema.fields, value, 0)
+    w.finish()
+}
+
+/// Parse `raw` strictly and retain ONLY fields explicitly configured with `public: true`.
+pub fn Schema.redact_non_public_json(schema: Schema, raw: str) -> str fails { ValidationError } {
+    let value = parse_json_strict(raw)?
+    schema.redact_non_public_value(value)
+}
+
+// ---------------------------------------------------------------------------
+// Write enforcement and server-side protected-field preservation
+// ---------------------------------------------------------------------------
+
+priv struct ExistingPart {
+    priv kind: str,
+    priv value: std.json.Value,
+}
+
+priv fn collect_existing_parts_record(
+    fields: Vec<Field>,
+    value: std.json.Value,
+    mut out: Map<str, ExistingPart>,
+    depth: u64,
+) {
+    if depth > MAX_NESTING_DEPTH { return }
+    for field in fields {
+        let .Some(fv) = lookup_object_field(value, field.key) else { continue }
+        match field.kind {
+            .Record(nested) => collect_existing_parts_record(nested, fv, mut out, depth + 1),
+            .Composition(c) => {
+                let .List { items } = fv else { continue }
+                for i in 0..items.len() {
+                    let item = items.get(i)
+                    let pid = match lookup_object_field(item, "id") {
+                        .Some(std.json.Value.Str { value: s }) => s,
+                        _ => "",
+                    }
+                    let k_str = match lookup_object_field(item, "kind") {
+                        .Some(std.json.Value.Str { value: s }) => s,
+                        _ => "",
+                    }
+                    if lookup_object_field(item, "value") is .Some(v_val) {
+                        if !pid.is_empty() && !k_str.is_empty() {
+                            out.insert(pid.clone(), ExistingPart { kind: k_str.clone(), value: v_val.clone() })
+                        }
+                        if find_part_kind(c.parts, k_str) is .Some(part_idx) {
+                            collect_existing_parts_record(c.parts[part_idx].fields, v_val, mut out, depth + 1)
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn count_object_key(value: std.json.Value, key: str) -> u64 {
+    let .Object { keys, values } = value else { return 0 }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    let found: u64 = 0
+    for i in 0..count {
+        if keys.get(i) == key { found += 1 }
+    }
+    found
+}
+
+/// True when `existing_val` contains any populated subfield that is non-writable by the caller
+/// (hidden or read-only), preventing an editor from wiping protected nested data by omitting a parent container.
+priv fn record_has_protected_values(
+    fields: Vec<Field>,
+    existing_val: std.json.Value,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+    parent_editable: bool,
+    depth: u64,
+) -> bool {
+    if depth > MAX_NESTING_DEPTH { return false }
+    for field in fields {
+        let .Some(ext_fv) = lookup_object_field(existing_val, field.key) else { continue }
+        let writable = parent_editable && field.can_write(actor_actions, base_can_edit)
+        if !writable { return true }
+        match field.kind {
+            .Record(nested) => {
+                if record_has_protected_values(nested, ext_fv, actor_actions, base_can_edit, true, depth + 1) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Scan an incoming Composition array on a read-only Composition field to check whether the caller
+/// attempted to supply any hidden subfield inside a Part (reporting the exact nested JSON Pointer).
+priv fn reject_hidden_in_composition(
+    c: CompositionConstraints,
+    inc_val: std.json.Value,
+    base_path: str,
+    actor_actions: Vec<str>,
+    depth: u64,
+) fails { FieldPermissionError } {
+    if depth > MAX_NESTING_DEPTH { return }
+    let .List { items } = inc_val else { return }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let item_path = pointer_push(base_path, std.text.show(i))
+        let k_str = match lookup_object_field(item, "kind") {
+            .Some(std.json.Value.Str { value: s }) => s,
+            _ => "",
+        }
+        let .Some(part_idx) = find_part_kind(c.parts, k_str) else { continue }
+        let .Some(v_val) = lookup_object_field(item, "value") else { continue }
+        reject_hidden_in_record(c.parts[part_idx].fields, v_val, pointer_push(item_path, "value"), actor_actions, depth + 1)?
+    }
+}
+
+priv fn reject_hidden_in_record(
+    fields: Vec<Field>,
+    inc_val: std.json.Value,
+    base_path: str,
+    actor_actions: Vec<str>,
+    depth: u64,
+) fails { FieldPermissionError } {
+    if depth > MAX_NESTING_DEPTH { return }
+    if !(inc_val is .Object { .. }) { return }
+    for field in fields {
+        let field_path = pointer_push(base_path, field.key)
+        if !field.can_read(actor_actions) {
+            if count_object_key(inc_val, field.key) > 0 {
+                fail field_forbidden(field_path, "field is not readable or writable by caller")
+            }
+            continue
+        }
+        let .Some(fv) = lookup_object_field(inc_val, field.key) else { continue }
+        match field.kind {
+            .Record(nested) => reject_hidden_in_record(nested, fv, field_path, actor_actions, depth + 1)?,
+            .Composition(c) => reject_hidden_in_composition(c, fv, field_path, actor_actions, depth + 1)?,
+            _ => (),
+        }
+    }
+}
+
+priv fn merge_composition_writes(
+    c: CompositionConstraints,
+    inc_val: std.json.Value,
+    existing_parts: Map<str, ExistingPart>,
+    base_path: str,
+    depth: u64,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+) -> std.json.Value fails { FieldPermissionError } {
+    if depth + 1 > MAX_NESTING_DEPTH { return inc_val.clone() }
+    let .List { items } = inc_val else { return inc_val.clone() }
+    let out_items: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let item_path = pointer_push(base_path, std.text.show(i))
+        let .Object { keys, values } = item else {
+            out_items.push(item.clone())
+            continue
+        }
+        let k_str = match lookup_object_field(item, "kind") {
+            .Some(std.json.Value.Str { value: s }) => s,
+            _ => "",
+        }
+        let .Some(part_idx) = find_part_kind(c.parts, k_str) else {
+            out_items.push(item.clone())
+            continue
+        }
+        let ext_part_val: Option<std.json.Value> = match lookup_object_field(item, "id") {
+            .Some(std.json.Value.Str { value: pid }) => {
+                match existing_parts.lookup(pid) {
+                    .Some(ep) => if ep.kind == k_str { .Some(ep.value) } else { .None },
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        }
+        let part_fields = c.parts[part_idx].fields
+        let out_keys: Vec<str> = []
+        let out_vals: Vec<std.json.Value> = []
+        let count = std.num.min<u64>(keys.len(), values.len())
+        let seen_value = false
+        for j in 0..count {
+            let k = keys.get(j)
+            let v = values.get(j)
+            out_keys.push(k.clone())
+            if k == "value" && !seen_value {
+                seen_value = true
+                if v is .Object { .. } {
+                    let merged_val = merge_record_writes(
+                        part_fields,
+                        v,
+                        ext_part_val,
+                        existing_parts,
+                        pointer_push(item_path, "value"),
+                        depth + 1,
+                        actor_actions,
+                        base_can_edit,
+                        true,
+                    )?
+                    out_vals.push(merged_val)
+                } else {
+                    out_vals.push(v.clone())
+                }
+            } else {
+                out_vals.push(v.clone())
+            }
+        }
+        out_items.push(std.json.Value.Object { keys: out_keys.items, values: out_vals.items })
+    }
+    std.json.Value.List { items: out_items.items }
+}
+
+priv fn merge_record_writes(
+    fields: Vec<Field>,
+    inc_obj: std.json.Value,
+    existing_opt: Option<std.json.Value>,
+    existing_parts: Map<str, ExistingPart>,
+    base_path: str,
+    depth: u64,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+    parent_editable: bool,
+) -> std.json.Value fails { FieldPermissionError } {
+    if depth > MAX_NESTING_DEPTH { return inc_obj.clone() }
+    let .Object { keys, values } = inc_obj else { return inc_obj.clone() }
+
+    let known: Set<str> = Set.new()
+    for f in fields { let _ = known.insert(f.key.clone()) }
+
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<std.json.Value> = []
+
+    for field in fields {
+        let field_path = pointer_push(base_path, field.key)
+        let readable = field.can_read(actor_actions)
+        let writable = parent_editable && field.can_write(actor_actions, base_can_edit)
+        let inc_count = count_object_key(inc_obj, field.key)
+        let inc_opt = lookup_object_field(inc_obj, field.key)
+        let ext_opt: Option<std.json.Value> = match existing_opt {
+            .Some(ev) => lookup_object_field(ev, field.key),
+            .None => .None,
+        }
+
+        if !readable {
+            // Hidden field: reject ANY submission (no equality oracle); preserve server value on omission.
+            if inc_count > 0 {
+                fail field_forbidden(field_path, "field is not readable or writable by caller")
+            }
+            if ext_opt is .Some(ext_val) {
+                out_keys.push(field.key.clone())
+                out_vals.push(ext_val)
+            }
+            continue
+        }
+
+        if !writable {
+            // Read-only field: reject writes on create or changes on update; preserve server value.
+            if inc_count == 0 {
+                if ext_opt is .Some(ext_val) {
+                    out_keys.push(field.key.clone())
+                    out_vals.push(ext_val)
+                }
+                continue
+            }
+            if inc_count > 1 {
+                fail field_forbidden(field_path, "field is read-only for caller")
+            }
+            let .Some(inc_val) = inc_opt else { continue }
+            let .Some(ext_val) = ext_opt else {
+                fail field_forbidden(field_path, "field is read-only for caller")
+            }
+            match field.kind {
+                .Record(nested) => {
+                    if !(inc_val is .Object { .. }) {
+                        fail field_forbidden(field_path, "field is read-only for caller")
+                    }
+                    // Reject any unknown property added to a read-only record.
+                    let .Object { keys: sub_keys, .. } = inc_val else {
+                        fail field_forbidden(field_path, "field is read-only for caller")
+                    }
+                    let sub_known: Set<str> = Set.new()
+                    for sf in nested { let _ = sub_known.insert(sf.key.clone()) }
+                    for i in 0..sub_keys.len() {
+                        let sk = sub_keys.get(i)
+                        if !sub_known.contains(sk) {
+                            fail field_forbidden(pointer_push(field_path, sk), "field is read-only for caller")
+                        }
+                    }
+                    let merged_sub = merge_record_writes(
+                        nested,
+                        inc_val,
+                        .Some(ext_val),
+                        existing_parts,
+                        field_path,
+                        depth + 1,
+                        actor_actions,
+                        base_can_edit,
+                        false,
+                    )?
+                    out_keys.push(field.key.clone())
+                    out_vals.push(merged_sub)
+                },
+                .Composition(c) => {
+                    reject_hidden_in_composition(c, inc_val, field_path, actor_actions, depth + 1)?
+                    let w_vis = std.json.Writer.new()
+                    write_redacted_field_value(mut w_vis, field, ext_val, actor_actions, depth)
+                    let visible_existing = w_vis.finish()
+                    if canonical_json_str(inc_val) != visible_existing {
+                        fail field_forbidden(field_path, "field is read-only for caller")
+                    }
+                    out_keys.push(field.key.clone())
+                    out_vals.push(ext_val)
+                },
+                _ => {
+                    if canonical_json_str(inc_val) != canonical_json_str(ext_val) {
+                        fail field_forbidden(field_path, "field is read-only for caller")
+                    }
+                    out_keys.push(field.key.clone())
+                    out_vals.push(ext_val)
+                },
+            }
+            continue
+        }
+
+        // Editable field (`readable && writable`).
+        if inc_count == 0 {
+            if ext_opt is .Some(ext_val) {
+                if field.kind is .Record(nested) {
+                    if record_has_protected_values(nested, ext_val, actor_actions, base_can_edit, true, depth + 1) {
+                        fail field_forbidden(field_path, "cannot remove record containing protected fields")
+                    }
+                }
+            }
+            continue
+        }
+        if inc_count > 1 {
+            // Preserve duplicate keys on editable fields so downstream schema validation reports `duplicate_property`.
+            let total_entries = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..total_entries {
+                if keys.get(i) == field.key {
+                    out_keys.push(field.key.clone())
+                    out_vals.push(values.get(i).clone())
+                }
+            }
+            continue
+        }
+        let .Some(inc_val) = inc_opt else { continue }
+        match field.kind {
+            .Record(nested) => {
+                if inc_val is .Object { .. } {
+                    let merged_sub = merge_record_writes(
+                        nested,
+                        inc_val,
+                        ext_opt,
+                        existing_parts,
+                        field_path,
+                        depth + 1,
+                        actor_actions,
+                        base_can_edit,
+                        true,
+                    )?
+                    out_keys.push(field.key.clone())
+                    out_vals.push(merged_sub)
+                } else {
+                    out_keys.push(field.key.clone())
+                    out_vals.push(inc_val)
+                }
+            },
+            .Composition(c) => {
+                let merged_comp = merge_composition_writes(
+                    c,
+                    inc_val,
+                    existing_parts,
+                    field_path,
+                    depth,
+                    actor_actions,
+                    base_can_edit,
+                )?
+                out_keys.push(field.key.clone())
+                out_vals.push(merged_comp)
+            },
+            _ => {
+                out_keys.push(field.key.clone())
+                out_vals.push(inc_val)
+            },
+        }
+    }
+
+    // Preserve unknown keys so downstream schema validation still rejects `unknown_property`.
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let k = keys.get(i)
+        if !known.contains(k) {
+            out_keys.push(k.clone())
+            out_vals.push(values.get(i).clone())
+        }
+    }
+
+    std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+}
+
+/// Enforce per-field read/write permissions on an incoming draft JSON payload and merge preserved
+/// server-side protected field values from `existing_raw` (when updating an existing Entry).
+/// Fails with `FieldPermissionError` (mapped to HTTP `403`) containing the exact RFC 6901 JSON
+/// Pointer relative to the content document whenever the caller attempts to write a hidden or
+/// read-only field (at top level, inside a nested `record`, or inside a Composition Part).
+pub fn Schema.enforce_and_merge_writes(
+    schema: Schema,
+    incoming_raw: str,
+    existing_raw: Option<str>,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+) -> std.json.Value fails { ValidationError, FieldPermissionError } {
+    let incoming_val = parse_json_strict(incoming_raw)?
+    if !(incoming_val is .Object { .. }) {
+        return incoming_val
+    }
+    let existing_opt: Option<std.json.Value> = match existing_raw {
+        .Some(raw) => {
+            let parsed = try parse_json_strict(raw)
+            parsed.ok()
+        },
+        .None => .None,
+    }
+    let existing_parts: Map<str, ExistingPart> = Map.new()
+    if existing_opt is .Some(ev) {
+        collect_existing_parts_record(schema.fields, ev, mut existing_parts, 0)
+    }
+    merge_record_writes(
+        schema.fields,
+        incoming_val,
+        existing_opt,
+        existing_parts,
+        "",
+        0,
+        actor_actions,
+        base_can_edit,
+        true,
+    )?
+}
+
+/// True when the field at RFC 6901 JSON Pointer `pointer` (relative to the content document,
+/// e.g. `"/featured"`, `"/author/bio"`, `"/body/0/value/target"`, `"/body/blocks/0/..."`)
+/// is writable by `actor_actions` / `base_can_edit`.
+pub fn Schema.is_pointer_writable(
+    schema: Schema,
+    pointer: str,
+    actor_actions: Vec<str>,
+    base_can_edit: bool,
+) -> bool {
+    if !pointer.starts_with("/") { return base_can_edit }
+    let rest = pointer[1..pointer.len()].clone()
+    let parts = rest.split("/")
+    let fields = schema.fields.clone()
+    let idx: u64 = 0
+    let parent_editable = true
+    while idx < parts.len() {
+        let seg = parts[idx].replace("~1", "/").replace("~0", "~")
+        let matched: Option<Field> = .None
+        for f in fields {
+            if f.key == seg {
+                matched = .Some(f.clone())
+                break
+            }
+        }
+        let .Some(field) = matched else { return parent_editable && base_can_edit }
+        let editable = parent_editable && field.can_write(actor_actions, base_can_edit)
+        if !editable { return false }
+        idx += 1
+        if idx >= parts.len() { return true }
+        match field.kind {
+            .Record(nested) => {
+                fields = nested
+                parent_editable = editable
+            },
+            .Composition(_) => {
+                // Composition paths are `/<field>/<index>/value/<sub_field>...`.
+                // Conservative fallback: if we cannot resolve Part kind from path alone, treat as writable.
+                return true
+            },
+            _ => return true,
+        }
+    }
+    parent_editable && base_can_edit
+}

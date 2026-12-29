@@ -1,0 +1,299 @@
+namespace sanguine.schema
+
+test "field policy configuration validates actions, defaults public to false, and round-trips canonical JSON" {
+    // Default Field.public is false (deny by default for public delivery).
+    let default_field = Field {
+        key: "note",
+        label: "Note",
+        kind: .Text(TextConstraints {}),
+    }
+    assert !default_field.public
+    assert default_field.read_actions.is_empty()
+    assert default_field.write_actions.is_empty()
+
+    // Invalid and duplicate policy action names are rejected on registration.
+    let bad_read = Schema {
+        type_key: "policy_bad_read",
+        version: 1,
+        label: "Bad Read",
+        fields: [
+            Field {
+                key: "secret",
+                label: "Secret",
+                read_actions: ["superadmin"],
+                kind: .Text(TextConstraints {}),
+            },
+        ],
+    }
+    let reg = Registry.new()
+    assert (try reg.register(bad_read)) is .Err(.InvalidPolicyAction { path: "/secret/read_actions", action: "superadmin" })
+
+    let dup_write = Schema {
+        type_key: "policy_dup_write",
+        version: 1,
+        label: "Dup Write",
+        fields: [
+            Field {
+                key: "status",
+                label: "Status",
+                write_actions: ["review", "review"],
+                kind: .Text(TextConstraints {}),
+            },
+        ],
+    }
+    assert (try reg.register(dup_write)) is .Err(.DuplicatePolicyAction { path: "/status/write_actions", action: "review" })
+
+    // Canonical JSON round-trip preserves public, read_actions, and write_actions across top-level,
+    // nested record, and Composition Part fields.
+    let article = article_v1()
+    let article_json = article.to_json()
+    assert article_json.contains(r#""public":false,"read_actions":["admin"],"required":false,"write_actions":["admin"]"#)
+    assert article_json.contains(r#""key":"editorial_status","kind":"enum","label":"Editorial Status","public":false,"required":false,"write_actions":["review","admin"]"#)
+    assert Schema.from_json(article_json)? == article
+
+    let page = page_v1()
+    let page_json = page.to_json()
+    assert page_json.contains(r#""key":"internal_note""#)
+    assert page_json.contains(r#""key":"review_note""#)
+    assert Schema.from_json(page_json)? == page
+}
+
+test "permitted schema JSON filters hidden fields and annotates editable and public recursively" {
+    let article = article_v1()
+    let author_actions: Vec<str> = ["create", "edit_own", "view_draft"]
+    let reviewer_actions: Vec<str> = ["create", "edit_own", "review", "view_draft"]
+    let admin_actions: Vec<str> = [
+        "admin", "audit", "create", "delete", "edit_any", "edit_own",
+        "move", "preview", "publish", "review", "view_draft",
+    ]
+    let viewer_actions: Vec<str> = ["view_draft"]
+
+    let author_json = article.to_permitted_json(PermittedView { actions: author_actions.clone(), base_can_edit: true, policy_version: 2 }, [1])
+    assert author_json.contains(r#""key":"title""#)
+    assert author_json.contains(r#""editable":true,"help":"Headline shown to readers.","key":"title","kind":"text","label":"Title","public":true,"required":true"#)
+    assert author_json.contains(r#""editable":false,"help":"Internal review state editable only by reviewers or administrators.","key":"editorial_status""#)
+    assert author_json.contains(r#""editable":false,"help":"Administrator-controlled author verification badge.","key":"verified""#)
+    // Hidden fields must not appear anywhere in author's schema description.
+    assert !author_json.contains("internal_notes")
+    assert !author_json.contains("internal_email")
+    assert !author_json.contains("read_actions")
+    assert !author_json.contains("write_actions")
+
+    // Reviewer can edit editorial_status, still cannot edit verified or see admin-hidden fields.
+    let reviewer_json = article.to_permitted_json(PermittedView { actions: reviewer_actions, base_can_edit: true, policy_version: 3 }, [1])
+    assert reviewer_json.contains(r#""editable":true,"help":"Internal review state editable only by reviewers or administrators.","key":"editorial_status""#)
+    assert reviewer_json.contains(r#""editable":false,"help":"Administrator-controlled author verification badge.","key":"verified""#)
+    assert !reviewer_json.contains("internal_notes")
+    assert !reviewer_json.contains("internal_email")
+
+    // Admin sees every field with editable: true.
+    let admin_json = article.to_permitted_json(PermittedView { actions: admin_actions.clone(), base_can_edit: true, policy_version: 3 }, [1])
+    assert admin_json.contains(r#""editable":true,"help":"Private administrator notes hidden from standard authors and public delivery.","key":"internal_notes""#)
+    assert admin_json.contains(r#""editable":true,"help":"Private administrator-only contact email for the author.","key":"internal_email""#)
+    assert admin_json.contains(r#""editable":true,"help":"Administrator-controlled author verification badge.","key":"verified""#)
+
+    // Read-only viewer sees non-hidden fields with editable: false.
+    let viewer_json = article.to_permitted_json(PermittedView { actions: viewer_actions, base_can_edit: false, policy_version: 3 }, [1])
+    assert !viewer_json.contains(r#""editable":true"#)
+    assert !viewer_json.contains("internal_notes")
+
+    // Composition Part fields inherit visibility and editability filtering.
+    let page = page_v1()
+    let page_author = page.to_permitted_json(PermittedView { actions: author_actions, base_can_edit: true, policy_version: 2 }, [1])
+    assert page_author.contains(r#""editable":false,"help":"Internal reviewer note read-only to authors.","key":"review_note""#)
+    assert !page_author.contains("internal_note")
+    let page_admin = page.to_permitted_json(PermittedView { actions: admin_actions, base_can_edit: true, policy_version: 2 }, [1])
+    assert page_admin.contains(r#""editable":true,"help":"Administrator-only note hidden from authors and public delivery.","key":"internal_note""#)
+}
+
+test "read redaction and public delivery projection enforce read_actions and default-deny public flag" {
+    let article = article_v1()
+    let full_doc = r#"{"title":"Release","reading_minutes":4,"featured":true,"category":"release","editorial_status":"approved","internal_notes":"Top secret memo","author":{"name":"Ada","verified":true,"internal_email":"ada@internal.example"}}"#
+    let author_actions: Vec<str> = ["edit_own", "view_draft"]
+    let admin_actions: Vec<str> = ["admin", "edit_any", "view_draft"]
+
+    let for_author = article.redact_unreadable_json(full_doc, author_actions)?
+    assert for_author.contains("Release")
+    assert for_author.contains("approved")
+    assert for_author.contains(r#""verified":true"#)
+    assert !for_author.contains("internal_notes")
+    assert !for_author.contains("Top secret memo")
+    assert !for_author.contains("internal_email")
+    assert !for_author.contains("ada@internal.example")
+
+    let for_admin = article.redact_unreadable_json(full_doc, admin_actions)?
+    assert for_admin.contains("Top secret memo")
+    assert for_admin.contains("ada@internal.example")
+
+    // Public delivery projection keeps ONLY fields explicitly marked public: true.
+    let for_public = article.redact_non_public_json(full_doc)?
+    assert for_public.contains("Release")
+    assert for_public.contains(r#""verified":true"#)
+    assert !for_public.contains("editorial_status")
+    assert !for_public.contains("approved")
+    assert !for_public.contains("internal_notes")
+    assert !for_public.contains("Top secret memo")
+    assert !for_public.contains("internal_email")
+    assert !for_public.contains("ada@internal.example")
+
+    // Composition Part redaction & public projection.
+    let page = page_v1()
+    let full_page = r#"{"title":"Guide","body":[{"id":"h1","kind":"heading","value":{"level":2,"text":"Intro"}},{"id":"c1","kind":"callout","value":{"tone":"info","text":"Public tip","review_note":"Checked","internal_note":"Secret"}}]}"#
+    let page_author = page.redact_unreadable_json(full_page, author_actions)?
+    assert page_author.contains("Checked")
+    assert !page_author.contains("internal_note")
+    assert !page_author.contains("Secret")
+
+    let page_public = page.redact_non_public_json(full_page)?
+    assert page_public.contains("Public tip")
+    assert !page_public.contains("review_note")
+    assert !page_public.contains("Checked")
+    assert !page_public.contains("internal_note")
+    assert !page_public.contains("Secret")
+}
+
+priv fn expect_field_forbidden_path(
+    schema: Schema,
+    incoming: str,
+    existing: Option<str>,
+    actions: Vec<str>,
+    base_can_edit: bool,
+) -> str fails { ValidationError } {
+    let _ = schema.enforce_and_merge_writes(incoming, existing, actions, base_can_edit) catch {
+        FieldPermissionError { code, path, .. } => {
+            assert code == "field_forbidden"
+            return path
+        },
+        _ => ?,
+    }
+    assert false
+    ""
+}
+
+test "write enforcement rejects hidden/read-only writes with exact JSON pointers and preserves server values" {
+    provide { std.sys.Random.Live } {
+    let article = article_v1()
+    let author_actions: Vec<str> = ["create", "edit_own", "view_draft"]
+    let existing = r#"{"title":"Launch","reading_minutes":5,"featured":false,"category":"release","editorial_status":"approved","internal_notes":"Embargo Friday","author":{"name":"Ada","verified":true,"internal_email":"ada@secret.local"}}"#
+
+    // 1. Permitted edit omitting hidden + read-only fields preserves ALL protected server values untouched.
+    let edit_omitted = r#"{"title":"Launch v2","reading_minutes":6,"featured":false,"category":"release","author":{"name":"Ada Lovelace"}}"#
+    let merged1 = article.enforce_and_merge_writes(edit_omitted, .Some(existing.clone()), author_actions, true)?
+    let norm1 = article.normalize_value(merged1)?
+    assert norm1.contains(r#""title":"Launch v2""#)
+    assert norm1.contains(r#""editorial_status":"approved""#)
+    assert norm1.contains(r#""internal_notes":"Embargo Friday""#)
+    assert norm1.contains(r#""verified":true"#)
+    assert norm1.contains(r#""internal_email":"ada@secret.local""#)
+
+    // 2. Permitted edit echoing unchanged read-only fields preserves hidden values untouched.
+    let edit_echoed = r#"{"title":"Launch v3","reading_minutes":6,"featured":false,"category":"release","editorial_status":"approved","author":{"name":"Ada Lovelace","verified":true}}"#
+    let merged2 = article.enforce_and_merge_writes(edit_echoed, .Some(existing.clone()), author_actions, true)?
+    let norm2 = article.normalize_value(merged2)?
+    assert norm2.contains(r#""title":"Launch v3""#)
+    assert norm2.contains(r#""internal_notes":"Embargo Friday""#)
+    assert norm2.contains(r#""internal_email":"ada@secret.local""#)
+
+    // 3. Direct write to read-only top-level field -> FieldPermissionError at /editorial_status.
+    let bad_ro = r#"{"title":"Launch","reading_minutes":5,"featured":false,"category":"release","editorial_status":"draft","author":{"name":"Ada"}}"#
+    assert expect_field_forbidden_path(article, bad_ro, .Some(existing.clone()), author_actions, true)? == "/editorial_status"
+
+    // 4. Direct write to hidden top-level field (EVEN matching server value -> no oracle) -> /internal_notes.
+    let bad_hidden = r#"{"title":"Launch","reading_minutes":5,"featured":false,"category":"release","internal_notes":"Embargo Friday","author":{"name":"Ada"}}"#
+    assert expect_field_forbidden_path(article, bad_hidden, .Some(existing.clone()), author_actions, true)? == "/internal_notes"
+
+    // 5. Nested record read-only and hidden writes -> /author/verified and /author/internal_email.
+    let bad_nested_ro = r#"{"title":"Launch","reading_minutes":5,"featured":false,"category":"release","author":{"name":"Ada","verified":false}}"#
+    assert expect_field_forbidden_path(article, bad_nested_ro, .Some(existing.clone()), author_actions, true)? == "/author/verified"
+
+    let bad_nested_hidden = r#"{"title":"Launch","reading_minutes":5,"featured":false,"category":"release","author":{"name":"Ada","internal_email":"x@y"}}"#
+    assert expect_field_forbidden_path(article, bad_nested_hidden, .Some(existing.clone()), author_actions, true)? == "/author/internal_email"
+
+    // 6. Create (no existing value): setting read-only field fails with /editorial_status.
+    let bad_create_ro = r#"{"title":"New","reading_minutes":3,"featured":false,"category":"news","editorial_status":"approved","author":{"name":"Ada"}}"#
+    assert expect_field_forbidden_path(article, bad_create_ro, .None, author_actions, true)? == "/editorial_status"
+
+    // 7. Composition Part protected-field preservation and rejection at exact nested pointer.
+    let page = page_v1()
+    let existing_page = r#"{"title":"Docs","body":[{"id":"h1","kind":"heading","value":{"level":2,"text":"Start"}},{"id":"c1","kind":"callout","value":{"tone":"info","text":"Original","review_note":"OK","internal_note":"AdminOnly"}}]}"#
+    let edit_page = r#"{"title":"Docs v2","body":[{"id":"h1","kind":"heading","value":{"level":2,"text":"Start"}},{"id":"c1","kind":"callout","value":{"tone":"warning","text":"Updated"}}]}"#
+    let merged_page = page.enforce_and_merge_writes(edit_page, .Some(existing_page.clone()), author_actions, true)?
+    let norm_page = page.normalize_value(merged_page)?
+    assert norm_page.contains(r#""text":"Updated""#)
+    assert norm_page.contains(r#""review_note":"OK""#)
+    assert norm_page.contains(r#""internal_note":"AdminOnly""#)
+
+    let bad_part_ro = r#"{"title":"Docs","body":[{"id":"h1","kind":"heading","value":{"level":2,"text":"Start"}},{"id":"c1","kind":"callout","value":{"tone":"info","text":"Original","review_note":"Tampered"}}]}"#
+    assert expect_field_forbidden_path(page, bad_part_ro, .Some(existing_page.clone()), author_actions, true)? == "/body/1/value/review_note"
+
+    let bad_part_hidden = r#"{"title":"Docs","body":[{"id":"h1","kind":"heading","value":{"level":2,"text":"Start"}},{"id":"c1","kind":"callout","value":{"tone":"info","text":"Original","internal_note":"AdminOnly"}}]}"#
+    assert expect_field_forbidden_path(page, bad_part_hidden, .Some(existing_page.clone()), author_actions, true)? == "/body/1/value/internal_note"
+    }
+}
+
+test "public delivery resolver omits default-deny non-public fields and does not expand hidden references" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+
+        let reg = Registry.new()
+        reg.register(index_v1())?
+        reg.register(callout_v1())?
+        let mixed = Schema {
+            type_key: "mixed_public",
+            version: 1,
+            label: "Mixed Public",
+            fields: [
+                Field {
+                    key: "title",
+                    label: "Title",
+                    required: true,
+                    public: true,
+                    kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160) }),
+                },
+                Field {
+                    key: "private_memo",
+                    label: "Private Memo",
+                    required: false,
+                    // public omitted -> defaults to false (default deny)
+                    kind: .Text(TextConstraints { max_length: .Some(500) }),
+                },
+                Field {
+                    key: "private_ref",
+                    label: "Private Ref",
+                    required: false,
+                    // public omitted -> defaults to false (must NOT expand in Public delivery!)
+                    kind: .EntryRef(EntryRefConstraints { allowed_types: ["callout"], multiple: false }),
+                },
+            ],
+        }
+        reg.register(mixed)?
+
+        let root = sanguine.entries.create_space_typed(mut db, reg, "en", "index", sanguine.entries.Draft {
+            slug: "", author_id: "editor", created_ms: 100, schema_version: 1, content: r#"{"title":"Root"}"#,
+        })?
+        let root = sanguine.entries.publish_typed(mut db, reg, root.key, root.version, root.draft_id)?
+        let target = sanguine.entries.create_typed(mut db, reg, root.key, "en", "callout", sanguine.entries.Draft {
+            slug: "c1", author_id: "editor", created_ms: 100, schema_version: 1,
+            content: r#"{"tone":"info","heading":"Internal Banner","body":"Not linked publicly"}"#,
+        })?
+        let target = sanguine.entries.publish_typed(mut db, reg, target.key, target.version, target.draft_id)?
+
+        let payload = "{\"title\":\"Public Title\",\"private_memo\":\"DO_NOT_LEAK\",\"private_ref\":\"${target.key.id}\"}"
+        let item = sanguine.entries.create_typed(mut db, reg, root.key, "en", "mixed_public", sanguine.entries.Draft {
+            slug: "item", author_id: "editor", created_ms: 100, schema_version: 1, content: payload,
+        })?
+        let item = sanguine.entries.publish_typed(mut db, reg, item.key, item.version, item.draft_id)?
+
+        let doc = sanguine.entries.resolve(mut db, reg, item.key, sanguine.entries.ResolveOptions {
+            context: .Public,
+            expand_depth: 2,
+        })?
+        assert doc.root.content.contains("Public Title")
+        assert !doc.root.content.contains("private_memo")
+        assert !doc.root.content.contains("DO_NOT_LEAK")
+        assert !doc.root.content.contains("private_ref")
+        assert !doc.root.content.contains(target.key.id)
+        assert doc.included.is_empty()
+    }
+}

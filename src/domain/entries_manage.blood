@@ -167,12 +167,12 @@ priv fn unknown_schema_error() -> sanguine.schema.ValidationError {
 /// Enforce an action on a specific Entry ID in `actor.space_id`.
 /// Returns identical `Error.Missing` for nonexistent, cross-Space, and non-visible unauthorized IDs.
 /// Returns `Error.Forbidden` when the caller holds `view_draft` on the Entry but lacks the write action.
-priv fn require_entry_permission(
+priv fn require_entry_permission_with_caps(
     mut db: sanguine.storage.Connection,
     actor: sanguine.identity.Identity,
     entry_id: str,
     action: str,
-) -> Entry needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+) -> (Entry, sanguine.policy.Capabilities) needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     if actor.scope != "manage" { fail .Forbidden }
     if !sanguine.schema.valid_entry_id(entry_id) { fail .Missing }
     let key = Key { space_id: actor.space_id.clone(), id: entry_id.clone() }
@@ -193,6 +193,16 @@ priv fn require_entry_permission(
         }
         fail .Missing
     }
+    (entry, caps)
+}
+
+priv fn require_entry_permission(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    action: str,
+) -> Entry needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let (entry, _) = require_entry_permission_with_caps(mut db, actor, entry_id, action)?
     entry
 }
 
@@ -282,11 +292,24 @@ priv fn authorized_breadcrumbs(
 
 priv fn build_entry_detail(
     mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
     actor: sanguine.identity.Identity,
     entry: Entry,
 ) -> EntryDetail needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let rev = revision(mut db, entry.key, entry.draft_id)?
     let crumbs = authorized_breadcrumbs(mut db, actor, entry)?
+    let caps = sanguine.policy.effective(
+        mut db,
+        actor.space_id,
+        actor.principal_id,
+        sanguine.policy.Scope { kind: "entry", id: entry.key.id.clone() },
+    )?
+    let visible_content = match registry.get(entry.type_key, rev.snapshot.schema_version) {
+        .Some(schema) => schema.redact_unreadable_json(rev.snapshot.content, caps.actions) catch {
+            sanguine.schema.ValidationError { .. } => "{}",
+        },
+        .None => "{}",
+    }
     EntryDetail {
         id: entry.key.id.clone(),
         space_id: entry.key.space_id.clone(),
@@ -306,14 +329,15 @@ priv fn build_entry_detail(
         author_id: rev.snapshot.author_id.clone(),
         created_ms: rev.snapshot.created_ms,
         breadcrumbs: crumbs,
-        content: rev.snapshot.content.clone(),
+        content: visible_content,
     }
 }
 
 /// Authenticated child Entry creation executed inside one SQLite write transaction.
-/// Enforces `create` on destination parent, validates typed content (including nested
-/// Compositions, rich text, and Entry references with live `view_draft`), shifts siblings
-/// when an explicit `position` is given, indexes reverse usage, and records audit/outbox rows.
+/// Enforces `create` on destination parent, enforces per-field write permissions, validates
+/// typed content (including nested Compositions, rich text, and Entry references with live
+/// `view_draft`), shifts siblings when an explicit `position` is given, indexes reverse usage,
+/// and records audit/outbox rows.
 pub fn create_entry_managed(
     mut db: sanguine.storage.Connection,
     registry: sanguine.schema.Registry,
@@ -322,11 +346,11 @@ pub fn create_entry_managed(
     request_id: str = "",
 ) -> EntryDetail
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
-    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    fails { Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
     if actor.scope != "manage" { fail .Forbidden }
     db.transaction { mut tx =>
-        let parent_entry = match input.parent_id {
-            .Some(pid) => require_entry_permission(mut tx, actor, pid, "create")?,
+        let (parent_entry, parent_caps) = match input.parent_id {
+            .Some(pid) => require_entry_permission_with_caps(mut tx, actor, pid, "create")?,
             .None => {
                 let root_key = root(mut tx, actor.space_id)?
                 let caps = sanguine.policy.effective(
@@ -336,7 +360,7 @@ pub fn create_entry_managed(
                     sanguine.policy.Scope { kind: "entry", id: root_key.id.clone() },
                 )?
                 if !caps.actions.contains("create") { fail Error.Forbidden }
-                read(mut tx, root_key)?
+                (read(mut tx, root_key)?, caps)
             },
         }
         if parent_entry.archived_at.is_some() { fail Error.Archived }
@@ -351,19 +375,26 @@ pub fn create_entry_managed(
         }
         if !valid_label(input.type_key) { fail Error.InvalidDraft }
 
-        let target_schema_version = match input.schema_version {
+        let target_schema = match input.schema_version {
             .Some(v) => {
                 if v < 1 { fail unknown_schema_error() }
-                if registry.get(input.type_key, v).is_none() { fail unknown_schema_error() }
-                v
+                let .Some(s) = registry.get(input.type_key, v) else { fail unknown_schema_error() }
+                s
             },
             .None => {
                 let .Some(latest) = registry.latest(input.type_key) else { fail unknown_schema_error() }
-                latest.version
+                latest
             },
         }
+        let target_schema_version = target_schema.version
 
-        let normalized_content = registry.normalize_json(input.type_key, target_schema_version, input.content)?
+        let checked_val = target_schema.enforce_and_merge_writes(
+            input.content,
+            .None,
+            parent_caps.actions,
+            true,
+        )?
+        let normalized_content = target_schema.normalize_value(checked_val)?
         let draft = Draft {
             slug: input.slug.clone(),
             title: input.title.clone(),
@@ -394,7 +425,7 @@ pub fn create_entry_managed(
         let created = insert_entry(mut tx, key, .Some(parent_key.id.clone()), pos, locale, input.type_key, draft)?
         insert_entry_references(mut tx, key, created.draft_id, refs)?
         record(mut tx, created, "entry.create", actor.principal_id, request_id, .None)?
-        build_entry_detail(mut tx, actor, created)?
+        build_entry_detail(mut tx, registry, actor, created)?
     }?
 }
 
@@ -496,21 +527,24 @@ pub fn list_entries_managed(
     }
 }
 
-/// Fetch one Entry's metadata, authorized breadcrumbs, and current draft revision payload.
+/// Fetch one Entry's metadata, authorized breadcrumbs, and current draft revision payload
+/// with unreadable fields redacted per the caller's live permissions on that Entry.
 /// Returns identical `Error.Missing` for missing, cross-Space, and unauthorized Entry IDs.
 pub fn get_entry_managed(
     mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
     actor: sanguine.identity.Identity,
     entry_id: str,
 ) -> EntryDetail needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let entry = require_entry_permission(mut db, actor, entry_id, "view_draft")?
-    build_entry_detail(mut db, actor, entry)?
+    build_entry_detail(mut db, registry, actor, entry)?
 }
 
 /// Save a new immutable draft revision in one SQLite write transaction guarded by `expected_version`.
-/// Enforces `edit_own`/`edit_any`, validates typed content (including nested Compositions, rich text,
-/// and Entry references with live `view_draft`), updates reverse usage, preserves `published_id` and
-/// `published_path`, and writes an audit/outbox event.
+/// Enforces `edit_own`/`edit_any` and per-field write permissions (preserving server-side values of
+/// hidden and read-only fields on permitted edits), validates typed content (including nested
+/// Compositions, rich text, and Entry references with live `view_draft`), updates reverse usage,
+/// preserves `published_id` and `published_path`, and writes an audit/outbox event.
 pub fn save_draft_managed(
     mut db: sanguine.storage.Connection,
     registry: sanguine.schema.Registry,
@@ -520,10 +554,10 @@ pub fn save_draft_managed(
     request_id: str = "",
 ) -> EntryDetail
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
-    fails { Error, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    fails { Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
     if actor.scope != "manage" { fail .Forbidden }
     db.transaction { mut tx =>
-        let current = require_entry_permission(mut tx, actor, entry_id, "edit")?
+        let (current, current_caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "edit")?
         if current.archived_at.is_some() { fail Error.Archived }
         if current.version != input.expected_version { fail Error.Conflict }
 
@@ -550,8 +584,22 @@ pub fn save_draft_managed(
             },
             .None => current_rev.snapshot.schema_version,
         }
+        let .Some(target_schema) = registry.get(current.type_key, next_schema_version) else {
+            fail unknown_schema_error()
+        }
 
-        let normalized_content = registry.normalize_json(current.type_key, next_schema_version, input.content)?
+        let existing_for_merge: Option<str> = if next_schema_version == current_rev.snapshot.schema_version {
+            .Some(current_rev.snapshot.content.clone())
+        } else {
+            .None
+        }
+        let merged_val = target_schema.enforce_and_merge_writes(
+            input.content,
+            existing_for_merge,
+            current_caps.actions,
+            current_caps.can_edit,
+        )?
+        let normalized_content = target_schema.normalize_value(merged_val)?
         let draft = Draft {
             slug: next_slug,
             title: next_title,
@@ -560,8 +608,30 @@ pub fn save_draft_managed(
             schema_version: next_schema_version,
             content: normalized_content,
         }
-        let saved = persist_revision_typed(mut tx, registry, .Some(actor.clone()), current, draft, request_id)?
-        build_entry_detail(mut tx, actor, saved)?
+        validate(draft, current.parent_id.is_none())?
+
+        let refs = registry.extract_references(current.type_key, draft.schema_version, draft.content)?
+        // Preserved references inside non-writable fields are checked structurally without requiring
+        // the editor to hold `view_draft` on hidden reference targets; writable references enforce live `view_draft`.
+        let writable_refs: Vec<sanguine.schema.ExtractedReference> = []
+        let preserved_refs: Vec<sanguine.schema.ExtractedReference> = []
+        for r in refs {
+            if target_schema.is_pointer_writable(r.field_path, current_caps.actions, current_caps.can_edit) {
+                writable_refs.push(r.clone())
+            } else {
+                preserved_refs.push(r.clone())
+            }
+        }
+        validate_extracted_references(mut tx, registry, current.key.space_id, writable_refs, .Some(actor.clone()))?
+        validate_extracted_references(mut tx, registry, current.key.space_id, preserved_refs, .None)?
+
+        let rev_id = new_id(mut tx)?
+        append_revision(mut tx, current.key, rev_id, current.type_key, draft)?
+        insert_entry_references(mut tx, current.key, rev_id, refs)?
+        advance_draft(mut tx, current, rev_id, draft.slug, draft.title)?
+        let saved = read(mut tx, current.key)?
+        record(mut tx, saved, "entry.save", draft.author_id, request_id, .None)?
+        build_entry_detail(mut tx, registry, actor, saved)?
     }?
 }
 
@@ -572,6 +642,7 @@ pub fn save_draft_managed(
 /// moving any branch containing a published Entry.
 pub fn move_entry_managed(
     mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
     actor: sanguine.identity.Identity,
     entry_id: str,
     input: MoveEntryInput,
@@ -617,7 +688,7 @@ pub fn move_entry_managed(
             actor.principal_id,
             request_id,
         )?
-        build_entry_detail(mut tx, actor, moved)?
+        build_entry_detail(mut tx, registry, actor, moved)?
     }?
 }
 
@@ -625,6 +696,7 @@ pub fn move_entry_managed(
 /// enforcing `delete` permission inside one SQLite write transaction.
 pub fn archive_entry_managed(
     mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
     actor: sanguine.identity.Identity,
     entry_id: str,
     expected_version: i64,
@@ -645,6 +717,6 @@ pub fn archive_entry_managed(
         mark_archived(mut tx, current, now)?
         let archived = read(mut tx, current.key)?
         record(mut tx, archived, "entry.archive", actor.principal_id, request_id, .None)?
-        build_entry_detail(mut tx, actor, archived)?
+        build_entry_detail(mut tx, registry, actor, archived)?
     }?
 }

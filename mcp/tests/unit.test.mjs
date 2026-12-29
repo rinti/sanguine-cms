@@ -243,6 +243,24 @@ test("strict JSON Schema argument validation rejects invalid types, ranges, enum
     ).ok,
     false,
   );
+
+  const listSchemasTool = TOOLS.find((tool) => tool.name === "sanguine_list_schemas");
+  assert.ok(listSchemasTool);
+  assert.equal(validateToolArguments({}, listSchemasTool.inputSchema).ok, true);
+  assert.equal(validateToolArguments({ entry_id: "entry-1" }, listSchemasTool.inputSchema).ok, true);
+  assert.equal(validateToolArguments({ entry_id: "" }, listSchemasTool.inputSchema).ok, false);
+  assert.equal(validateToolArguments({ unknown: true }, listSchemasTool.inputSchema).ok, false);
+
+  const getSchemaTool = TOOLS.find((tool) => tool.name === "sanguine_get_schema");
+  assert.ok(getSchemaTool);
+  assert.equal(validateToolArguments({ type_key: "article" }, getSchemaTool.inputSchema).ok, true);
+  assert.equal(
+    validateToolArguments({ type_key: "layout_page", version: 2, entry_id: "entry-1" }, getSchemaTool.inputSchema).ok,
+    true,
+  );
+  assert.equal(validateToolArguments({ type_key: "article", version: 0 }, getSchemaTool.inputSchema).ok, false);
+  assert.equal(validateToolArguments({ type_key: "" }, getSchemaTool.inputSchema).ok, false);
+  assert.equal(validateToolArguments({}, getSchemaTool.inputSchema).ok, false);
 });
 
 test("HTTP client never sends Origin, scopes Authorization properly and enforces timeouts", async (t) => {
@@ -313,7 +331,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 26\/26/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 28\/28/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 

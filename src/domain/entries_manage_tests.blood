@@ -86,7 +86,7 @@ test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move,
             position: .Some(0),
         }, "req-2")?
         assert sec_a.position == 0
-        assert get_entry_managed(mut db, admin, sec_b.id)?.position == 1
+        assert get_entry_managed(mut db, registry, admin, sec_b.id)?.position == 1
 
         // Grant editor view_draft, create, edit_own, move, delete ONLY on sec_a (NOT sec_b or root).
         let pv: i64 = 1
@@ -107,8 +107,8 @@ test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move,
         assert !ed_root.has_more
 
         // Editor cannot see sec_b -> Missing (identical to nonexistent ID).
-        assert (try { let _ = get_entry_managed(mut db, editor, sec_b.id)?; false } catch { Error.Missing => true, _ => ? })
-        assert (try { let _ = get_entry_managed(mut db, editor, "nonexistent-id")?; false } catch { Error.Missing => true, _ => ? })
+        assert (try { let _ = get_entry_managed(mut db, registry, editor, sec_b.id)?; false } catch { Error.Missing => true, _ => ? })
+        assert (try { let _ = get_entry_managed(mut db, registry, editor, "nonexistent-id")?; false } catch { Error.Missing => true, _ => ? })
 
         // Editor creates article under sec_a; breadcrumbs omit unauthorized root!
         let art = create_entry_managed(mut db, registry, editor, CreateEntryInput {
@@ -121,7 +121,7 @@ test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move,
         assert art.breadcrumbs.len() == 1
         assert art.breadcrumbs[0].id == sec_a.id
         // Admin sees both root and sec_a in breadcrumbs.
-        let admin_art = get_entry_managed(mut db, admin, art.id)?
+        let admin_art = get_entry_managed(mut db, registry, admin, art.id)?
         assert admin_art.breadcrumbs.len() == 2
         assert admin_art.breadcrumbs[0].id == root_id
         assert admin_art.breadcrumbs[1].id == sec_a.id
@@ -156,7 +156,7 @@ test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move,
 
         // Cross-scope move from sec_a to sec_b by editor is rejected with Missing (no view_draft on sec_b).
         assert (try {
-            let _ = move_entry_managed(mut db, editor, art.id, MoveEntryInput {
+            let _ = move_entry_managed(mut db, registry, editor, art.id, MoveEntryInput {
                 expected_version: 2,
                 destination_parent_id: sec_b.id.clone(),
                 position: 0,
@@ -166,7 +166,7 @@ test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move,
 
         // Cycle rejection: admin cannot move sec_a under its own child art.
         assert (try {
-            let _ = move_entry_managed(mut db, admin, sec_a.id, MoveEntryInput {
+            let _ = move_entry_managed(mut db, registry, admin, sec_a.id, MoveEntryInput {
                 expected_version: sec_a.version,
                 destination_parent_id: art.id.clone(),
                 position: 0,
@@ -176,12 +176,12 @@ test "managed entry create, breadcrumbs, edit_own vs edit_any, pagination, move,
 
         // Non-empty branch archive rejection.
         assert (try {
-            let _ = archive_entry_managed(mut db, admin, sec_a.id, sec_a.version, "req-9")?
+            let _ = archive_entry_managed(mut db, registry, admin, sec_a.id, sec_a.version, "req-9")?
             false
         } catch { Error.HasChildren => true, _ => ? })
 
         // Archive leaf art, verify hidden by default and visible with include_archived=true.
-        let archived = archive_entry_managed(mut db, editor, art.id, 2, "req-10")?
+        let archived = archive_entry_managed(mut db, registry, editor, art.id, 2, "req-10")?
         assert archived.archived_at.is_some()
         assert list_entries_managed(mut db, editor, ListEntriesQuery { parent_id: .Some(sec_a.id.clone()) })?.items.is_empty()
         let with_arch = list_entries_managed(mut db, editor, ListEntriesQuery {

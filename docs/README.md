@@ -10,7 +10,7 @@ Start with the [build and configuration instructions](../README.md). Run command
 - [Check a local installation](local-check.md) covers configuration and a disposable SQLite database.
 - [Storage and migrations](../README.md#sqlite) describes the storage boundary. The database commands are documented in the root README.
 - [Spaces, Entries and revisions](entries.md) covers the domain API, conflict handling and public path reservations.
-- [Versioned content schemas](schemas.md) covers the schema registry, field constraints, canonical JSON descriptions, write validation and migration 8.
+- [Versioned content schemas](schemas.md) covers the schema registry, field constraints, per-field visibility/writeability policies, `/v1/manage/schemas` discovery with `ETag`/`If-None-Match`, canonical JSON descriptions, write validation and migration 8.
 - [Ordered Compositions of typed Parts](composition.md) covers the `composition` field schema format, nested groups and homogeneous lists, Part ID lifecycle, atomic structural editing operations, safety bounds, validation JSON Pointers, and input vs normalized output fixtures.
 - [Structured rich text](rich-text.md) covers the versioned `rich_text` JSON document format, per-field feature constraints, hierarchy/depth/character validation, strict external link `href` checks, internal `entry_link` nodes, raw markup rejection, and deterministic plain-text projection.
 - [Typed Entry references and reverse usage](references.md) covers the `entry_ref` field kind (single and bounded list), internal `rich_text` `entry_link` nodes, anti-enumeration write validation, migration 9, atomic reverse-usage indexing, historical edge retention, permission-filtered usage queries, and archive/deletion guards.

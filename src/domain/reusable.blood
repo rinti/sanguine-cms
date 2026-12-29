@@ -101,6 +101,7 @@ priv struct LoadedNode {
     priv entry: Entry,
     priv rev: Revision,
     priv schema: sanguine.schema.Schema,
+    priv actor_actions: Vec<str>,
 }
 
 priv struct QueueItem {
@@ -117,6 +118,7 @@ priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguin
         _ => ?,
     }
     if entry.archived_at.is_some() { return .None }
+    let actor_actions: Vec<str> = []
     let chosen_rev: str = match context {
         .Public => {
             if !is_publicly_visible(mut tx, key)? { return .None }
@@ -139,6 +141,7 @@ priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguin
                 sanguine.policy.Scope { kind: "entry", id: key.id.clone() },
             )?
             if !caps.actions.contains("view_draft") { return .None }
+            actor_actions = caps.actions
             match binding {
                 .Draft => entry.draft_id.clone(),
                 .Published => {
@@ -156,7 +159,7 @@ priv fn load_visible_node(mut tx: sanguine.storage.Connection, registry: sanguin
     let .Some(schema) = registry.get(entry.type_key, rev.snapshot.schema_version) else {
         return .None
     }
-    .Some(LoadedNode { entry, rev, schema })
+    .Some(LoadedNode { entry, rev, schema, actor_actions })
 }
 
 priv fn can_reach(edges: Map<str, Vec<str>>, start: str, goal: str) -> bool {
@@ -276,7 +279,11 @@ pub fn resolve(mut db: sanguine.storage.Connection, registry: sanguine.schema.Re
             let .Some(node_opt) = target_cache.lookup(item.entry_id) else { continue }
             let .Some(node) = node_opt else { continue }
 
-            let refs = node.schema.extract_references(node.rev.snapshot.content)?
+            let field_filtered = match options.context {
+                .Public => node.schema.redact_non_public_json(node.rev.snapshot.content)?,
+                .AuthorizedPreview { .. } => node.schema.redact_unreadable_json(node.rev.snapshot.content, node.actor_actions)?,
+            }
+            let refs = node.schema.extract_references(field_filtered)?
             let visible_ids: Set<str> = Set.new()
             let ordered_targets: Vec<str> = []
             let seen_in_node: Set<str> = Set.new()
@@ -299,7 +306,7 @@ pub fn resolve(mut db: sanguine.storage.Connection, registry: sanguine.schema.Re
                 }
             }
 
-            let redacted = node.schema.redact_references(node.rev.snapshot.content, visible_ids)?
+            let redacted = node.schema.redact_references(field_filtered, visible_ids)?
             let projected = to_resolved_entry(node, redacted)
             if item.depth == 0 {
                 resolved_root = .Some(projected)

@@ -43,7 +43,10 @@ schema version.
 ## Field kinds and constraints
 
 Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
-`required`, optional `default` (`Option<std.json.Value>`), and `kind`:
+`required`, optional `default` (`Option<std.json.Value>`), `public` (`bool`,
+default `false` — deny by default for `/v1/delivery` and public previews unless
+explicitly marked `true`), optional `read_actions` (`Vec<str>`, default `[]`),
+optional `write_actions` (`Vec<str>`, default `[]`), and `kind`:
 
 | Kind | Constraints | Rules |
 | --- | --- | --- |
@@ -69,7 +72,128 @@ Each `Field` declares `key` (normalized slug, 1 to 64 bytes), `label`, `help`,
 - Empty `rich_text` `blocks` lists (`empty_rich_text_blocks`), unknown `rich_text` block/mark feature names (`invalid_rich_text_feature`), duplicate feature names (`duplicate_rich_text_feature`), `allowed_types` set when `entry_links` is `false` (`invalid_bounds`), or out-of-range `max_depth` (`1..=16`) / `max_chars` (`0..=500000`) bounds (`invalid_bounds`).
 - Invalid or duplicate `allowed_types` entries on `entry_ref` or `rich_text` (`invalid_allowed_type`, `duplicate_allowed_type`), `min_items`/`max_items` on single `entry_ref` (`invalid_bounds`), or missing/out-of-range `max_items` (`1..=100`) / `min_items` on list `entry_ref` (`invalid_bounds`).
 - Nested `record` or `composition` Part field depth exceeding `MAX_RECORD_DEPTH` (`max_depth_exceeded`).
+- Unknown policy action names in `read_actions` / `write_actions` (`invalid_policy_action`) or duplicate action entries in the same list (`duplicate_policy_action`). Valid actions are the editorial policy actions: `admin`, `view_draft`, `create`, `edit_own`, `edit_any`, `move`, `delete`, `publish`, `review`, `preview`, `audit`.
 - Any `default` value that fails its own field's kind or constraints, including `null` defaults, unknown Part kinds, bad Part IDs, or invalid nested records (`invalid_default`).
+
+## Per-field visibility, writeability, and delivery policy
+
+Every field (top-level, inside a nested `record`, or inside a `composition`
+Part) carries explicit visibility and writeability configuration:
+
+- **`public: bool` (default `false`)**: Controls whether the field may appear in
+  public delivery (`/v1/delivery`) and `ResolveContext.Public` projections.
+  Fields default to non-public (default deny). If a parent `record` or
+  `composition` field has `public: false`, its entire subtree is excluded from
+  public projections and none of its references are expanded.
+- **`read_actions: Vec<str>` (default `[]`)**: When empty, any actor who holds
+  editorial read access (`view_draft` on the Entry, or Space editorial access
+  for schema discovery) can read the field. When non-empty, the actor must hold
+  at least one listed action (Space `admin` holds all editorial actions).
+  Unreadable fields are omitted from schema discovery responses and redacted
+  from Entry detail responses (`GET`, `POST`, `PUT`, `move`, `archive`, and
+  `AuthorizedPreview` resolution).
+- **`write_actions: Vec<str>` (default `[]`)**: When empty, any actor with base
+  edit/create capability on the target scope can write the field (provided the
+  field is also readable). When non-empty, the actor must hold at least one
+  listed action in addition to base write permission and field readability.
+  Hidden fields (`!can_read`) are never writable. When a parent `record` or
+  `composition` field is read-only (`editable: false`), all nested fields inside
+  it inherit `editable: false`.
+
+### Enforcement on Entry reads and draft writes
+
+- **Read redaction**: `GET /v1/manage/entries/{id}` (as well as Entry detail
+  responses returned by `POST`, `PUT`, `move`, and `archive`) redacts every
+  field that the caller cannot read under their live permissions on that Entry,
+  including nested `record` fields and `composition` Part fields.
+- **Write enforcement (`403 field_forbidden`)**: `POST /v1/manage/entries` and
+  `PUT /v1/manage/entries/{id}/draft` enforce field permissions before schema
+  value validation and return HTTP `403` with
+  `{"error":{"code":"field_forbidden","path":"/content/..."}}` pointing to the
+  exact RFC 6901 JSON Pointer (for example `/content/editorial_status`,
+  `/content/internal_notes`, `/content/author/verified`,
+  `/content/author/internal_email`, or `/content/body/1/value/review_note`).
+  Failed writes roll back the SQLite transaction completely.
+- **Zero hidden-value oracle**: Submitting a hidden field (`!can_read`) on
+  `POST` or `PUT` always fails with `403 field_forbidden`, even if the submitted
+  value happens to match the server-side value.
+- **Protected-field preservation on `PUT`**: When an editor saves permitted
+  fields on an existing draft via `PUT /v1/manage/entries/{id}/draft`, existing
+  server-side values of hidden fields (omitted by the editor) and read-only
+  fields (either omitted or echoed back unchanged from `GET`) survive untouched
+  in the newly appended immutable revision, including inside nested `record`s
+  and matched Composition Parts (matched by existing `id` and `kind`). Trying
+  to delete a parent `record` that contains populated protected subfields is
+  rejected with `403 field_forbidden`.
+
+## Management schema discovery HTTP API (`/v1/manage/schemas`)
+
+Authenticated schema discovery endpoints require a `manage`-scoped bearer
+credential (see [identity](identity.md) and [policy](policy.md)) and return
+caller-filtered schema descriptions annotated with `editable: bool`,
+`public: bool`, constraints, Part choices, and limits:
+
+| Route | Query parameters | Behavior |
+| --- | --- | --- |
+| `GET /v1/manage/schemas` (`HEAD`) | Optional `entry_id` | Lists registered `(type_key, version)` schemas sorted canonically by `(type_key ASC, version ASC)`, filtered to fields readable by the caller and annotated with `editable` and `public`, plus the Space's current `policy_version`. Principals with zero editorial grants in the Space receive `{"policy_version":...,"schemas":[]}`. |
+| `GET /v1/manage/schemas/{type_key}` (`HEAD`) | Optional `version` (`>= 1`, defaults to latest registered version), optional `entry_id` | Returns the caller's permitted description for one content type version along with `available_versions` and `policy_version`. Returns `404` for unknown `type_key`, unknown `version`, inaccessible `entry_id`, or principals with zero editorial grants. |
+
+When `entry_id` is omitted, permissions are evaluated from the caller's live
+Space-level and Entry-level editorial grants in their Space. When `entry_id` is
+supplied, the server enforces live `view_draft` on that Entry (`404` if missing,
+cross-Space, or unauthorized) and evaluates exact Entry-scoped capabilities
+(including `edit_own` ownership via `can_edit`).
+
+### Conditional GET (`ETag` and `If-None-Match`)
+
+Both `GET`/`HEAD /v1/manage/schemas` and `GET`/`HEAD /v1/manage/schemas/{type_key}`
+emit:
+
+- A strong `ETag` (`"<64-hex-sha256>"`) computed over the Space ID, principal
+  ID, `spaces.policy_version`, optional `entry_id`, caller's effective actions
+  and editability, and the canonical filtered JSON response body (which embeds
+  every schema version and permitted field).
+- `Cache-Control: private, no-cache` and `Vary: Authorization`.
+
+Sending `If-None-Match` with a matching tag (supporting exact `"..."`, weak
+`W/"..."`, comma-separated lists, and `*` per RFC 9110 §13.1.2) returns
+`304 Not Modified` with an empty body and matching `ETag`. Any policy mutation
+in the Space (`policy/groups`, `policy/members`, `policy/grants`,
+`first-admin`, or `principal.disable`) increments `spaces.policy_version`
+atomically, immediately invalidating cached ETags so the next conditional GET
+returns a fresh `200 OK` with a new `ETag`.
+
+### Try schema discovery against a disposable server
+
+Run from the repository root after `blood build -o ./sanguine`:
+
+```sh
+PYTHONPATH=tests python3 -B - <<'PY'
+import json, os, subprocess
+from local_http import BINARY, local_server
+
+with local_server() as server:
+    def cli(*args):
+        env = dict(os.environ, SANGUINE_DB_PATH=str(server.db))
+        return subprocess.check_output([BINARY, *args], env=env, text=True).strip()
+
+    cli("migrate")
+    space = cli("identity", "create-space", "--locale", "en")
+    owner = cli("identity", "provision", "--space", space, "--kind", "user", "--name", "Owner")
+    cli("identity", "first-admin", "--space", space, "--principal", owner)
+    token = json.loads(cli("identity", "issue", "--space", space, "--principal", owner,
+                           "--scope", "manage", "--ttl", "300"))["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    r1 = server.request("GET", "/v1/manage/schemas/article", headers=headers)
+    assert r1.status == 200, r1.body
+    etag = r1.headers["etag"]
+    r2 = server.request("GET", "/v1/manage/schemas/article",
+                        headers={**headers, "If-None-Match": etag})
+    assert r2.status == 304, r2.body
+    print(r1.json()["type_key"], "v" + str(r1.json()["version"]), "etag=" + etag[:14] + "...", "304=ok")
+PY
+```
 
 ## Canonical schema JSON description
 
@@ -80,7 +204,10 @@ JSON suitable for client code generation and authenticated schema discovery:
   independently of registration order.
 - Every emitted JSON object writes its keys in strict ASCII lexicographical
   order (`constraints`, `default` if present, `help`, `key`, `kind`, `label`,
-  `required`; and `fields`, `help`, `label`, `reusable`, `type_key`, `version`).
+  `public`, `read_actions` if non-empty, `required`, `write_actions` if
+  non-empty; and `fields`, `help`, `label`, `reusable`, `type_key`, `version`).
+  Caller-filtered discovery endpoints omit raw `read_actions`/`write_actions`
+  and add `editable` (`bool`) on every visible field.
 - Field arrays inside records and `values` arrays inside enums preserve their
   declared order.
 - `Registry.from_json` and `Schema.from_json` validate and round-trip canonical
@@ -182,17 +309,22 @@ tables unchanged.
 ## Sample schemas
 
 `sanguine.schema.article_v1()` (included in `sanguine.schema.sample_registry()`)
-defines a version 1 `article` schema with `title`, optional `summary`, optional
-`canonical_slug` (`slug`), optional `source_url` (`url`), `reading_minutes`
-(`integer`, `0`–`240`, default `5`), `featured` (`boolean`, default `false`),
-`category` (`enum`: `news`, `guide`, `release`, default `"news"`), and a nested
-`author` `record` (`name`, optional `bio`, optional `website` URL). See
+defines a version 1 `article` schema with public editable fields (`title`,
+optional `summary`, optional `canonical_slug` (`slug`), optional `source_url`
+(`url`), `reading_minutes` (`integer`, `0`–`240`, default `5`), `featured`
+(`boolean`, default `false`), `category` (`enum`: `news`, `guide`, `release`,
+default `"news"`)), optional policy-protected fields (`editorial_status`
+read-only to authors / writable by `review` or `admin`, `internal_notes`
+admin-only hidden), and a nested `author` `record` (`name`, optional `bio`,
+optional `website` URL, optional admin-writable `verified` badge, and optional
+admin-only hidden `internal_email`). See
 [`src/examples/schema.blood`](../src/examples/schema.blood) for a complete
 round-trip example.
 
 `sanguine.schema.page_v1()` defines a version 1 `page` schema with a required
 `body` `composition` field (`heading`, `paragraph`, and `callout` Parts with
-total and per-kind count limits). `sanguine.schema.layout_page_v1()` extends
+total and per-kind count limits, plus optional `review_note` and
+`internal_note` policy-protected fields on `callout`). `sanguine.schema.layout_page_v1()` extends
 this pattern with nested group Parts (`columns` and `section`) and a
 homogeneous single-kind list Part (`gallery` allowing only `image` Parts). See
 [Ordered Compositions of typed Parts](composition.md),
@@ -230,10 +362,12 @@ schema evolution without mutating history or published pointers. See
 Run the schema and migration test suites from the repository root:
 
 ```sh
-blood test src/domain/schema_tests.blood
+blood test src/domain/schema_tests.blood src/domain/schema_policy_tests.blood
 blood test src/storage/migrations_tests.blood
 blood run sanguine.example.schema.main
 blood check
 blood lint
 blood build -o ./sanguine
+python3 -B tests/test_schema_api.py -v
+cd mcp && npm test
 ```

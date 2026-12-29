@@ -722,6 +722,108 @@
         }
       }
     },
+    "/v1/manage/schemas": {
+      "get": {
+        "operationId": "listSchemas",
+        "summary": "List content types and versions available to the caller in their Space, filtered to permitted fields and annotated with editable and public flags",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "entry_id", "in": "query", "required": false, "description": "Optional Entry ID within the authenticated Space to evaluate exact Entry-scoped field permissions", "schema": {"type": "string", "minLength": 1}},
+          {"name": "If-None-Match", "in": "header", "required": false, "description": "Previously returned strong ETag for conditional GET revalidation", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Caller-filtered schema descriptions sorted canonically by (type_key, version)",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SchemaList"}}}
+          },
+          "304": {
+            "description": "Not Modified (ETag matched and caller policy/schema versions are unchanged)",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listSchemasHeaders",
+        "summary": "Check schema list headers and ETag without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "entry_id", "in": "query", "required": false, "schema": {"type": "string", "minLength": 1}},
+          {"name": "If-None-Match", "in": "header", "required": false, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Same headers as GET without a response body", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}},
+          "304": {"description": "Not Modified", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}},
+          "default": {"description": "Same status as GET without a response body", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}}
+        }
+      }
+    },
+    "/v1/manage/schemas/{type_key}": {
+      "get": {
+        "operationId": "getSchema",
+        "summary": "Fetch the caller's permitted description for one content type and optional version",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "type_key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 64}},
+          {"name": "version", "in": "query", "required": false, "description": "Optional schema version (defaults to the latest registered version)", "schema": {"type": "integer", "minimum": 1, "format": "int64"}},
+          {"name": "entry_id", "in": "query", "required": false, "description": "Optional Entry ID within the authenticated Space to evaluate exact Entry-scoped field permissions", "schema": {"type": "string", "minLength": 1}},
+          {"name": "If-None-Match", "in": "header", "required": false, "description": "Previously returned strong ETag for conditional GET revalidation", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Caller-filtered schema description for the requested type and version",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PermittedSchemaDetail"}}}
+          },
+          "304": {
+            "description": "Not Modified (ETag matched and caller policy/schema version is unchanged)",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/ETag"}
+            }
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getSchemaHeaders",
+        "summary": "Check single schema headers and ETag without a response body",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"name": "type_key", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 64}},
+          {"name": "version", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "format": "int64"}},
+          {"name": "entry_id", "in": "query", "required": false, "schema": {"type": "string", "minLength": 1}},
+          {"name": "If-None-Match", "in": "header", "required": false, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Same headers as GET without a response body", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}},
+          "304": {"description": "Not Modified", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/ETag"}}},
+          "default": {"description": "Same status as GET without a response body", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}}}
+        }
+      }
+    },
     "/v1/health": {
       "get": {
         "operationId": "health",
@@ -779,6 +881,11 @@
         "required": true,
         "description": "Generated by the server for this request",
         "schema": {"type": "string", "format": "uuid"}
+      },
+      "ETag": {
+        "required": true,
+        "description": "Strong entity-tag incorporating schema versions and the caller's Space policy_version and effective actions",
+        "schema": {"type": "string"}
       }
     },
     "responses": {
@@ -1203,6 +1310,59 @@
           "expected_version": {"type": "integer", "minimum": 1, "format": "int64"}
         }
       },
+      "PermittedField": {
+        "type": "object",
+        "required": ["key", "label", "help", "kind", "required", "public", "editable", "constraints"],
+        "additionalProperties": false,
+        "properties": {
+          "key": {"type": "string"},
+          "label": {"type": "string"},
+          "help": {"type": "string"},
+          "kind": {"enum": ["text", "integer", "boolean", "enum", "record", "composition", "rich_text", "entry_ref"]},
+          "required": {"type": "boolean"},
+          "public": {"type": "boolean"},
+          "editable": {"type": "boolean"},
+          "default": {},
+          "constraints": {"type": "object", "additionalProperties": true}
+        }
+      },
+      "PermittedSchema": {
+        "type": "object",
+        "required": ["type_key", "version", "label", "help", "reusable", "fields"],
+        "additionalProperties": false,
+        "properties": {
+          "type_key": {"type": "string"},
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "label": {"type": "string"},
+          "help": {"type": "string"},
+          "reusable": {"type": "boolean"},
+          "fields": {"type": "array", "items": {"$ref": "#/components/schemas/PermittedField"}}
+        }
+      },
+      "PermittedSchemaDetail": {
+        "type": "object",
+        "required": ["type_key", "version", "available_versions", "policy_version", "label", "help", "reusable", "fields"],
+        "additionalProperties": false,
+        "properties": {
+          "type_key": {"type": "string"},
+          "version": {"type": "integer", "minimum": 1, "format": "int64"},
+          "available_versions": {"type": "array", "items": {"type": "integer", "minimum": 1, "format": "int64"}},
+          "policy_version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "label": {"type": "string"},
+          "help": {"type": "string"},
+          "reusable": {"type": "boolean"},
+          "fields": {"type": "array", "items": {"$ref": "#/components/schemas/PermittedField"}}
+        }
+      },
+      "SchemaList": {
+        "type": "object",
+        "required": ["policy_version", "schemas"],
+        "additionalProperties": false,
+        "properties": {
+          "policy_version": {"type": "integer", "minimum": 0, "format": "int64"},
+          "schemas": {"type": "array", "items": {"$ref": "#/components/schemas/PermittedSchema"}}
+        }
+      },
       "Failure": {
         "type": "object",
         "required": ["error"],
@@ -1223,6 +1383,7 @@
                   "unexpected_body": 400,
                   "unauthorized": 401,
                   "forbidden": 403,
+                  "field_forbidden": 403,
                   "origin_denied": 403,
                   "not_found": 404,
                   "method_not_allowed": 405,

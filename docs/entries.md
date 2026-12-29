@@ -107,7 +107,12 @@ response schemas and [mcp.md](mcp.md) for the matching MCP tools and
 - Callers who hold `view_draft` on an Entry (so existence is already visible to
   them) but lack a write permission (`create`, `edit_own`/`edit_any`, `move`,
   `delete`), or who present an `identity`-scoped token, receive `403`
-  (`forbidden`).
+  (`forbidden`). Attempting to write a hidden or read-only field (at top level,
+  inside a nested `record`, or inside a Composition Part) returns `403` with
+  `code: "field_forbidden"` and the exact RFC 6901 JSON Pointer `path` (for
+  example `/content/author/verified`); permitted draft updates preserve
+  existing server-side values of protected fields untouched. See
+  [Versioned content schemas](schemas.md#per-field-visibility-writeability-and-delivery-policy).
 - Validation errors return `422` with the schema or reference error code (such
   as `unknown_schema`, `required_field`, `invalid_entry_ref`,
   `disallowed_target_type`, `non_reusable_target`, `invalid_draft`) and an RFC

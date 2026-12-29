@@ -1,0 +1,247 @@
+namespace sanguine.transport
+
+priv const SCHEMAS_LIST: u32 = 27
+priv const SCHEMA_GET: u32 = 28
+
+priv struct SchemaQuery {
+    version: Option<i64>,
+    entry_id: Option<str>,
+}
+
+priv fn parse_schema_query(raw_bytes: [u8], allow_version: bool) -> SchemaQuery fails { Fault } {
+    let pairs = parse_query_str(raw_bytes)?
+    let version: Option<i64> = .None
+    let entry_id: Option<str> = .None
+    for pair in pairs {
+        let (k, v) = pair
+        match k {
+            "version" => {
+                if !allow_version || version.is_some() { fail .BadRequest }
+                let parsed = parse_i64_strict(v)?
+                if parsed < 1 { fail .BadRequest }
+                version = .Some(parsed)
+            },
+            "entry_id" => {
+                if entry_id.is_some() || v.is_empty() { fail .BadRequest }
+                entry_id = .Some(v.clone())
+            },
+            _ => fail .BadRequest,
+        }
+    }
+    SchemaQuery { version, entry_id }
+}
+
+priv fn schema_etag(
+    space_id: str,
+    principal_id: str,
+    policy_version: i64,
+    entry_id: Option<str>,
+    actions: Vec<str>,
+    base_can_edit: bool,
+    body: str,
+) -> str needs { sanguine.identity.Digest } fails { Fault } {
+    let sorted = actions.clone()
+    sorted.sort()
+    let joined_actions = std.text.join(sorted, ",")
+    let eid = entry_id ?? ""
+    let can_edit_str = if base_can_edit { "1" } else { "0" }
+    let material = "sanguine-schema-v1\nspace=$space_id\nprincipal=$principal_id\npolicy_version=$policy_version\nentry_id=$eid\ncan_edit=$can_edit_str\nactions=$joined_actions\nbody=$body"
+    let output = Vec.filled<u8>(32, 0)
+    let dst = output.items.slice_mut(0, 32)
+    if sanguine.identity.Digest.sha256(material, mut dst) != 1 { fail .Internal }
+    let hex = std.enc.hex_str(output)
+    "\"$hex\""
+}
+
+/// RFC 9110 §13.1.2 `If-None-Match` matcher using weak comparison for GET/HEAD requests.
+/// Accepts `"<tag>"`, `W/"<tag>"`, comma-separated lists, and `*`.
+pub fn if_none_match_matches(header_value: str, etag: str) -> bool {
+    let trimmed = header_value.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed == "*" { return true }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        while i < trimmed.len() && (trimmed.byte(i) == 32 || trimmed.byte(i) == 9 || trimmed.byte(i) == 44) {
+            i += 1
+        }
+        if i >= trimmed.len() { break }
+        let start = i
+        let in_quote = false
+        while i < trimmed.len() {
+            let b = trimmed.byte(i)
+            if in_quote {
+                if b == 34 { in_quote = false }
+                i += 1
+            } else if b == 34 {
+                in_quote = true
+                i += 1
+            } else if b == 44 {
+                break
+            } else {
+                i += 1
+            }
+        }
+        let token = trimmed[start..i].trim()
+        let normalized = if token.starts_with("W/") {
+            token[2..token.len()].clone()
+        } else {
+            token.clone()
+        }
+        if normalized == etag { return true }
+    }
+    false
+}
+
+priv struct CallerSchemaContext {
+    policy_version: i64,
+    actions: Vec<str>,
+    base_can_edit: bool,
+    visible: bool,
+}
+
+priv fn load_caller_schema_context(
+    mut tx: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: Option<str>,
+) -> CallerSchemaContext needs { sanguine.storage.SQLite } fails { Fault, sanguine.storage.Error } {
+    let pv = sanguine.policy.policy_version(mut tx, actor.space_id)?
+    match entry_id {
+        .Some(eid) => {
+            if !sanguine.schema.valid_entry_id(eid) { fail .NotFound }
+            let key = sanguine.entries.Key { space_id: actor.space_id.clone(), id: eid.clone() }
+            let _ = sanguine.entries.read(mut tx, key) catch {
+                sanguine.entries.Error.Missing => fail .NotFound,
+                _ => fail .Internal,
+            }
+            let caps = sanguine.policy.effective(
+                mut tx,
+                actor.space_id,
+                actor.principal_id,
+                sanguine.policy.Scope { kind: "entry", id: eid.clone() },
+            )?
+            if !caps.actions.contains("view_draft") { fail .NotFound }
+            CallerSchemaContext {
+                policy_version: pv,
+                actions: caps.actions,
+                base_can_edit: caps.can_edit,
+                visible: true,
+            }
+        },
+        .None => {
+            let actions = sanguine.policy.space_editorial_actions(mut tx, actor.space_id, actor.principal_id)?
+            let visible = !actions.is_empty()
+            let base_can_edit = actions.contains("admin") || actions.contains("create") ||
+                actions.contains("edit_own") || actions.contains("edit_any")
+            CallerSchemaContext {
+                policy_version: pv,
+                actions,
+                base_can_edit,
+                visible,
+            }
+        },
+    }
+}
+
+priv fn conditional_schema_response(req: http.Request, etag: str, body: str) -> http.Response {
+    if req.header("If-None-Match") is .Some(inm) {
+        if if_none_match_matches(inm, etag) {
+            return http.Response { status: 304, content_type: "", headers: "", body: .Empty }
+                .with_header("ETag", etag)
+                .with_header("Cache-Control", "private, no-cache")
+                .with_header("Vary", "Authorization")
+        }
+    }
+    http.Response.text(200, body.clone())
+        .with_content_type("application/json")
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", "private, no-cache")
+        .with_header("Vary", "Authorization")
+}
+
+priv fn schemas_request(
+    mut tx: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    req: http.Request,
+) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest }
+    fails { Fault, sanguine.storage.Error } {
+    match req.route_id {
+        SCHEMAS_LIST => {
+            let q = parse_schema_query(req.query(), false)?
+            let ctx = load_caller_schema_context(mut tx, actor, q.entry_id)?
+            let view = sanguine.schema.PermittedView {
+                actions: ctx.actions.clone(),
+                base_can_edit: ctx.base_can_edit,
+                policy_version: ctx.policy_version,
+                visible: ctx.visible,
+            }
+            let body = registry.to_permitted_list_json(view)
+            let etag = schema_etag(
+                actor.space_id,
+                actor.principal_id,
+                ctx.policy_version,
+                q.entry_id,
+                ctx.actions,
+                ctx.base_can_edit,
+                body,
+            )?
+            conditional_schema_response(req, etag, body)
+        },
+        SCHEMA_GET => {
+            let .Some(type_key) = req.param(0) else { fail .NotFound }
+            let q = parse_schema_query(req.query(), true)?
+            let ctx = load_caller_schema_context(mut tx, actor, q.entry_id)?
+            if !ctx.visible { fail .NotFound }
+            let chosen = match q.version {
+                .Some(ver) => registry.get(type_key, ver),
+                .None => registry.latest(type_key),
+            }
+            let .Some(schema) = chosen else { fail .NotFound }
+            let versions = registry.versions(type_key)
+            let view = sanguine.schema.PermittedView {
+                actions: ctx.actions.clone(),
+                base_can_edit: ctx.base_can_edit,
+                policy_version: ctx.policy_version,
+                visible: ctx.visible,
+            }
+            let body = schema.to_permitted_json(view, versions)
+            let etag = schema_etag(
+                actor.space_id,
+                actor.principal_id,
+                ctx.policy_version,
+                q.entry_id,
+                ctx.actions,
+                ctx.base_can_edit,
+                body,
+            )?
+            conditional_schema_response(req, etag, body)
+        },
+        _ => fail .NotFound,
+    }
+}
+
+priv fn schemas_api(
+    db_path: str,
+    registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity,
+    req: http.Request,
+) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock }
+    fails { Fault } {
+    let db = sanguine.storage.Connection.open(db_path, .ReadOnly) catch { _ => fail .Internal }
+    defer sanguine.storage.Connection.close(move db)
+    let work = try {
+        db.snapshot { mut tx =>
+            if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+            schemas_request(mut tx, registry, actor, req)?
+        }?
+    } catch {
+        Fault.BadRequest => fail .BadRequest,
+        Fault.Unauthorized => fail .Unauthorized,
+        Fault.Forbidden => fail .Forbidden,
+        Fault.NotFound => fail .NotFound,
+        _ => fail .Internal,
+    }
+    work
+}

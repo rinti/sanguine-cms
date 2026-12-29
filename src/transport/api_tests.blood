@@ -74,3 +74,14 @@ test "duplicate Content-Type headers are rejected" {
     assert has_duplicate_header(raw, head, "Content-Type")
     assert !has_duplicate_header(raw, head, "Host")
 }
+
+test "if_none_match_matches handles strong, weak, wildcard, and comma-separated ETags" {
+    let etag = "\"abcd1234\""
+    assert if_none_match_matches("\"abcd1234\"", etag)
+    assert if_none_match_matches("W/\"abcd1234\"", etag)
+    assert if_none_match_matches("*", etag)
+    assert if_none_match_matches("\"other\", W/\"abcd1234\", \"third\"", etag)
+    assert !if_none_match_matches("\"other\"", etag)
+    assert !if_none_match_matches("", etag)
+    assert !if_none_match_matches("abcd1234", etag)
+}

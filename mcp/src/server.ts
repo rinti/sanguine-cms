@@ -494,6 +494,9 @@ export class McpServer {
       case "sanguine://entries":
         return this.#readApiResource(id, uri, "/v1/manage/entries", "manage");
 
+      case "sanguine://schemas":
+        return this.#readApiResource(id, uri, "/v1/manage/schemas", "manage");
+
       default:
         return this.#err(id, ERR_RESOURCE_NOT_FOUND, `Resource not found: ${uri}`, { uri });
     }

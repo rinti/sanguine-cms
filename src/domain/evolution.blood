@@ -445,6 +445,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 help: "Heading level from 2 to 4.",
                 required: true,
                 default: default_integer(2),
+                public: true,
                 kind: .Integer(IntegerConstraints { min: .Some(2), max: .Some(4) }),
             },
             Field {
@@ -452,6 +453,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Text",
                 help: "Heading text.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
         ],
@@ -466,6 +468,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Text",
                 help: "Paragraph body text.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(4000), format: .Plain }),
             },
         ],
@@ -480,6 +483,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Title",
                 help: "Optional gallery heading.",
                 required: false,
+                public: true,
                 kind: .Text(TextConstraints { max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -487,6 +491,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Photos",
                 help: "Ordered list of image Parts.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(12),
@@ -501,6 +506,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                                     label: "Alternative Text",
                                     help: "Descriptive image text.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(200), format: .Plain }),
                                 },
                                 Field {
@@ -508,6 +514,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                                     label: "Source URL",
                                     help: "Image source URL.",
                                     required: true,
+                                    public: true,
                                     kind: .Text(TextConstraints { max_length: .Some(512), format: .Url }),
                                 },
                             ],
@@ -527,6 +534,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Section Heading",
                 help: "Section title.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -534,6 +542,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Items",
                 help: "Nested Parts inside this section.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(20),
@@ -557,6 +566,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Left Column",
                 help: "Parts rendered in the left column.",
                 required: true,
+                public: true,
                 kind: .Composition(column_constraints.clone()),
             },
             Field {
@@ -564,6 +574,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Right Column",
                 help: "Parts rendered in the right column.",
                 required: true,
+                public: true,
                 kind: .Composition(column_constraints),
             },
         ],
@@ -579,6 +590,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Title",
                 help: "Page title shown to readers.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -586,6 +598,7 @@ priv fn build_layout_page(version: i64, image_caption_key: str, image_url_key: s
                 label: "Body",
                 help: "Top-level ordered Composition.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(50),
@@ -643,6 +656,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Referenced Entry",
                 help: "Referenced article or guide.",
                 required: true,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["article", "linked_article"],
                     multiple: false,
@@ -653,6 +667,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Summary",
                 help: "Optional rich text commentary with internal links.",
                 required: false,
+                public: true,
                 kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
             },
         ],
@@ -667,6 +682,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Heading",
                 help: "Group heading.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -674,6 +690,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Items",
                 help: "Nested reference cards.",
                 required: true,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(10),
@@ -693,6 +710,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Title",
                 help: "Article headline.",
                 required: true,
+                public: true,
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
@@ -700,6 +718,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Featured Reference",
                 help: "Optional single typed Entry reference.",
                 required: false,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["article", "linked_article"],
                     multiple: false,
@@ -710,6 +729,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Related Entries",
                 help: "Optional bounded list of related Entry references.",
                 required: false,
+                public: true,
                 kind: .EntryRef(EntryRefConstraints {
                     allowed_types: ["article", "linked_article"],
                     multiple: true,
@@ -722,6 +742,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Body",
                 help: "Structured rich text body supporting internal entry_link inline nodes.",
                 required: false,
+                public: true,
                 kind: .RichText(RichTextConstraints.with_entry_links(["article", "linked_article"])),
             },
             Field {
@@ -729,6 +750,7 @@ pub fn linked_article_v2() -> Schema {
                 label: "Sections",
                 help: "Optional Composition with reference cards and nested groups.",
                 required: false,
+                public: true,
                 kind: .Composition(CompositionConstraints {
                     min_items: .Some(0),
                     max_items: .Some(20),

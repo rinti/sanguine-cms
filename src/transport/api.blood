@@ -145,6 +145,9 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE => {
             entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
         },
+        SCHEMAS_LIST | SCHEMA_GET => {
+            schemas_api(path, registry, actor, req) catch { fault => problem(fault) }
+        },
         _ => problem(.NotFound),
     }
 }
@@ -190,6 +193,8 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Put, "/v1/manage/entries/{id}/draft", ENTRY_SAVE_DRAFT)?
         builder.add(.Post, "/v1/manage/entries/{id}/move", ENTRY_MOVE)?
         builder.add(.Post, "/v1/manage/entries/{id}/archive", ENTRY_ARCHIVE)?
+        builder.add(.Get, "/v1/manage/schemas", SCHEMAS_LIST)?
+        builder.add(.Get, "/v1/manage/schemas/{type_key}", SCHEMA_GET)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -208,7 +213,8 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
-                req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET {
+                req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET ||
+                req.route_id == SCHEMAS_LIST || req.route_id == SCHEMA_GET {
                 return problem(.UnexpectedBody)
             }
         }
