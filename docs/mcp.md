@@ -126,10 +126,32 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_get_entry_revision` | `getEntryRevision` | `GET /v1/manage/entries/{id}/revisions/{rev_id}` | `true` | `false` | `true` | Read a permission-filtered snapshot. |
 | `sanguine_diff_entry_revisions` | `diffEntryRevisions` | `GET /v1/manage/entries/{id}/revisions/diff` | `true` | `false` | `true` | Compare `from` and `to` by Part ID and visible paths. |
 | `sanguine_restore_entry_revision` | `restoreEntryRevision` | `POST /v1/manage/entries/{id}/revisions/{rev_id}/restore` | `false` | `false` | `false` | Append a draft with `id`, `rev_id` and `expected_version`. |
+| `sanguine_list_review_policies` | `listReviewPolicies` | `GET /v1/manage/review-policies` | `true` | `false` | `true` | List current review policies and assignments as Space admin. |
+| `sanguine_create_review_policy` | `createReviewPolicy` | `POST /v1/manage/review-policies` | `false` | `false` | `false` | Create an ordered policy as Space admin. |
+| `sanguine_update_review_policy` | `updateReviewPolicy` | `PUT /v1/manage/review-policies/{id}` | `false` | `true` | `false` | Replace the expected policy version as Space admin and invalidate affected reviews. |
+| `sanguine_assign_review_policy` | `assignReviewPolicy` | `PUT /v1/manage/review-policies/assignments` | `false` | `true` | `false` | Assign a policy to an empty Space or Entry anchor with admin there. |
+| `sanguine_unassign_review_policy` | `unassignReviewPolicy` | `DELETE /v1/manage/review-policies/assignments` | `false` | `true` | `false` | Remove the exact assignment with admin at its scope. The next closest policy applies. |
+| `sanguine_submit_review` | `submitReview` | `POST /v1/manage/entries/{id}/reviews` | `false` | `false` | `false` | Submit the exact draft with view_draft and edit permission. |
+| `sanguine_list_reviews` | `listReviews` | `GET /v1/manage/reviews` | `true` | `false` | `true` | List pending reviews with current stage membership and scoped review permission before pagination. |
+| `sanguine_approve_review` | `approveReview` | `POST /v1/manage/reviews/{review_id}/approve` | `false` | `true` | `false` | Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate. |
+| `sanguine_request_review_changes` | `requestReviewChanges` | `POST /v1/manage/reviews/{review_id}/request-changes` | `false` | `true` | `false` | Require a new draft as a current stage reviewer with review permission. |
+| `sanguine_cancel_review` | `cancelReview` | `POST /v1/manage/reviews/{review_id}/cancel` | `false` | `true` | `false` | Cancel the pending request as a current stage reviewer with review permission. |
 | `sanguine_publish_entry` | `publishEntry` | `POST /v1/manage/entries/{id}/publish` | `false` | `true` | `false` | Publish the exact current draft with `id`, `expected_version` and `revision_id`. |
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
+
+### Review a draft
+
+Use separate authenticated sessions for the submitter and reviewers.
+Pass `id`, `expected_version` and `revision_id` from the current Entry to
+`sanguine_submit_review`. Read `sanguine://reviews` or page with
+`sanguine_list_reviews` using `limit` and `offset`. Pass the request's
+`id` as `review_id`, its `version` as `expected_version` and its zero-based
+`stage_index` to a decision tool. Optional reasons are audited. Approval
+never publishes. Call `sanguine_publish_entry` separately with the exact
+Entry and revision guards. See [review workflows](workflows.md) for
+policy inputs, permissions and recovery from `review_incomplete`.
 
 ### Coordinate edits
 
@@ -190,6 +212,8 @@ All MCP resources are read-only and return `application/json`:
 | `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
+| `sanguine://review-policies` | `GET /v1/manage/review-policies` | `SANGUINE_API_TOKEN` | Space admin policy directory and assignments. |
+| `sanguine://reviews` | `GET /v1/manage/reviews` | `SANGUINE_API_TOKEN` | First 50 pending requests for the current reviewer. |
 | `sanguine://schemas` | `GET /v1/manage/schemas` | `SANGUINE_API_TOKEN` | Caller-filtered content type schemas and versions in the authenticated Space. |
 
 Use `resources/templates/list` to discover four read-only templates for

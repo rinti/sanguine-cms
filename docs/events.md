@@ -17,6 +17,8 @@ pruning or audit HTTP route.
 
 | Actions | Target and context |
 | --- | --- |
+| `review_policy.create`, `review_policy.update`, `review_policy.assign`, `review_policy.unassign` | Policy ID, acting administrator and target scope. |
+| `review.submit`, `review.approve`, `review.request_changes`, `review.cancel` | Review request ID, Entry scope, actor, exact revision and zero-based stage at the time of the action. Optional decision text is stored in `review_reason`. Outbox consumers can join by Space and event ID. See [review workflows](workflows.md). |
 | `entry.lease_override` | Acting administrator and affected Entry, scoped to that Entry. No revision or lease generation. Routine acquisition, renewal, expiry and release produce no events. See [edit leases](entries.md#edit-leases). |
 | `entry.restore` | Entry and newly appended draft revision. Its immutable `restored_from_revision_id` identifies the source. See [revision history and restore](entries.md#revision-history-and-restore). |
 | `space.create`, `entry.create`, `entry.save`, `entry.schema_upgrade`, `entry.reserve` | Root or affected Entry and its exact draft revision. Schema upgrades append a new draft revision without mutating history or published pointers. A reservation records a storage change and does not authorize public delivery. |
@@ -34,7 +36,7 @@ digests, names, slugs, paths, request bodies and revision content. Reads,
 rejected requests and job state changes create no audit entries.
 
 For new domain operations call `tx.record(space, event)?` inside the owning
-`db.transaction`. Pass only trusted IDs and controlled action names. Use the
+`db.transaction`. Pass trusted IDs and controlled action names. Only review decisions accept a bounded reason. Use the
 existing event when composing a command from a writer that already records
 it. Raw SQL changes outside the domain writers bypass this instrumentation.
 

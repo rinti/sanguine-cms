@@ -143,6 +143,8 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
             media_api(path, media_dir, max_upload_bytes, actor, req, variants, request_id) catch { fault => problem(fault) }
         },
         ENTRIES_LIST | ENTRIES_CREATE | ENTRY_GET | ENTRY_SAVE_DRAFT | ENTRY_MOVE | ENTRY_ARCHIVE | ENTRY_PUBLISH | ENTRY_WITHDRAW |
+        REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
+        REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL |
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE |
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
@@ -189,6 +191,16 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Get, "/v1/manage/assets/{id}/content", ASSET_CONTENT)?
         builder.add(.Get, "/v1/manage/assets/{id}/variants", ASSET_VARIANTS)?
         builder.add(.Get, "/v1/manage/assets/{id}/variants/{preset}", ASSET_VARIANT)?
+        builder.add(.Get, "/v1/manage/review-policies", REVIEW_POLICIES)?
+        builder.add(.Post, "/v1/manage/review-policies", REVIEW_CREATE)?
+        builder.add(.Put, "/v1/manage/review-policies/assignments", REVIEW_ASSIGN)?
+        builder.add(.Delete, "/v1/manage/review-policies/assignments", REVIEW_UNASSIGN)?
+        builder.add(.Put, "/v1/manage/review-policies/{id}", REVIEW_UPDATE)?
+        builder.add(.Post, "/v1/manage/entries/{id}/reviews", REVIEW_SUBMIT)?
+        builder.add(.Get, "/v1/manage/reviews", REVIEW_QUEUE)?
+        builder.add(.Post, "/v1/manage/reviews/{review_id}/approve", REVIEW_APPROVE)?
+        builder.add(.Post, "/v1/manage/reviews/{review_id}/request-changes", REVIEW_CHANGES)?
+        builder.add(.Post, "/v1/manage/reviews/{review_id}/cancel", REVIEW_CANCEL)?
         builder.add(.Get, "/v1/manage/entries", ENTRIES_LIST)?
         builder.add(.Post, "/v1/manage/entries", ENTRIES_CREATE)?
         builder.add(.Get, "/v1/manage/entries/{id}", ENTRY_GET)?
@@ -225,6 +237,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
+                req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
                 req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
                 req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF ||
                 req.route_id == SCHEMAS_LIST || req.route_id == SCHEMA_GET {

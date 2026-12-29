@@ -26,6 +26,23 @@ function validateNode(
   path: string,
 ): { readonly ok: true } | { readonly ok: false; readonly path: string; readonly message: string } {
   switch (schema.type) {
+    case "array": {
+      if (!Array.isArray(value) || !schema.items) {
+        return { ok: false, path, message: "Expected a JSON array" };
+      }
+      if (value.length < (schema.minItems ?? 0) || value.length > (schema.maxItems ?? Infinity)) {
+        return { ok: false, path, message: "Array length outside allowed range" };
+      }
+      for (const [index, item] of value.entries()) {
+        const result = validateNode(item, schema.items, joinPointer(path, String(index)));
+        if (!result.ok) return result;
+      }
+      if (schema.uniqueItems && new Set(value).size !== value.length) {
+        return { ok: false, path, message: "Duplicate array items" };
+      }
+      return { ok: true };
+    }
+
     case "object": {
       if (!isPlainObject(value)) {
         return { ok: false, path, message: "Expected a JSON object" };

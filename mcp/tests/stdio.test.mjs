@@ -282,7 +282,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 38);
+  assert.equal(toolsList.result.tools.length, 48);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.destructiveHint, false);
@@ -321,6 +321,8 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
       "sanguine://folders",
       "sanguine://entries",
       "sanguine://schemas",
+      "sanguine://review-policies",
+      "sanguine://reviews",
     ],
   );
 
@@ -1049,4 +1051,67 @@ test("independent MCP sessions race for a lease, renew, override and safely rele
   assert.equal((await holder.callTool(release, old)).payload.error.code, "stale_lease");
   const cleared = await other.callTool(release, { id, lease_generation: taken.lease_generation });
   assert.equal(cleared.payload.active, false);
+});
+
+test("review policies, reviewer inbox and exact-stage decisions guard publication across MCP sessions", async (t) => {
+  const srv = await setupServer(t);
+  const [admin, reviewer] = await Promise.all([srv.owner, srv.editor].map(async (principal) => {
+    const { token } = srv.issue(principal);
+    const client = new StdioMcpClient(
+      { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: token }, [token],
+    );
+    t.after(() => client.close());
+    await client.initialize();
+    return client;
+  }));
+  async function call(client, tool, args = {}, code) {
+    const result = await client.callTool(`sanguine_${tool}`, args);
+    assert.equal(result.isError, !!code, tool + JSON.stringify(result.payload.error));
+    if (code) assert.equal(result.payload.error.code, code);
+    return result.payload;
+  }
+  async function read(client, uri) {
+    const response = await client.request("resources/read", { uri });
+    return JSON.parse(response.result.contents[0].text);
+  }
+  const scope = { kind: "space", id: srv.space };
+  const directory = await call(admin, "policy_directory", { scope, limit: 10, offset: 0 });
+  await call(admin, "edit_grant", {
+    scope, version: directory.version, add: true, value: { subject: "principal", id: srv.editor, action: "review" },
+  });
+  const stage = { principal_ids: [srv.editor, srv.owner] };
+  const fields = { name: "Editorial", stages: [stage, stage] };
+  await call(admin, "create_review_policy", { ...fields, stages: [{ group_ids: ["g", "g"] }] }, "invalid_arguments");
+  const policy = await call(admin, "create_review_policy", fields);
+  const assignment = await call(admin, "assign_review_policy", { scope, policy_id: policy.id });
+  const policies = await call(admin, "list_review_policies");
+  assert.deepEqual(policies, await read(admin, "sanguine://review-policies"));
+  assert.deepEqual(policies.assignments, [assignment]);
+  const entry = await call(admin, "create_entry", { type_key: "index", title: "News", slug: "news", content: {} });
+  const target = { id: entry.id, revision_id: entry.draft_revision_id, expected_version: entry.version };
+  const guard = (review) => ({ review_id: review.id, expected_version: review.version, stage_index: review.stage_index });
+  await call(admin, "publish_entry", target, "review_incomplete");
+  const first = await call(admin, "submit_review", target);
+  await call(admin, "approve_review", guard(first), "forbidden");
+  assert.deepEqual(await read(reviewer, "sanguine://reviews"), [first]);
+  assert.deepEqual(await call(reviewer, "list_reviews", { offset: 1, limit: 1 }), []);
+  await call(reviewer, "cancel_review", guard(first));
+  const next = await call(admin, "submit_review", target);
+  await call(reviewer, "request_review_changes", { ...guard(next), reason: "Revise" });
+  const saved = await call(admin, "save_entry_draft", {
+    id: entry.id, expected_version: entry.version, content: { title: "Updated" },
+  });
+  const revised = { id: entry.id, revision_id: saved.draft_revision_id, expected_version: saved.version };
+  const pending = await call(admin, "submit_review", revised);
+  await call(admin, "update_review_policy", { id: policy.id, expected_version: 1, ...fields });
+  await call(reviewer, "approve_review", guard(pending), "version_conflict");
+  const submitted = await call(admin, "submit_review", revised);
+  const second = await call(reviewer, "approve_review", guard(submitted));
+  assert.equal(second.stage_index, 1);
+  await call(admin, "publish_entry", revised, "review_incomplete");
+  assert.equal((await call(reviewer, "approve_review", guard(second))).status, "approved");
+  assert.equal((await call(admin, "get_entry", { id: entry.id })).published_revision_id, null);
+  assert.equal((await call(admin, "publish_entry", revised)).published_revision_id, revised.revision_id);
+  await call(admin, "unassign_review_policy", { scope, policy_id: policy.id, assignment_id: assignment.id });
+  assert.deepEqual((await call(admin, "list_review_policies")).assignments, []);
 });

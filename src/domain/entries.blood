@@ -6,6 +6,7 @@ pub enum Error {
     Conflict,
     LeaseHeld,
     StaleLease,
+    ReviewIncomplete,
     InvalidDraft,
     DuplicateSlug,
     InvalidPosition,
@@ -26,6 +27,7 @@ pub fn Error.code(err: Error) -> str {
         .Missing => "not_found",
         .Conflict => "version_conflict",
         .LeaseHeld => "lease_held",
+        .ReviewIncomplete => "review_incomplete",
         .StaleLease => "stale_lease",
         .InvalidDraft => "invalid_draft",
         .DuplicateSlug => "duplicate_slug",
@@ -579,6 +581,7 @@ priv fn relocate(mut db: sanguine.storage.Connection, key: Key, expected: i64, d
         }
         place(mut tx, entry, target, position)?
         if target != source {
+            invalidate_changed_reviews(mut tx, key)?
             shift(mut tx, source, count, entry.position + 1, count, -1)?
         }
         let action = if target == source { "entry.reorder" } else { "entry.move" }
@@ -596,6 +599,7 @@ pub fn reserve(mut db: sanguine.storage.Connection, key: Key, expected: i64, rev
         let entry = read(mut tx, key)?
         if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
+        require_review(mut tx, entry)?
         let path = "/"
         if entry.parent_id is .Some(id) {
             let parent = read(mut tx, Key { space_id: key.space_id.clone(), id: id.clone() })?

@@ -930,11 +930,254 @@
         }
       }
     },
+    "/v1/manage/review-policies": {
+      "get": {
+        "operationId": "listReviewPolicies",
+        "summary": "List current review policies and assignments as Space admin.",
+        "security": [{"bearer": []}],
+        "responses": {
+          "200": {
+            "description": "List current review policies and assignments as Space admin.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewDirectory"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listReviewPoliciesHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+      },
+      "post": {
+        "operationId": "createReviewPolicy",
+        "summary": "Create an ordered policy as Space admin.",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewPolicyCreate"}}}},
+        "responses": {
+          "201": {
+            "description": "Create an ordered policy as Space admin.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewPolicy"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/review-policies/{id}": {
+      "put": {
+        "operationId": "updateReviewPolicy",
+        "summary": "Replace the expected policy version as Space admin and invalidate affected reviews.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewPolicyUpdate"}}}},
+        "responses": {
+          "200": {
+            "description": "Replace the expected policy version as Space admin and invalidate affected reviews.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewPolicy"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/review-policies/assignments": {
+      "put": {
+        "operationId": "assignReviewPolicy",
+        "summary": "Assign a policy to an empty Space or Entry anchor with admin there.",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewAssign"}}}},
+        "responses": {
+          "200": {
+            "description": "Assign a policy to an empty Space or Entry anchor with admin there.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewAssignment"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "delete": {
+        "operationId": "unassignReviewPolicy",
+        "summary": "Remove the exact assignment with admin at its scope. The next closest policy applies.",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewUnassign"}}}},
+        "responses": {
+          "200": {
+            "description": "Remove the exact assignment with admin at its scope. The next closest policy applies.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewAssignment"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/reviews": {
+      "post": {
+        "operationId": "submitReview",
+        "summary": "Submit the exact draft with view_draft and edit permission.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EntryPublication"}}}},
+        "responses": {
+          "201": {
+            "description": "Submit the exact draft with view_draft and edit permission.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewRequest"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/reviews": {
+      "get": {
+        "operationId": "listReviews",
+        "summary": "List pending reviews with current stage membership and scoped review permission before pagination.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}, {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}],
+        "responses": {
+          "200": {
+            "description": "List pending reviews with current stage membership and scoped review permission before pagination.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewQueue"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "listReviewsHeaders",
+        "summary": "Return the GET status and headers without a body",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body."}},
+        "parameters": [{"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}, {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}]
+      }
+    },
+    "/v1/manage/reviews/{review_id}/approve": {
+      "post": {
+        "operationId": "approveReview",
+        "summary": "Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "review_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewDecision"}}}},
+        "responses": {
+          "200": {
+            "description": "Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewRequest"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/reviews/{review_id}/request-changes": {
+      "post": {
+        "operationId": "requestReviewChanges",
+        "summary": "Require a new draft as a current stage reviewer with review permission.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "review_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewDecision"}}}},
+        "responses": {
+          "200": {
+            "description": "Require a new draft as a current stage reviewer with review permission.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewRequest"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/reviews/{review_id}/cancel": {
+      "post": {
+        "operationId": "cancelReview",
+        "summary": "Cancel the pending request as a current stage reviewer with review permission.",
+        "security": [{"bearer": []}],
+        "parameters": [{"in": "path", "name": "review_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewDecision"}}}},
+        "responses": {
+          "200": {
+            "description": "Cancel the pending request as a current stage reviewer with review permission.",
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReviewRequest"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/publish": {
       "post": {
         "operationId": "publishEntry",
         "summary": "Publish the exact current draft revision",
-        "description": "Requires view_draft and publish. Checks schema, live required references, ancestors and path. Repeating the current publication at the current version returns unchanged detail without events. Stale versions and mismatched revision IDs return 409.",
+        "description": "Requires view_draft and publish. Returns 409 review_incomplete until all assigned stages approve this exact revision. Checks schema, live required references, ancestors and path. Repeating the current publication at the current version returns unchanged detail without events. Stale versions and mismatched revision IDs return 409.",
         "security": [{"bearer": []}],
         "parameters": [
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
@@ -1693,6 +1936,122 @@
           "position": {"type": "integer", "minimum": 0, "format": "int64"}
         }
       },
+      "ReviewScope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "id"],
+        "properties": {"kind": {"type": "string", "enum": ["space", "entry"]}, "id": {"type": "string", "minLength": 1, "maxLength": 128}}
+      },
+      "ReviewStage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "group_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}, "maxItems": 100, "uniqueItems": true},
+          "principal_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}, "maxItems": 100, "uniqueItems": true}
+        },
+        "anyOf": [{"required": ["group_ids"], "properties": {"group_ids": {"minItems": 1}}}, {"required": ["principal_ids"], "properties": {"principal_ids": {"minItems": 1}}}],
+        "description": "At least one and at most 100 total group and principal IDs per stage."
+      },
+      "ReviewPolicyCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "stages"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "stages": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewStage"}, "minItems": 1, "maxItems": 32}
+        }
+      },
+      "ReviewPolicyUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "stages", "expected_version"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "stages": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewStage"}, "minItems": 1, "maxItems": 32},
+          "expected_version": {"type": "integer", "minimum": 1}
+        }
+      },
+      "ReviewPolicy": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "version", "name", "stages"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "version": {"type": "integer", "minimum": 1},
+          "name": {"type": "string", "minLength": 1, "maxLength": 128},
+          "stages": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewStage"}, "minItems": 1, "maxItems": 32}
+        }
+      },
+      "ReviewAssign": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "policy_id"],
+        "properties": {"scope": {"$ref": "#/components/schemas/ReviewScope"}, "policy_id": {"type": "string", "minLength": 1, "maxLength": 128}}
+      },
+      "ReviewUnassign": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope", "policy_id", "assignment_id"],
+        "properties": {
+          "scope": {"$ref": "#/components/schemas/ReviewScope"},
+          "policy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "assignment_id": {"type": "string", "minLength": 1, "maxLength": 128}
+        }
+      },
+      "ReviewAssignment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "scope", "policy_id", "policy_version"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "scope": {"$ref": "#/components/schemas/ReviewScope"},
+          "policy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "policy_version": {"type": "integer", "minimum": 1}
+        }
+      },
+      "ReviewDirectory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["policies", "assignments"],
+        "properties": {
+          "policies": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewPolicy"}},
+          "assignments": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewAssignment"}}
+        }
+      },
+      "ReviewDecision": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["expected_version", "stage_index"],
+        "properties": {
+          "expected_version": {"type": "integer", "minimum": 1},
+          "stage_index": {"type": "integer", "minimum": 0},
+          "reason": {
+            "type": "string",
+            "maxLength": 1000,
+            "description": "Optional editorial reason, up to 1000 UTF-8 bytes. Stored in the audit ledger."
+          }
+        }
+      },
+      "ReviewRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "entry_id", "revision_id", "policy_id", "policy_version", "stage_index", "stage_count", "version", "status", "submitted_by", "author_id"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "entry_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "policy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "policy_version": {"type": "integer", "minimum": 1},
+          "stage_index": {"type": "integer", "minimum": 0},
+          "stage_count": {"type": "integer", "minimum": 1},
+          "version": {"type": "integer", "minimum": 1},
+          "status": {"type": "string", "enum": ["pending", "approved", "changes_requested", "cancelled", "invalidated"]},
+          "submitted_by": {"type": "string", "minLength": 1, "maxLength": 128},
+          "author_id": {"type": "string", "minLength": 1, "maxLength": 128}
+        }
+      },
+      "ReviewQueue": {"type": "array", "items": {"$ref": "#/components/schemas/ReviewRequest"}},
       "EntryPublication": {
         "type": "object",
         "required": ["expected_version", "revision_id"],

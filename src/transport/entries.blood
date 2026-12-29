@@ -32,7 +32,7 @@ priv fn raw_json_object(cursor: std.json.Cursor, field_path: str) -> str fails {
     std.text.from_utf8_slice(raw) catch { _ => fail .Fault(.InvalidUtf8, field_path.clone()) }
 }
 
-priv fn parse_list_entries_query(raw_bytes: [u8]) -> sanguine.entries.ListEntriesQuery fails { EntryHttpError } {
+priv fn parse_list_entries_query(raw_bytes: [u8], pagination_only: bool = false) -> sanguine.entries.ListEntriesQuery fails { EntryHttpError } {
     let pairs = parse_query_str(raw_bytes) catch { fault => fail .Fault(fault, "") }
     let parent_id: Option<str> = .None
     let include_archived = false
@@ -44,6 +44,7 @@ priv fn parse_list_entries_query(raw_bytes: [u8]) -> sanguine.entries.ListEntrie
     let seen_offset = false
     for pair in pairs {
         let (k, v) = pair
+        if pagination_only && k != "limit" && k != "offset" { fail .Fault(.BadRequest, "") }
         match k {
             "parent_id" => {
                 if seen_parent || v.is_empty() { fail .Fault(.BadRequest, "") }
@@ -373,6 +374,10 @@ priv fn entries_request(
             let detail = sanguine.entries.get_entry_managed(mut db, registry, actor, entry_id)?
             entry_detail_response(200, detail)?
         },
+        REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
+        REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL => {
+            review_request(mut db, actor, req, request_id)?
+        },
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE => {
             lease_request(mut db, actor, req, request_id)?
         },
@@ -447,7 +452,8 @@ priv fn entries_api(
 ) -> http.Response
     needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
-    let readonly = req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
+    let readonly = req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
+        req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
         req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
     let db = sanguine.storage.Connection.open(db_path, access) catch { _ => fail .Fault(.Internal, "") }
@@ -472,6 +478,7 @@ priv fn entries_api(
         sanguine.entries.Error.InvalidQuery => fail .Fault(.BadRequest, ""),
         sanguine.entries.Error.InvalidPosition => fail .Custom { status: 400, code: "invalid_position", path: "/position" },
         sanguine.entries.Error.InvalidDraft => fail .Custom { status: 422, code: "invalid_draft", path: "" },
+        sanguine.entries.Error.ReviewIncomplete => fail .Custom { status: 409, code: "review_incomplete", path: "" },
         sanguine.entries.Error.LeaseHeld => fail .Custom { status: 409, code: "lease_held", path: "" },
         sanguine.entries.Error.StaleLease => fail .Custom { status: 409, code: "stale_lease", path: "" },
         sanguine.entries.Error.Conflict => fail .Custom { status: 409, code: "version_conflict", path: "" },

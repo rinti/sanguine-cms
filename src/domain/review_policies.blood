@@ -1,0 +1,193 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+pub struct ReviewStage {
+    pub group_ids: Vec<str> = [],
+    pub principal_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ReviewPolicy {
+    pub id: str,
+    pub version: i64,
+    pub name: str,
+    pub stages: Vec<ReviewStage>,
+}
+
+@derive(std.Json)
+pub struct ReviewAssignment {
+    pub id: str,
+    pub scope: sanguine.policy.Scope,
+    pub policy_id: str,
+    pub policy_version: i64,
+}
+
+@derive(std.Json)
+pub struct ReviewDirectory {
+    pub policies: Vec<ReviewPolicy>,
+    pub assignments: Vec<ReviewAssignment>,
+}
+
+priv fn review_admin(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: sanguine.policy.Scope)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if scope.kind != "entry" && scope.kind != "space" { fail .InvalidQuery }
+    let caps = sanguine.policy.effective(mut db, actor.space_id, actor.principal_id, scope)?
+    if actor.scope != "manage" || !caps.actions.contains("admin") { fail .Forbidden }
+}
+
+pub fn review_directory(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity) -> ReviewDirectory
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    review_admin(mut db, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+    let policies: Vec<ReviewPolicy> = []
+    let assignments: Vec<ReviewAssignment> = []
+    let rows = db.query("""
+        SELECT id,version,name,stages FROM review_policies p WHERE space_id=?1 AND version=(
+            SELECT max(version) FROM review_policies WHERE space_id=?1 AND id=p.id)
+        ORDER BY name,id
+        """, [.Text(actor.space_id.clone())])?
+    for row in rows {
+        let raw = text(row[3])?
+        let stages = std.json.decode<Vec<ReviewStage>>(raw) catch { _ => fail sanguine.storage.Error.InvalidValue }
+        policies.push(ReviewPolicy { id: text(row[0])?, version: integer(row[1])?, name: text(row[2])?, stages })
+    }
+    let anchors = db.query("""
+        SELECT id,kind,target,policy_id,policy_version FROM review_assignments WHERE space_id=? ORDER BY kind,target
+        """, [.Text(actor.space_id.clone())])?
+    for row in anchors {
+        assignments.push(ReviewAssignment {
+            id: text(row[0])?, scope: sanguine.policy.Scope { kind: text(row[1])?, id: text(row[2])? },
+            policy_id: text(row[3])?, policy_version: integer(row[4])?,
+        })
+    }
+    ReviewDirectory { policies, assignments }
+}
+
+priv fn check_stages(mut db: sanguine.storage.Connection, space: str, stages: Vec<ReviewStage>)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if stages.is_empty() || stages.len() > 32 { fail .InvalidQuery }
+    for stage in stages {
+        let size = stage.group_ids.len() + stage.principal_ids.len()
+        if size == 0 || size > 100 { fail .InvalidQuery }
+        let groups: Set<str> = Set.new()
+        for id in stage.group_ids {
+            if !groups.insert(id.clone()) || db.query("""
+                SELECT 1 FROM policy_groups WHERE space_id=? AND id=? AND kind IN ('space','entry')
+                """, [.Text(space.clone()), .Text(id.clone())])?.is_empty() { fail .InvalidQuery }
+        }
+        let principals: Set<str> = Set.new()
+        for id in stage.principal_ids {
+            if !principals.insert(id.clone()) || db.query("""
+                SELECT 1 FROM principals WHERE space_id=? AND id=? AND disabled=0
+                """, [.Text(space.clone()), .Text(id.clone())])?.is_empty() { fail .InvalidQuery }
+        }
+    }
+}
+
+priv fn policy_head(mut db: sanguine.storage.Connection, space: str, id: str) -> i64
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("SELECT version FROM review_policies WHERE space_id=? AND id=? ORDER BY version DESC LIMIT 1",
+        [.Text(space.clone()), .Text(id.clone())])?
+    if rows.is_empty() { fail .Missing }
+    integer(rows[0][0])?
+}
+
+/// Keep the old stage definitions for historical decisions. All anchors follow the new version atomically.
+pub fn write_review_policy(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    id: Option<str>, expected: i64, name: str, stages: Vec<ReviewStage>, request_id: str) -> ReviewPolicy
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        review_admin(mut tx, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+        if name.trim().is_empty() || name.len() > 128 { fail Error.InvalidQuery }
+        let policy_id = match id {
+            .Some(existing) => {
+                if expected < 1 { fail Error.InvalidQuery }
+                if policy_head(mut tx, actor.space_id, existing)? != expected { fail Error.Conflict }
+                existing.clone()
+            },
+            .None => {
+                if expected != 0 { fail Error.InvalidQuery }
+                new_id(mut tx)?
+            },
+        }
+        check_stages(mut tx, actor.space_id, stages)?
+        let version = expected + 1
+        let _ = tx.execute("INSERT INTO review_policies(space_id,id,version,name,stages) VALUES(?,?,?,?,?)",
+            [.Text(actor.space_id.clone()), .Text(policy_id.clone()), .Integer(version), .Text(name.clone()), .Text(std.json.encode(stages))])?
+        if id.is_some() {
+            let _ = tx.execute("UPDATE review_assignments SET policy_version=? WHERE space_id=? AND policy_id=?",
+                [.Integer(version), .Text(actor.space_id.clone()), .Text(policy_id.clone())])?
+            let _ = tx.execute("""
+                UPDATE review_requests SET status='invalidated',version=version+1
+                WHERE space_id=? AND policy_id=? AND status IN ('pending','approved','changes_requested')
+                """, [.Text(actor.space_id.clone()), .Text(policy_id.clone())])?
+        }
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(), action: if id.is_some() { "review_policy.update" } else { "review_policy.create" },
+            target_kind: "review_policy", target_id: policy_id.clone(), request_id: request_id.clone(),
+        })?
+        ReviewPolicy { id: policy_id, version, name: name.clone(), stages: stages.clone() }
+    }?
+}
+
+/// The assignment ID distinguishes different subtrees even if they name the same policy.
+/// Re-evaluate the chain after relocation or assignment changes, including descendants.
+priv fn invalidate_changed_reviews(mut db: sanguine.storage.Connection, key: Key)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let _ = db.execute("""
+        WITH RECURSIVE branch(id) AS (
+            SELECT ?2 UNION ALL
+            SELECT e.id FROM entries e JOIN branch b ON e.parent_id=b.id WHERE e.space_id=?1
+        )
+        UPDATE review_requests AS r SET status='invalidated',version=version+1
+        WHERE space_id=?1 AND entry_id IN (SELECT id FROM branch)
+          AND status IN ('pending','approved','changes_requested') AND NOT EXISTS (
+            SELECT 1 FROM effective_reviews e WHERE e.space_id=r.space_id AND e.entry_id=r.entry_id
+                AND e.assignment_id=r.assignment_id AND e.policy_id=r.policy_id AND e.policy_version=r.policy_version)
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+}
+
+pub fn change_review_assignment(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    scope: sanguine.policy.Scope, policy_id: str, remove_id: Option<str>, request_id: str) -> ReviewAssignment
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        review_admin(mut tx, actor, scope)?
+        let version = policy_head(mut tx, actor.space_id, policy_id)?
+        let id = match remove_id {
+            .Some(existing) => {
+                if tx.execute("""
+                    DELETE FROM review_assignments WHERE space_id=? AND kind=? AND target=? AND id=? AND policy_id=?
+                    """, [.Text(actor.space_id.clone()), .Text(scope.kind.clone()), .Text(scope.id.clone()),
+                          .Text(existing.clone()), .Text(policy_id.clone())])? != 1 { fail Error.Conflict }
+                existing.clone()
+            },
+            .None => {
+                if scope.kind == "entry" {
+                    let entry = read(mut tx, Key { space_id: actor.space_id.clone(), id: scope.id.clone() })?
+                    if entry.archived_at.is_some() { fail Error.Archived }
+                }
+                let fresh = new_id(mut tx)?
+                if tx.execute("""
+                    INSERT INTO review_assignments(space_id,id,kind,target,policy_id,policy_version)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(space_id,kind,target) DO NOTHING
+                    """, [.Text(actor.space_id.clone()), .Text(fresh.clone()), .Text(scope.kind.clone()),
+                          .Text(scope.id.clone()), .Text(policy_id.clone()), .Integer(version)])? != 1 { fail Error.Conflict }
+                fresh
+            },
+        }
+        if remove_id.is_some() {
+            let _ = tx.execute("""
+                UPDATE review_requests SET status='invalidated',version=version+1
+                WHERE space_id=? AND assignment_id=? AND status IN ('pending','approved','changes_requested')
+                """, [.Text(actor.space_id.clone()), .Text(id.clone())])?
+        } else if scope.kind == "entry" {
+            // Adding a Space fallback cannot displace an existing assignment.
+            invalidate_changed_reviews(mut tx, Key { space_id: actor.space_id.clone(), id: scope.id.clone() })?
+        }
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(), action: if remove_id.is_some() { "review_policy.unassign" } else { "review_policy.assign" },
+            target_kind: "review_policy", target_id: policy_id.clone(), request_id: request_id.clone(),
+            scope_kind: scope.kind.clone(), scope_id: scope.id.clone(),
+        })?
+        ReviewAssignment { id, scope: scope.clone(), policy_id: policy_id.clone(), policy_version: version }
+    }?
+}

@@ -62,7 +62,7 @@ priv fn resolve_upgrade_target(
         fail .InvalidOption { reason: "actor_id must be a valid non-empty label" }
     }
     let _ = root(mut db, options.space_id) catch {
-        Error.Missing | Error.LeaseHeld | Error.StaleLease | Error.Conflict | Error.InvalidDraft | Error.DuplicateSlug |
+        Error.Missing | Error.LeaseHeld | Error.StaleLease | Error.ReviewIncomplete | Error.Conflict | Error.InvalidDraft | Error.DuplicateSlug |
         Error.InvalidPosition | Error.Root | Error.Cycle | Error.PublishedBranch |
         Error.PathTaken | Error.UnpublishedParent | Error.Archived | Error.HasChildren |
         Error.Referenced | Error.Forbidden | Error.InvalidQuery => fail UpgradePlanError.MissingSpace,
@@ -236,7 +236,7 @@ priv fn run_space_upgrade(
             .Some(pair)
         } catch {
             Error.Missing | Error.Archived => .None,
-            Error.LeaseHeld | Error.StaleLease | Error.Conflict | Error.InvalidDraft | Error.DuplicateSlug | Error.InvalidPosition |
+            Error.LeaseHeld | Error.StaleLease | Error.ReviewIncomplete | Error.Conflict | Error.InvalidDraft | Error.DuplicateSlug | Error.InvalidPosition |
             Error.Root | Error.Cycle | Error.PublishedBranch | Error.PathTaken |
             Error.UnpublishedParent | Error.HasChildren | Error.Referenced |
             Error.Forbidden | Error.InvalidQuery => .None,
@@ -331,7 +331,7 @@ priv fn run_space_upgrade(
                 })
                 false
             },
-            Error.InvalidDraft | Error.DuplicateSlug | Error.InvalidPosition | Error.Root |
+            Error.ReviewIncomplete | Error.InvalidDraft | Error.DuplicateSlug | Error.InvalidPosition | Error.Root |
             Error.Cycle | Error.PublishedBranch | Error.PathTaken | Error.UnpublishedParent |
             Error.HasChildren | Error.Referenced | Error.Forbidden | Error.InvalidQuery => {
                 let issue = sanguine.schema.ValidationIssue {

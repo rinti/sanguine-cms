@@ -1,7 +1,11 @@
-export type JsonSchemaType = "object" | "string" | "integer" | "number" | "boolean";
+export type JsonSchemaType = "array" | "object" | "string" | "integer" | "number" | "boolean";
 
 export interface JsonSchema {
   readonly type: JsonSchemaType;
+  readonly items?: JsonSchema;
+  readonly minItems?: number;
+  readonly maxItems?: number;
+  readonly uniqueItems?: boolean;
   readonly description?: string;
   readonly enum?: readonly string[];
   readonly minLength?: number;
@@ -127,6 +131,66 @@ const PUBLICATION_INPUT: JsonSchema = {
     id: { type: "string", minLength: 1, description: "Entry ID in the authenticated Space." },
     expected_version: { type: "integer", minimum: 1, description: "Current Entry version." },
     revision_id: { type: "string", minLength: 1, maxLength: 128, description: "Exact revision ID to publish or withdraw." },
+  },
+};
+
+const REVIEW_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128 };
+const REVIEW_VERSION: JsonSchema = { type: "integer", minimum: 1 };
+const REVIEW_MEMBERS: JsonSchema = { type: "array", items: REVIEW_ID, maxItems: 100, uniqueItems: true };
+const REVIEW_STAGE: JsonSchema = {
+  type: "object",
+  description: "Supply 1 to 100 reviewer IDs across both sets.",
+  properties: { group_ids: REVIEW_MEMBERS, principal_ids: REVIEW_MEMBERS },
+  additionalProperties: false,
+};
+
+function reviewPolicyInput(update: boolean): JsonSchema {
+  return {
+    type: "object",
+    required: update ? ["id", "expected_version", "name", "stages"] : ["name", "stages"],
+    additionalProperties: false,
+    properties: {
+      ...(update ? { id: REVIEW_ID, expected_version: REVIEW_VERSION } : {}),
+      name: { type: "string", minLength: 1, maxLength: 128 },
+      stages: { type: "array", minItems: 1, maxItems: 32, items: REVIEW_STAGE },
+    },
+  };
+}
+
+function reviewAssignmentInput(remove: boolean): JsonSchema {
+  return {
+    type: "object",
+    required: remove ? ["scope", "policy_id", "assignment_id"] : ["scope", "policy_id"],
+    additionalProperties: false,
+    properties: {
+      scope: {
+        type: "object", required: ["kind", "id"], additionalProperties: false,
+        properties: { kind: { type: "string", enum: ["space", "entry"] }, id: REVIEW_ID },
+      },
+      policy_id: REVIEW_ID,
+      ...(remove ? { assignment_id: REVIEW_ID } : {}),
+    },
+  };
+}
+
+const REVIEW_DECISION: JsonSchema = {
+  type: "object",
+  required: ["review_id", "expected_version", "stage_index"],
+  additionalProperties: false,
+  properties: {
+    review_id: REVIEW_ID,
+    expected_version: { ...REVIEW_VERSION, description: "Current review request version." },
+    stage_index: { type: "integer", minimum: 0 },
+    reason: { type: "string", maxLength: 1000, description: "Recorded in audit history. Up to 1000 UTF-8 bytes." },
+  },
+};
+
+const REVIEW_PAGE: JsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    limit: { type: "integer", minimum: 1, maximum: 100 },
+    offset: { type: "integer", minimum: 0 },
   },
 };
 
@@ -1113,8 +1177,114 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
   },
   {
+    name: "sanguine_list_review_policies",
+    description: "List current review policies and assignments as Space admin.",
+    operationId: "listReviewPolicies",
+    method: "GET",
+    path: "/v1/manage/review-policies",
+    auth: "manage",
+    inputSchema: EMPTY_OBJECT_SCHEMA,
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_create_review_policy",
+    description: "Create an ordered policy as Space admin.",
+    operationId: "createReviewPolicy",
+    method: "POST",
+    path: "/v1/manage/review-policies",
+    auth: "manage",
+    inputSchema: reviewPolicyInput(false),
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_update_review_policy",
+    description: "Replace the expected policy version as Space admin and invalidate affected reviews.",
+    operationId: "updateReviewPolicy",
+    method: "PUT",
+    path: "/v1/manage/review-policies/{id}",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: reviewPolicyInput(true),
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_assign_review_policy",
+    description: "Assign a policy to an empty Space or Entry anchor with admin there.",
+    operationId: "assignReviewPolicy",
+    method: "PUT",
+    path: "/v1/manage/review-policies/assignments",
+    auth: "manage",
+    inputSchema: reviewAssignmentInput(false),
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_unassign_review_policy",
+    description: "Remove the exact assignment with admin at its scope. The next closest policy applies.",
+    operationId: "unassignReviewPolicy",
+    method: "DELETE",
+    path: "/v1/manage/review-policies/assignments",
+    auth: "manage",
+    inputSchema: reviewAssignmentInput(true),
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_submit_review",
+    description: "Submit the exact draft with view_draft and edit permission.",
+    operationId: "submitReview",
+    method: "POST",
+    path: "/v1/manage/entries/{id}/reviews",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: PUBLICATION_INPUT,
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_list_reviews",
+    description: "List pending reviews with current stage membership and scoped review permission before pagination.",
+    operationId: "listReviews",
+    method: "GET",
+    path: "/v1/manage/reviews",
+    auth: "manage",
+    queryParams: ["limit", "offset"],
+    inputSchema: REVIEW_PAGE,
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_approve_review",
+    description: "Approve the current stage with review permission and membership. Authors and submitters cannot approve. Publication remains separate.",
+    operationId: "approveReview",
+    method: "POST",
+    path: "/v1/manage/reviews/{review_id}/approve",
+    auth: "manage",
+    pathParams: ["review_id"],
+    inputSchema: REVIEW_DECISION,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_request_review_changes",
+    description: "Require a new draft as a current stage reviewer with review permission.",
+    operationId: "requestReviewChanges",
+    method: "POST",
+    path: "/v1/manage/reviews/{review_id}/request-changes",
+    auth: "manage",
+    pathParams: ["review_id"],
+    inputSchema: REVIEW_DECISION,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_cancel_review",
+    description: "Cancel the pending request as a current stage reviewer with review permission.",
+    operationId: "cancelReview",
+    method: "POST",
+    path: "/v1/manage/reviews/{review_id}/cancel",
+    auth: "manage",
+    pathParams: ["review_id"],
+    inputSchema: REVIEW_DECISION,
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_publish_entry",
-    description: "Publish the current draft_revision_id at the current Entry version. A matching live head is unchanged.",
+    description: "Publish the current draft_revision_id at the current Entry version. Requires any assigned review to be complete. A matching live head is unchanged.",
     operationId: "publishEntry",
     method: "POST",
     path: "/v1/manage/entries/{id}/publish",
@@ -1237,6 +1407,18 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     uri: "sanguine://schemas",
     name: "Permitted Content Schemas",
     description: "Caller-filtered content type schemas from GET /v1/manage/schemas.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "sanguine://review-policies",
+    name: "Review policies",
+    description: "Current policies and assignments for the Space administrator.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "sanguine://reviews",
+    name: "Pending reviews",
+    description: "First page of pending reviews assigned to this reviewer.",
     mimeType: "application/json",
   },
 ];

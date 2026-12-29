@@ -223,9 +223,13 @@ and unreadable Entries all return the same `404`, including for callers with
 only `publish`. A reader without `publish` gets `403`. Malformed guards get
 `400`. A stale version or a revision that does not match the requested pointer
 returns `409 version_conflict`, including foreign revision IDs. Reload before
-retrying. A matching repeat publish at the **current** version returns the
+retrying. Once all guards pass, a matching repeat publish at the **current** version returns the
 same detail without advancing the version or recording another event.
 
+- An assigned [review policy](workflows.md) requires all stages to approve
+  this revision. Otherwise publication returns `409 review_incomplete`.
+  The same guard covers `publish_typed` and `reserve`. A policy change
+  leaves the live pointer intact and withdrawal remains available.
 - Publication validates the stored schema version, Part IDs and typed targets.
   A required `entry_ref` field, including one in a nested Part, needs a visible
   published target. A self-reference becomes live with its source. Unavailable

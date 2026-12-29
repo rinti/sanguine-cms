@@ -1,0 +1,189 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+pub struct Review {
+    pub id: str,
+    pub entry_id: str,
+    pub revision_id: str,
+    pub policy_id: str,
+    pub policy_version: i64,
+    pub stage_index: i64,
+    pub stage_count: i64,
+    pub version: i64,
+    pub status: str,
+    pub submitted_by: str,
+    pub author_id: str,
+}
+
+@derive(Copy)
+pub enum ReviewAction { Approve, RequestChanges, Cancel }
+
+@derive(std.Json)
+pub struct ReviewDecision {
+    pub expected_version: i64,
+    pub stage_index: i64,
+    pub reason: Option<str> = .None,
+}
+
+/// Check inside the same writer transaction as the pin, including trusted imports.
+/// Count distinct approvals via the decision primary key, never across attempts.
+priv fn require_review(mut db: sanguine.storage.Connection, entry: Entry)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let blocked = db.query("""
+        SELECT 1 FROM effective_reviews e WHERE e.space_id=?1 AND e.entry_id=?2 AND NOT EXISTS (
+            SELECT 1 FROM review_requests r JOIN review_policies p
+              ON p.space_id=r.space_id AND p.id=r.policy_id AND p.version=r.policy_version
+            WHERE r.space_id=?1 AND r.entry_id=?2 AND r.revision_id=?3 AND r.status='approved'
+              AND r.assignment_id=e.assignment_id AND r.policy_id=e.policy_id AND r.policy_version=e.policy_version
+              AND json_array_length(p.stages)=(SELECT count(*) FROM review_decisions d
+                  WHERE d.space_id=r.space_id AND d.review_id=r.id AND d.decision='approve'
+                    AND d.stage_index BETWEEN 0 AND json_array_length(p.stages)-1))
+        """, [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()), .Text(entry.draft_id.clone())])?
+    if !blocked.is_empty() { fail .ReviewIncomplete }
+}
+
+priv fn review_event(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, review: Review,
+    action: str, reason: str, request_id: str)
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    db.record(actor.space_id, sanguine.storage.Event {
+        actor_id: actor.principal_id.clone(), action: "review.$action", target_kind: "review",
+        target_id: review.id.clone(), scope_kind: "entry", scope_id: review.entry_id.clone(),
+        revision_id: review.revision_id.clone(), stage_index: review.stage_index,
+        review_reason: reason.clone(), request_id: request_id.clone(),
+    })?
+}
+
+pub fn submit_review(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    entry_id: str, expected: i64, revision_id: str, request_id: str) -> Review
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.can_edit { fail Error.Forbidden }
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != expected || entry.draft_id != revision_id { fail Error.Conflict }
+        let rows = tx.query("""
+            SELECT e.assignment_id,e.policy_id,e.policy_version,json_array_length(p.stages),v.author_id
+            FROM effective_reviews e JOIN review_policies p
+              ON p.space_id=e.space_id AND p.id=e.policy_id AND p.version=e.policy_version
+            JOIN revisions v ON v.space_id=e.space_id AND v.entry_id=e.entry_id AND v.id=?3
+            WHERE e.space_id=?1 AND e.entry_id=?2
+            """, [.Text(actor.space_id.clone()), .Text(entry_id.clone()), .Text(revision_id.clone())])?
+        if rows.is_empty() { fail Error.Conflict }
+        let row = rows[0]
+        let review = Review {
+            id: new_id(mut tx)?, entry_id: entry_id.clone(), revision_id: revision_id.clone(),
+            policy_id: text(row[1])?, policy_version: integer(row[2])?, stage_index: 0,
+            stage_count: integer(row[3])?, version: 1, status: "pending",
+            submitted_by: actor.principal_id.clone(), author_id: text(row[4])?,
+        }
+        if tx.execute("""
+            INSERT INTO review_requests(space_id,id,entry_id,revision_id,assignment_id,policy_id,policy_version,submitted_by,created_ms)
+            VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+            """, [.Text(actor.space_id.clone()), .Text(review.id.clone()), .Text(entry_id.clone()), .Text(revision_id.clone()),
+                  .Text(text(row[0])?), .Text(review.policy_id.clone()), .Integer(review.policy_version),
+                  .Text(actor.principal_id.clone()), .Integer(sanguine.storage.now_ms())])? != 1 { fail Error.Conflict }
+        review_event(mut tx, actor, review, "submit", "", request_id)?
+        review
+    }?
+}
+
+/// Both the queue and transitions use this same current membership and permission predicate.
+/// A single request lookup keeps closed rows visible to the version check, never to the inbox.
+priv fn review_rows(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    id: str, limit: i64, offset: i64) -> Vec<Review>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if actor.scope != "manage" { fail .Forbidden }
+    if limit < 1 || limit > 100 || offset < 0 { fail .InvalidQuery }
+    // Keep the queue on the partial inbox index and point lookups on the primary key.
+    let selector = if id.is_empty() { "r.status='pending'" } else { "r.id=?3" }
+    let rows = db.query("""
+        WITH candidates AS (
+            SELECT r.*,v.author_id,json_array_length(p.stages) AS stage_count,
+                (EXISTS (SELECT 1 FROM json_each(s.value,'$.principal_ids') WHERE value=?2)
+                 OR EXISTS (SELECT 1 FROM json_each(s.value,'$.group_ids') g JOIN memberships m
+                    ON m.space_id=?1 AND m.group_id=g.value AND m.principal_id=?2)) AS member
+            FROM review_requests r
+            JOIN revisions v ON v.space_id=r.space_id AND v.entry_id=r.entry_id AND v.id=r.revision_id
+            JOIN review_policies p ON p.space_id=r.space_id AND p.id=r.policy_id AND p.version=r.policy_version
+            JOIN json_each(p.stages) s ON s.key=r.stage_index
+            WHERE r.space_id=?1 AND $selector AND EXISTS (
+                WITH RECURSIVE chain(id) AS (
+                    SELECT r.entry_id UNION
+                    SELECT e.parent_id FROM entries e JOIN chain c ON c.id=e.id
+                    WHERE e.space_id=?1 AND e.parent_id IS NOT NULL
+                )
+                SELECT 1 FROM principal_grants g JOIN principals u
+                  ON u.space_id=g.space_id AND u.id=g.principal_id AND u.disabled=0
+                WHERE g.space_id=?1 AND g.principal_id=?2 AND (
+                    (g.kind='space' AND g.target=?1 AND g.action IN ('review','admin')) OR
+                    (g.kind='entry' AND g.action='review' AND g.target IN (SELECT id FROM chain)))
+            )
+        )
+        SELECT id,entry_id,revision_id,policy_id,policy_version,stage_index,stage_count,version,status,submitted_by,author_id,member
+        FROM candidates WHERE ?3<>'' OR member ORDER BY created_ms,id LIMIT ?4 OFFSET ?5
+        """, [.Text(actor.space_id.clone()), .Text(actor.principal_id.clone()), .Text(id.clone()), .Integer(limit), .Integer(offset)])?
+    let items: Vec<Review> = []
+    for row in rows {
+        if integer(row[11])? == 0 && text(row[8])? == "pending" { fail .Forbidden }
+        items.push(Review {
+            id: text(row[0])?, entry_id: text(row[1])?, revision_id: text(row[2])?, policy_id: text(row[3])?,
+            policy_version: integer(row[4])?, stage_index: integer(row[5])?, stage_count: integer(row[6])?,
+            version: integer(row[7])?, status: text(row[8])?, submitted_by: text(row[9])?, author_id: text(row[10])?,
+        })
+    }
+    items
+}
+
+pub fn review_queue(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    limit: i64, offset: i64) -> Vec<Review>
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    review_rows(mut db, actor, "", limit, offset)?
+}
+
+pub fn decide_review(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, id: str,
+    action: ReviewAction, input: ReviewDecision, request_id: str) -> Review
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if id.is_empty() || input.expected_version < 1 || input.stage_index < 0 { fail .InvalidQuery }
+    let reason = input.reason ?? ""
+    if reason.len() > 1000 { fail .InvalidQuery }
+    db.transaction { mut tx =>
+        let items = review_rows(mut tx, actor, id, 1, 0)?
+        if items.is_empty() { fail Error.Missing }
+        let review = items[0].clone()
+        if review.status != "pending" || review.version != input.expected_version ||
+            review.stage_index != input.stage_index { fail Error.Conflict }
+        let next = review.stage_index
+        let (decision, status): (str, str) = match action {
+            .Approve => {
+                if actor.principal_id == review.author_id || actor.principal_id == review.submitted_by { fail Error.Forbidden }
+                if next + 1 == review.stage_count { ("approve", "approved") }
+                else {
+                    next += 1
+                    ("approve", "pending")
+                }
+            },
+            .RequestChanges => ("request_changes", "changes_requested"),
+            .Cancel => ("cancel", "cancelled"),
+        }
+        if tx.execute("""
+            UPDATE review_requests AS r SET version=version+1,status=?1,stage_index=?2
+            WHERE space_id=?3 AND id=?4 AND version=?5 AND stage_index=?6 AND status='pending'
+              AND EXISTS (SELECT 1 FROM effective_reviews e JOIN entries t ON t.space_id=e.space_id AND t.id=e.entry_id
+                  WHERE e.space_id=r.space_id AND e.entry_id=r.entry_id AND t.draft_id=r.revision_id AND t.archived_at IS NULL
+                    AND e.assignment_id=r.assignment_id AND e.policy_id=r.policy_id AND e.policy_version=r.policy_version)
+            """, [.Text(status.clone()), .Integer(next), .Text(actor.space_id.clone()), .Text(id.clone()),
+                  .Integer(input.expected_version), .Integer(input.stage_index)])? != 1 { fail Error.Conflict }
+        let _ = tx.execute("""
+            INSERT INTO review_decisions(space_id,review_id,entry_id,revision_id,policy_id,policy_version,stage_index,
+                actor_id,decision,reason,decided_ms) VALUES(?,?,?,?,?,?,?,?,?,nullif(?,''),?)
+            """, [.Text(actor.space_id.clone()), .Text(id.clone()), .Text(review.entry_id.clone()),
+                  .Text(review.revision_id.clone()), .Text(review.policy_id.clone()), .Integer(review.policy_version),
+                  .Integer(review.stage_index), .Text(actor.principal_id.clone()), .Text(decision.clone()),
+                  .Text(reason.clone()), .Integer(sanguine.storage.now_ms())])?
+        review_event(mut tx, actor, review, decision, reason, request_id)?
+        review.stage_index = next
+        review.version += 1
+        review.status = status
+        review
+    }?
+}
