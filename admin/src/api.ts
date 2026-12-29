@@ -56,9 +56,15 @@ export function managementRequest(
   path: string,
   body?: object,
   method: "GET" | "POST" | "PUT" | "PATCH" = body ? "POST" : "GET",
+  extraHeaders?: Record<string, string>,
 ) {
   const headers = new Headers({ Authorization: "Bearer " + token, Accept: "application/json" })
   if (body !== undefined) headers.set("Content-Type", "application/json")
+  if (extraHeaders) {
+    for (const [name, value] of Object.entries(extraHeaders)) {
+      headers.set(name, value)
+    }
+  }
   return fetch("/v1/manage/" + path, {
     method,
     headers,

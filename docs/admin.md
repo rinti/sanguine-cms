@@ -86,26 +86,29 @@ deep-link directly to `/admin/entries/:id`) to browse and organize the
 Try the following as Alice in the disposable workspace.
 
 1. Open **Content**. On an empty Space root, choose **Create first entry** (or
-   **New entry** / **New child entry** on a populated parent). Select a built-in
-   content type (`Index (section)`, `Article` or `Layout Page`), enter a title
-   and slug, and choose **Create entry**.
-2. Expand branches lazily in the **Entry tree** pane by clicking the chevron
+   **New entry** / **New child entry** on a populated parent) to open the
+   schema-driven creation form at `/admin/entries/new` (or
+   `/admin/entries/new?parent=<id>`). Select a permitted content type from
+   `/v1/manage/schemas`, enter the Entry title, slug and schema fields, and
+   choose **Create entry**.
+2. Open any Entry's draft editor via **Edit draft** (or **Edit** on a child
+   row) at `/admin/entries/:id/edit`. Use the clickable **Entry breadcrumb**
+   trail to return to any authorized ancestor or back to **Space root**.
+3. Expand branches lazily in the **Entry tree** pane by clicking the chevron
    toggle or pressing `ArrowRight`. Use `ArrowUp`, `ArrowDown`, `ArrowLeft`,
    `ArrowRight`, `Home`, `End` and `Enter` (or `Space`) to move focus across
    tree rows and open Entries. In the **Child entries** listing, use `ArrowUp`,
-   `ArrowDown`, `Home`, `End` and `Enter` to navigate and open child rows. Use
-   the clickable **Entry breadcrumb** trail to return to any authorized ancestor
-   or back to **Space root**.
-3. Check the explicit publication status badge on each Entry in both the tree
+   `ArrowDown`, `Home`, `End` and `Enter` to navigate and open child rows.
+4. Check the explicit publication status badge on each Entry in both the tree
    and child listing: `Draft`, `Live`, `Live + Draft` (a published Entry with a
    newer draft revision), or `Archived` (visible when **Show archived** is
    enabled).
-4. Use **Move up** and **Move down** to reorder siblings in place. Choose
+5. Use **Move up** and **Move down** to reorder siblings in place. Choose
    **Move** to open the destination picker, which checks live
    `/v1/manage/policy/can-move` permissions and disables the current parent, the
    Entry's own branch, archived parents and destinations where you lack `move`
    and `create`. Choose a permitted destination and **Confirm move**.
-5. Choose **Archive** on an empty, unpublished, unreferenced Entry to open the
+6. Choose **Archive** on an empty, unpublished, unreferenced Entry to open the
    confirmation dialog. Pressing Escape or choosing **Cancel** leaves the Entry
    intact and restores focus to **Archive**. Choosing **Confirm archive** hides
    the Entry from active listings.
@@ -128,6 +131,66 @@ The explorer enforces live permissions and concurrency invariants:
   session expire immediately cancels pending requests, clears all cached tree
   nodes, breadcrumbs and selection state, and scrubs any Space-scoped Entry ID
   from `/admin/entries/:id`. All titles and slugs are rendered text-safely.
+
+## Create and edit drafts in browser forms
+
+Schema-driven Entry creation (`/admin/entries/new`, with optional `?parent=<id>`)
+and draft editing (`/admin/entries/:id/edit`) are powered by
+`GET /v1/manage/schemas` (with per-session `ETag` / `If-None-Match` caching) and
+`/v1/manage/entries`.
+
+Try the following as Alice in the disposable workspace.
+
+1. From **Content**, navigate to Space root or any permitted parent Entry and
+   choose **New entry** (or **New child entry**). Pick a content type such as
+   **Article** (`article` v1). Every field renders dynamically with its schema
+   label, help text, required badge and constraint hints (`plain`/`slug`/`url`
+   text, bounded `integer`, `boolean`, `enum`, and nested `record` fieldsets).
+2. Fill in **Entry title** (which auto-suggests **Slug** until edited) and the
+   content fields—including explicit `0` for **Reading Minutes**, unchecked
+   `false` for **Featured**, and nested **Author** fields—then choose **Create
+   entry**. On success, the browser navigates to `/admin/entries/:id/edit` where
+   further edits save via `PUT /v1/manage/entries/:id/draft` guarded by
+   `expected_version`.
+3. Leave a required nested field blank or enter a malformed URL and submit to
+   verify structured error mapping: `{ error: { code, path } }` maps by RFC 6901
+   JSON Pointer directly onto the exact inline field (`aria-invalid="true"` and
+   `aria-describedby`) and a focusable top error summary with jump-to-field
+   links.
+4. Edit any field without saving and try navigating away via the sidebar,
+   breadcrumbs or **Back to Content**. The **Unsaved changes** badge tracks
+   dirty state accurately (distinguishing `false`, `0`, `""` and unset), an
+   in-app confirmation dialog guards route changes, and `beforeunload` guards
+   browser unload or reload.
+5. Simulate a concurrent edit (for example via another tab or API call that
+   advances the Entry version) and choose **Save draft**. A `409` stale-version
+   conflict banner appears without discarding your unsaved inputs, offering
+   **Keep my edits on latest version**, **Reload latest server state**, and
+   **Copy my edits (JSON)**.
+
+Form permissions, value fidelity and round-trip preservation follow these rules:
+
+- **Per-field visibility and editability**: Hidden fields (`!can_read`) are
+  omitted by the server and never rendered; read-only fields (`editable: false`)
+  render disabled with a **Read-only** badge and are omitted from write payloads
+  so existing server-side values survive untouched. Viewers without edit
+  permission see a read-only banner with no save button, and mid-flight `403`
+  `field_forbidden` rejections map inline to the exact JSON Pointer with a
+  **Reload latest permissions** action.
+- **Explicit values vs unset**: Required booleans always submit explicit `true`
+  or `false`; optional booleans distinguish `Not set` (omitted), `False` and
+  `True`; integers preserve `0` distinctly from unset; optional text fields
+  preserve explicit empty strings (`""`) loaded from the server with an explicit
+  **Unset** control and never emit `null`.
+- **Unsupported and future field kinds**: Complex or future field kinds not yet
+  edited in this form (`composition`, `rich_text`, `entry_ref`, or unrecognized
+  schema kinds and extra properties) display a text-safe read-only JSON preview
+  with a **Preserved on save** badge and round-trip unmodified without stripping
+  or coercing values.
+- **Session teardown**: Signing out, switching Spaces, revoking the credential
+  or letting the session expire immediately clears the schema ETag cache, drops
+  in-memory draft state and scrubs `/admin/entries/new?parent=...` and
+  `/admin/entries/:id/edit` back to `/admin/entries`.
 
 ## Browse and upload media
 
@@ -230,7 +293,7 @@ and history fallback as development. Both servers are for local testing.
 For static hosting, mount the **contents** of `admin/dist/` at `/admin/`.
 Serve existing files there and fall back to `/admin/index.html` for
 admin page navigations. Route `/v1/` separately to Blood on the same origin,
-preserving Authorization, `GET`/`POST`/`PATCH` methods, streaming binary upload
+preserving Authorization, `GET`/`POST`/`PUT`/`PATCH` methods, streaming binary upload
 bodies up to `SANGUINE_MAX_UPLOAD_BYTES`, JSON status codes and
 `Cache-Control: no-store`. Blood denies requests carrying an Origin header.
 Vite removes it only when the Host and Origin match its own `http://127.0.0.1`
@@ -254,15 +317,22 @@ The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
 They cover two Spaces, Entry explorer deep links, empty roots, lazy branch
 expansion, filtered unauthorized siblings, `Draft`/`Live`/`Live + Draft`/`Archived`
-badges, tree and child-listing keyboard navigation, creating child Entries,
-sibling reorder, permitted vs prohibited moves, stale-version conflicts
-retaining selection, archive confirmation, reload persistence, complete state
-wipe on Space switch and session expiry, delegation, stale writes, revocation,
-the last administrator, pagination, recovery after a failed refresh, PNG and PDF
-uploads, rejected active or mismatched file types (`415`), oversized uploads
-(`413`), aborted upload recovery, inaccessible folders, `alt_text` and
-`attribution` persistence across reload, version conflicts, archive
-confirmation, authorized downloads, unauthenticated byte rejection and `Blob`
-object URL revocation.
+badges, tree and child-listing keyboard navigation, creating Entries from the
+explorer via schema-driven `/admin/entries/new` forms, editing drafts at
+`/admin/entries/:id/edit` with `expected_version`, explicit `false`/`0`/`""`/unset
+round-trips, inline RFC 6901 JSON Pointer validation errors (`aria-invalid`,
+`aria-describedby` and top error summary), read-only/hidden field enforcement
+and mid-flight `403 field_forbidden` recovery, in-app and `beforeunload`
+unsaved-change guards, `409` stale-version conflicts preserving user input
+(keep/reload/copy), unsupported and unknown field preservation (`composition`,
+`rich_text`, future field kinds), sibling reorder, permitted vs prohibited
+moves, stale-version conflicts retaining selection, archive confirmation, reload
+persistence, complete state wipe on Space switch and session expiry, delegation,
+stale writes, revocation, the last administrator, pagination, recovery after a
+failed refresh, PNG and PDF uploads, rejected active or mismatched file types
+(`415`), oversized uploads (`413`), aborted upload recovery, inaccessible
+folders, `alt_text` and `attribution` persistence across reload, version
+conflicts, archive confirmation, authorized downloads, unauthenticated byte
+rejection and `Blob` object URL revocation.
 With Playwright's Chromium installed, omit `PLAYWRIGHT_CHANNEL`. Set
 `SANGUINE_BINARY` to an absolute path to use a different CLI build.

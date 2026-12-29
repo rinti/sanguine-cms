@@ -53,35 +53,18 @@ export interface CreateEntryPayload {
   locale?: string
 }
 
+export interface SaveDraftPayload {
+  expected_version: number
+  content: Record<string, unknown>
+  title?: string
+  slug?: string
+  schema_version?: number
+}
+
 export interface MoveEntryPayload {
   expected_version: number
   destination_parent_id: string
   position: number
-}
-
-export type QuickCreateType = "index" | "article" | "layout_page"
-
-export const QUICK_CREATE_TYPES: readonly { key: QuickCreateType, label: string, description: string }[] = [
-  { key: "index", label: "Index (section)", description: "Container Entry for organizing child Entries." },
-  { key: "article", label: "Article", description: "Structured editorial article." },
-  { key: "layout_page", label: "Layout Page", description: "Editorial page with an ordered Composition body." },
-]
-
-export function initialContentForType(typeKey: QuickCreateType, title: string, authorName: string): Record<string, unknown> {
-  switch (typeKey) {
-    case "index":
-      return { title }
-    case "article":
-      return {
-        title,
-        reading_minutes: 5,
-        featured: false,
-        category: "news",
-        author: { name: authorName.trim() || "Editor" },
-      }
-    case "layout_page":
-      return { title, body: [] }
-  }
 }
 
 export function suggestSlug(title: string): string {
@@ -175,6 +158,16 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
         unauthorized()
         throw new EntriesError(401, code || "unauthorized", errorPath, "Sign in again.")
       case 403:
+        if (code === "field_forbidden") {
+          throw new EntriesError(
+            403,
+            code,
+            errorPath,
+            errorPath
+              ? `Permission denied for field at ${errorPath}. Reload permissions or revert protected fields.`
+              : "Permission denied for one or more protected fields.",
+          )
+        }
         throw new EntriesError(
           403,
           code || "forbidden",
@@ -197,13 +190,20 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
           errorPath,
           errorPath
             ? `Validation failed (${code || "invalid"} at ${errorPath}). Check the entered values.`
-            : `Validation failed (${code || "invalid"}). Check the title, slug, and content type.`,
+            : `Validation failed (${code || "invalid"}). Check the entered values.`,
         )
       case 400:
         if (code === "invalid_position") {
           throw new EntriesError(400, code, errorPath, "Sibling position is out of date. Refresh and try again.")
         }
-        throw new EntriesError(400, code || "bad_request", errorPath, "Check your input and try again.")
+        throw new EntriesError(
+          400,
+          code || "bad_request",
+          errorPath,
+          errorPath
+            ? `Invalid input at ${errorPath}. Check the entered values.`
+            : "Check your input and try again.",
+        )
       case 429:
         throw new EntriesError(429, code || "rate_limited", errorPath, "Too many requests. Wait five seconds and try again.")
       default:
@@ -237,6 +237,10 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
     return requestJson<EntryDetail>("entries", signal, "POST", payload)
   }
 
+  function saveDraft(id: string, payload: SaveDraftPayload, signal: AbortSignal): Promise<EntryDetail> {
+    return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}/draft`, signal, "PUT", payload)
+  }
+
   function moveEntry(id: string, payload: MoveEntryPayload, signal: AbortSignal): Promise<EntryDetail> {
     return requestJson<EntryDetail>(`entries/${encodeURIComponent(id)}/move`, signal, "POST", payload)
   }
@@ -250,6 +254,7 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
     listChildren,
     getEntry,
     createEntry,
+    saveDraft,
     moveEntry,
     archiveEntry,
   }

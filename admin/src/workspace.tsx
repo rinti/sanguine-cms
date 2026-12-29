@@ -6,9 +6,11 @@ import type { Identity } from "./api"
 import { Action, Brand, Heading, Ribbon } from "./components"
 import { EntriesExplorer } from "./entries"
 import type { EntriesClient } from "./entries-api"
+import { EntryFormPage } from "./entry-form"
 import { Media } from "./media"
 import type { MediaClient } from "./media-api"
 import type { Policy } from "./policy"
+import type { SchemasClient } from "./schemas-api"
 
 function SessionDetails({ user }: { user: Identity }) {
   const expires = new Date(user.expires_ms)
@@ -33,7 +35,7 @@ function Dashboard({ user }: { user: Identity }) {
     <section>
       <h2>Content</h2>
       {user.scope === "manage" ? <>
-        <p>Navigate the Entry tree, create child Entries, reorder siblings, move branches, and archive unused drafts.</p>
+        <p>Navigate the Entry tree, create and edit schema-driven drafts, reorder siblings, move branches, and archive unused drafts.</p>
         <Link to="/entries">Open content <ArrowRight /></Link>
       </> : <p>Use a personal manage credential to browse or organize Entries.</p>}
     </section>
@@ -79,15 +81,27 @@ function IdentityPage({ user, busy, refresh }: {
   </>
 }
 
-export function Workspace({ user, policy, media, entries, busy, refresh, logout }: {
+function ManageCredentialRequired({ title, detail }: { title: string, detail: string }) {
+  return <>
+    <Heading>{title}</Heading>
+    <section>
+      <h2>Manage credential required</h2>
+      <p>{detail}</p>
+    </section>
+  </>
+}
+
+export function Workspace({ user, policy, media, entries, schemas, busy, refresh, logout }: {
   policy: Policy
   media: MediaClient
   entries: EntriesClient
+  schemas: SchemasClient
   user: Identity
   busy: boolean
   refresh: () => Promise<void>
   logout: (switching?: boolean) => void
 }) {
+  const sessionKey = `${user.space_id}:${user.principal_id}`
   return <div className="workspace">
     <a className="skip" href="#content">Skip to content</a>
     <aside>
@@ -110,20 +124,23 @@ export function Workspace({ user, policy, media, entries, busy, refresh, logout 
         <Routes>
           <Route index element={<Dashboard user={user} />} />
           <Route path="identity" element={<IdentityPage user={user} busy={busy} refresh={refresh} />} />
+          <Route path="entries/new" element={user.scope === "manage"
+            ? <EntryFormPage key={`new:${sessionKey}`} mode="create" user={user} entries={entries} schemas={schemas} policy={policy} />
+            : <ManageCredentialRequired title="Content" detail="Sign out and use a personal manage credential to create or edit Entries." />} />
+          <Route path="entries/:id/edit" element={user.scope === "manage"
+            ? <EntryFormPage key={`edit:${sessionKey}`} mode="edit" user={user} entries={entries} schemas={schemas} policy={policy} />
+            : <ManageCredentialRequired title="Content" detail="Sign out and use a personal manage credential to create or edit Entries." />} />
           <Route path="entries" element={user.scope === "manage"
-            ? <EntriesExplorer key={`${user.space_id}:${user.principal_id}`} user={user} entries={entries} policy={policy} />
-            : <><Heading>Content</Heading><section><h2>Manage credential required</h2>
-              <p>Sign out and use a personal manage credential to browse or organize Entries.</p></section></>}>
+            ? <EntriesExplorer key={sessionKey} user={user} entries={entries} policy={policy} />
+            : <ManageCredentialRequired title="Content" detail="Sign out and use a personal manage credential to browse or organize Entries." />}>
             <Route path=":id" element={null} />
           </Route>
           <Route path="media" element={user.scope === "manage"
-            ? <Media key={`${user.space_id}:${user.principal_id}`} user={user} media={media} policy={policy} />
-            : <><Heading>Media</Heading><section><h2>Manage credential required</h2>
-              <p>Sign out and use a personal manage credential to browse or upload media.</p></section></>} />
+            ? <Media key={sessionKey} user={user} media={media} policy={policy} />
+            : <ManageCredentialRequired title="Media" detail="Sign out and use a personal manage credential to browse or upload media." />} />
           <Route path="access" element={user.scope === "manage"
             ? <Access user={user} policy={policy} />
-            : <><Heading>Access</Heading><section><h2>Manage credential required</h2>
-              <p>Sign out and use a personal manage credential to check permissions.</p></section></>} />
+            : <ManageCredentialRequired title="Access" detail="Sign out and use a personal manage credential to check permissions." />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </main>

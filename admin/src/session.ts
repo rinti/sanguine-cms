@@ -3,6 +3,7 @@ import { currentIdentity, SignInError, type Identity } from "./api"
 import { entriesClient, type EntriesClient } from "./entries-api"
 import { mediaClient, type MediaClient } from "./media-api"
 import { policyClient, type Policy } from "./policy"
+import { schemasClient, type SchemasClient } from "./schemas-api"
 
 const expired = "Your session expired. Sign in with a new personal credential."
 
@@ -17,6 +18,7 @@ export function useSession(onTeardown?: () => void) {
     policy: Policy
     media: MediaClient
     entries: EntriesClient
+    schemas: SchemasClient
   } | null>(null)
   const [switching, setSwitching] = useState(false)
   const [message, setMessage] = useState("")
@@ -80,7 +82,8 @@ export function useSession(onTeardown?: () => void) {
       const policy = policyClient(token, request.signal, onUnauthorized)
       const media = mediaClient(token, request.signal, onUnauthorized)
       const entries = entriesClient(token, request.signal, onUnauthorized)
-      setSession({ identity: user, policy, media, entries })
+      const schemas = schemasClient(token, request.signal, onUnauthorized)
+      setSession({ identity: user, policy, media, entries, schemas })
       pending.current = null
       setBusy(false)
     } catch (error) {

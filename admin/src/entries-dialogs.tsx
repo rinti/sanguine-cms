@@ -1,15 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react"
-import { FolderTree, LoaderCircle, MoveRight, Plus, X } from "lucide-react"
+import { FolderTree, LoaderCircle, MoveRight, X } from "lucide-react"
 import {
   EntriesError,
   entryDisplayTitle,
-  initialContentForType,
-  QUICK_CREATE_TYPES,
-  suggestSlug,
   type EntriesClient,
   type EntryDetail,
   type EntrySummary,
-  type QuickCreateType,
 } from "./entries-api"
 import type { Policy } from "./policy"
 
@@ -23,166 +19,6 @@ export interface MoveDestinationCandidate {
   isDescendantOrSelf: boolean
   archived: boolean
   knownChildCount: number | null
-}
-
-export function CreateEntryDialog({
-  parentTitle,
-  parentId,
-  authorName,
-  entries,
-  onCancel,
-  onCreated,
-}: {
-  parentTitle: string
-  parentId: string | null
-  authorName: string
-  entries: EntriesClient
-  onCancel: () => void
-  onCreated: (created: EntryDetail) => void
-}) {
-  const dialogRef = useRef<HTMLDialogElement>(null)
-  const titleInputRef = useRef<HTMLInputElement>(null)
-
-  const [typeKey, setTypeKey] = useState<QuickCreateType>("article")
-  const [title, setTitle] = useState("")
-  const [slug, setSlug] = useState("")
-  const [slugTouched, setSlugTouched] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState("")
-
-  useEffect(() => {
-    const dialog = dialogRef.current!
-    if (!dialog.open) dialog.showModal()
-    titleInputRef.current?.focus()
-    return () => {
-      if (dialog.open) dialog.close()
-    }
-  }, [])
-
-  function dismiss() {
-    if (submitting) return
-    if (dialogRef.current?.open) dialogRef.current.close()
-    onCancel()
-  }
-
-  function handleTitleChange(next: string) {
-    setTitle(next)
-    if (!slugTouched) {
-      setSlug(suggestSlug(next))
-    }
-  }
-
-  async function handleSubmit(event: React.FormEvent) {
-    event.preventDefault()
-    if (submitting) return
-    const cleanTitle = title.trim()
-    const cleanSlug = slug.trim()
-    if (!cleanTitle) {
-      setError("Enter a title for the new Entry.")
-      return
-    }
-    if (!cleanSlug) {
-      setError("Enter a slug for the new Entry.")
-      return
-    }
-
-    const controller = new AbortController()
-    setSubmitting(true)
-    setError("")
-    try {
-      const created = await entries.createEntry({
-        ...(parentId ? { parent_id: parentId } : {}),
-        type_key: typeKey,
-        slug: cleanSlug,
-        title: cleanTitle,
-        content: initialContentForType(typeKey, cleanTitle, authorName),
-      }, controller.signal)
-      if (dialogRef.current?.open) dialogRef.current.close()
-      onCreated(created)
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") return
-      setError(err instanceof EntriesError ? err.message : "Could not create Entry. Check your input and try again.")
-      setSubmitting(false)
-    }
-  }
-
-  return <dialog
-    ref={dialogRef}
-    className="entries-dialog"
-    aria-labelledby="create-entry-title"
-    aria-describedby="create-entry-desc"
-    onCancel={event => {
-      event.preventDefault()
-      dismiss()
-    }}
-  >
-    <div className="entries-dialog-head">
-      <h2 id="create-entry-title">New child entry</h2>
-      <button type="button" className="entries-icon-btn" aria-label="Close dialog" disabled={submitting} onClick={dismiss}>
-        <X />
-      </button>
-    </div>
-    <p id="create-entry-desc" className="entries-dialog-sub">
-      Create an Entry under <strong><bdi>{parentTitle}</bdi></strong>.
-    </p>
-    {error && <div className="entries-alert" role="alert"><p>{error}</p></div>}
-    <form onSubmit={handleSubmit} className="entries-dialog-form">
-      <label htmlFor="new-entry-type">Content type</label>
-      <select
-        id="new-entry-type"
-        value={typeKey}
-        onChange={e => setTypeKey(e.target.value as QuickCreateType)}
-        disabled={submitting}
-      >
-        {QUICK_CREATE_TYPES.map(t => (
-          <option key={t.key} value={t.key}>{t.label}</option>
-        ))}
-      </select>
-      <p className="entries-field-hint">
-        {QUICK_CREATE_TYPES.find(t => t.key === typeKey)?.description}
-      </p>
-
-      <label htmlFor="new-entry-title">Title</label>
-      <input
-        ref={titleInputRef}
-        id="new-entry-title"
-        type="text"
-        value={title}
-        onChange={e => handleTitleChange(e.target.value)}
-        placeholder="e.g. Getting started"
-        maxLength={256}
-        required
-        disabled={submitting}
-      />
-
-      <label htmlFor="new-entry-slug">Slug</label>
-      <input
-        id="new-entry-slug"
-        type="text"
-        value={slug}
-        onChange={e => {
-          setSlug(e.target.value)
-          setSlugTouched(true)
-        }}
-        placeholder="e.g. getting-started"
-        maxLength={128}
-        required
-        disabled={submitting}
-      />
-      <p className="entries-field-hint">
-        Single URL path segment without slashes, spaces, or dot segments.
-      </p>
-
-      <div className="entries-dialog-actions">
-        <button type="button" className="entries-secondary-btn" disabled={submitting} onClick={dismiss}>
-          Cancel
-        </button>
-        <button type="submit" className="action" disabled={submitting}>
-          {submitting ? <><LoaderCircle className="spin" />Creating…</> : <><Plus />Create entry</>}
-        </button>
-      </div>
-    </form>
-  </dialog>
 }
 
 export function MoveEntryDialog({

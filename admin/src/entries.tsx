@@ -12,6 +12,7 @@ import {
   FolderTree,
   LoaderCircle,
   MoveRight,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -29,7 +30,6 @@ import {
 } from "./entries-api"
 import {
   ArchiveEntryDialog,
-  CreateEntryDialog,
   MoveEntryDialog,
   type MoveDestinationCandidate,
 } from "./entries-dialogs"
@@ -91,7 +91,6 @@ export function EntriesExplorer({ user, entries, policy }: {
   const [actionError, setActionError] = useState<{ message: string, isConflict: boolean } | null>(null)
   const [busyActionId, setBusyActionId] = useState<string | null>(null)
 
-  const [createOpen, setCreateOpen] = useState(false)
   const [moveTarget, setMoveTarget] = useState<EntrySummary | null>(null)
   const [archiveTarget, setArchiveTarget] = useState<EntrySummary | null>(null)
   const [archiving, setArchiving] = useState(false)
@@ -110,7 +109,7 @@ export function EntriesExplorer({ user, entries, policy }: {
   const treeItemRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const childButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const dialogTriggerRef = useRef<HTMLElement | null>(null)
-  const anyDialogOpen = createOpen || moveTarget !== null || archiveTarget !== null
+  const anyDialogOpen = moveTarget !== null || archiveTarget !== null
   const prevDialogOpenRef = useRef(false)
 
   // Restore focus to the button that opened a dialog once it closes.
@@ -438,6 +437,10 @@ export function EntriesExplorer({ user, entries, policy }: {
     return parentCaps?.actions.includes("delete") ?? false
   }
 
+  const canEditActive = activeDetail !== null
+    && activeDetail.archived_at === null
+    && (capsByKey[activeDetail.id]?.can_edit ?? false)
+
   const canMoveActive = activeDetail !== null
     && activeDetail.parent_id !== null
     && activeDetail.archived_at === null
@@ -688,11 +691,14 @@ export function EntriesExplorer({ user, entries, policy }: {
     setReloadTick(t => t + 1)
   }
 
-  function openCreateDialog(trigger: HTMLElement | null) {
-    dialogTriggerRef.current = trigger
+  function openCreateForm() {
     setActionError(null)
     setNotice("")
-    setCreateOpen(true)
+    if (!isViewingRoot && activeDetail) {
+      navigate(`/entries/new?parent=${encodeURIComponent(activeDetail.id)}`)
+    } else {
+      navigate("/entries/new")
+    }
   }
 
   function openMoveDialog(item: EntrySummary, trigger: HTMLElement | null) {
@@ -780,20 +786,6 @@ export function EntriesExplorer({ user, entries, policy }: {
         setActionError({ message: "Could not archive Entry. Refresh and try again.", isConflict: false })
       }
     }
-  }
-
-  async function handleCreated(created: EntryDetail) {
-    setCreateOpen(false)
-    const rawParentKey = toBranchKey(created.parent_id)
-    const parentKey = (rawParentKey === ROOT_KEY || branchesRef.current[rawParentKey]) ? rawParentKey : ROOT_KEY
-    setExpanded(prev => {
-      const next = new Set(prev)
-      next.add(ROOT_KEY)
-      next.add(parentKey)
-      return next
-    })
-    await fetchBranch(parentKey)
-    setNotice(`Created “${entryDisplayTitle(created)}”.`)
   }
 
   async function handleMoved(moved: EntryDetail, oldParentId: string | null, destinationParentId: string) {
@@ -1083,9 +1075,18 @@ export function EntriesExplorer({ user, entries, policy }: {
                     <button
                       type="button"
                       className="action"
-                      onClick={e => openCreateDialog(e.currentTarget)}
+                      onClick={openCreateForm}
                     >
                       <Plus /> {isViewingRoot ? "New entry" : "New child entry"}
+                    </button>
+                  )}
+                  {activeDetail && (
+                    <button
+                      type="button"
+                      className="entries-secondary-btn"
+                      onClick={() => navigate(`/entries/${encodeURIComponent(activeDetail.id)}/edit`)}
+                    >
+                      <Pencil /> {canEditActive ? "Edit draft" : "View draft"}
                     </button>
                   )}
                   {activeDetail && activeDetail.parent_id !== null && canMoveActive && (
@@ -1144,7 +1145,7 @@ export function EntriesExplorer({ user, entries, policy }: {
                           <button
                             type="button"
                             className="action"
-                            onClick={e => openCreateDialog(e.currentTarget)}
+                            onClick={openCreateForm}
                           >
                             <Plus /> Create first entry
                           </button>
@@ -1177,7 +1178,7 @@ export function EntriesExplorer({ user, entries, policy }: {
                           <button
                             type="button"
                             className="action"
-                            onClick={e => openCreateDialog(e.currentTarget)}
+                            onClick={openCreateForm}
                           >
                             <Plus /> New child entry
                           </button>
@@ -1223,6 +1224,15 @@ export function EntriesExplorer({ user, entries, policy }: {
                         </button>
 
                         <div className="entries-child-actions">
+                          <button
+                            type="button"
+                            className="entries-small-btn"
+                            aria-label={`Edit ${title}`}
+                            disabled={isRowBusy}
+                            onClick={() => navigate(`/entries/${encodeURIComponent(item.id)}/edit`)}
+                          >
+                            <Pencil /> Edit
+                          </button>
                           {rowCanReorder && (
                             <>
                               <button
@@ -1299,17 +1309,6 @@ export function EntriesExplorer({ user, entries, policy }: {
         )}
       </section>
     </div>
-
-    {createOpen && (
-      <CreateEntryDialog
-        parentTitle={activeTitle}
-        parentId={isViewingRoot ? rootId : (activeDetail?.id ?? null)}
-        authorName={user.name}
-        entries={entries}
-        onCancel={() => setCreateOpen(false)}
-        onCreated={created => void handleCreated(created)}
-      />
-    )}
 
     {moveTarget && (
       <MoveEntryDialog

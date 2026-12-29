@@ -258,13 +258,16 @@ test("desktop explorer: empty root, create, status badges, lazy expansion, keybo
   await checkBrowserState(page, [credA.token])
 
   await button(page, "Create first entry").click()
-  const createDialog = page.getByRole("dialog", { name: "New child entry" })
-  await createDialog.waitFor()
-  await createDialog.getByLabel("Content type").selectOption("index")
-  await createDialog.getByLabel("Title").fill("Guides")
-  assert.equal(await createDialog.getByLabel("Slug").inputValue(), "guides")
-  await createDialog.getByRole("button", { name: "Create entry", exact: true }).click()
+  await page.waitForURL(/\/admin\/entries\/new$/)
+  await heading(page, "New entry")
+  await page.getByLabel("Content type").selectOption("index")
+  await page.getByLabel("Entry title").fill("Guides")
+  assert.equal(await page.getByLabel("Slug").inputValue(), "guides")
+  await button(page, "Create entry").click()
   await page.getByText("Created “Guides”.").waitFor()
+  await page.waitForURL(/\/admin\/entries\/[^/]+\/edit$/)
+  await page.getByRole("navigation", { name: "Entry breadcrumb" }).getByRole("link", { name: "Space root", exact: true }).click()
+  await page.waitForURL(/\/admin\/entries$/)
 
   // Verify Guides appears in tree and child listing with Draft badge.
   const childList = page.getByRole("list", { name: "Child entries" })
