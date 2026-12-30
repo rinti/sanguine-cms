@@ -110,6 +110,11 @@ class DeliveryBrowse(DeliveryCase):
         self.assertEqual(self.browse(cursor=page["next_cursor"]), EMPTY)
 
     def test_root_locale_and_utf8_paths(self):
+        config = self.req("GET", "/v1/manage/locales").json()
+        config["locales"].append({"locale_code": "fr", "label": "French", "enabled": True, "is_default": False})
+        self.assertEqual(self.req("PUT", "/v1/manage/locales", {
+            "expected_version": config["version"], "locales": config["locales"],
+        }).status, 200)
         slug = "café + tea"
         entry = self.change(self.create(slug, kind="index", content={}))
         other = self.req("POST", "/v1/manage/entries", {

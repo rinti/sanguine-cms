@@ -243,7 +243,12 @@ priv fn preview_exchange(
     request_id: str,
 ) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } fails { Fault } {
-    if !req.query().is_empty() { fail .BadRequest }
+    let selection = sanguine.entries.LocaleSelection {}
+    let seen: Set<str> = Set.new()
+    for pair in parse_query_str(req.query())? {
+        let (key, value) = pair
+        if !seen.insert(key.clone()) || !locale_field(mut selection, key, value)? { fail .BadRequest }
+    }
     let actor = authorize(db_path, req, failures)?
     let input = decode_exchange_preview(req.body_bytes()) catch {
         err => return entries_problem(err).with_header("Cache-Control", "private, no-store"),
@@ -253,6 +258,7 @@ priv fn preview_exchange(
     let body = try {
         db.transaction { mut tx =>
             if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+            input.selection = sanguine.entries.select_locale(mut tx, actor.space_id, selection.requested, selection.fallback)?
             sanguine.entries.exchange_preview_grant(
                 mut tx, registry, preview_audiences, actor, input, request_id,
             )?
@@ -270,7 +276,7 @@ priv fn preview_exchange(
         },
         sanguine.entries.Error.Forbidden => fail .Forbidden,
         sanguine.entries.Error.InvalidQuery => {
-            return problem(.BadRequest, "/expand").with_header("Cache-Control", "private, no-store")
+            return problem(.BadRequest).with_header("Cache-Control", "private, no-store")
         },
         sanguine.entries.DeliveryLimit.Targets => {
             return problem_detail(413, "expansion_limit", "/expand").with_header("Cache-Control", "private, no-store")

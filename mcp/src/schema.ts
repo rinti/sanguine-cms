@@ -25,6 +25,9 @@ function validateNode(
   schema: JsonSchema,
   path: string,
 ): { readonly ok: true } | { readonly ok: false; readonly path: string; readonly message: string } {
+  if (typeof schema.type !== "string") {
+    return value === null ? { ok: true } : validateNode(value, { ...schema, type: "string" }, path);
+  }
   switch (schema.type) {
     case "array": {
       if (!Array.isArray(value) || !schema.items) {

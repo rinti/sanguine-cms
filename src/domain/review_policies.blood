@@ -28,7 +28,7 @@ pub struct ReviewDirectory {
     pub assignments: Vec<ReviewAssignment>,
 }
 
-priv fn review_admin(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: sanguine.policy.Scope)
+priv fn require_scope_admin(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, scope: sanguine.policy.Scope)
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     if scope.kind != "entry" && scope.kind != "space" { fail .InvalidQuery }
     let caps = sanguine.policy.effective(mut db, actor.space_id, actor.principal_id, scope)?
@@ -37,7 +37,7 @@ priv fn review_admin(mut db: sanguine.storage.Connection, actor: sanguine.identi
 
 pub fn review_directory(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity) -> ReviewDirectory
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
-    review_admin(mut db, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+    require_scope_admin(mut db, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
     let policies: Vec<ReviewPolicy> = []
     let assignments: Vec<ReviewAssignment> = []
     let rows = db.query("""
@@ -96,7 +96,7 @@ pub fn write_review_policy(mut db: sanguine.storage.Connection, actor: sanguine.
     id: Option<str>, expected: i64, name: str, stages: Vec<ReviewStage>, request_id: str) -> ReviewPolicy
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
-        review_admin(mut tx, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+        require_scope_admin(mut tx, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
         if name.trim().is_empty() || name.len() > 128 { fail Error.InvalidQuery }
         let policy_id = match id {
             .Some(existing) => {
@@ -150,7 +150,7 @@ pub fn change_review_assignment(mut db: sanguine.storage.Connection, actor: sang
     scope: sanguine.policy.Scope, policy_id: str, remove_id: Option<str>, request_id: str) -> ReviewAssignment
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     db.transaction { mut tx =>
-        review_admin(mut tx, actor, scope)?
+        require_scope_admin(mut tx, actor, scope)?
         let version = policy_head(mut tx, actor.space_id, policy_id)?
         let id = match remove_id {
             .Some(existing) => {

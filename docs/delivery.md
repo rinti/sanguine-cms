@@ -14,6 +14,9 @@ and returns the same status and headers without a body.
 | `/v1/delivery/assets/{id}/variants/{preset}` | Released image derivative using `thumb`, `card` or `hero`. |
 
 Entry and search routes return JSON. Clients handle rendering.
+All four JSON routes also accept [locale and fallback](locales.md#read-a-locale).
+Each result includes `requested_locale`, `resolved_locale` and the visible
+published `available_locales`. Expanded references preserve their stored IDs.
 
 ## Credentials and migration
 
@@ -115,7 +118,8 @@ release changes can change delivery immediately without an Entry webhook.
 On all delivery routes, save the quoted `ETag` with the exact request URL,
 credential context and response body. Send it back in `If-None-Match` on
 the next GET or HEAD. For JSON, the server generates a strong SHA-256 tag from the
-Space ID, its current `policy_version` and every byte of the selected JSON,
+Space ID, current `policy_version`, requested locale, fallback flag, selected
+chain and every byte of the selected JSON,
 including page cursors, search hits and the complete `included` map.
 
 - A matching tag returns `304 Not Modified` with no body. A weak tag
@@ -288,6 +292,7 @@ fixture):
   "title": "Field guide",
   "published_at_ms": 1000,
   "revision_id": "rev1",
+  "requested_locale": "en", "resolved_locale": "en", "available_locales": ["en"],
   "content": {
     "title": "Field guide",
     "featured": "atlas"
@@ -309,6 +314,7 @@ when `atlas` is a visible published Entry in the same Space:
   "title": "Field guide",
   "published_at_ms": 1000,
   "revision_id": "rev1",
+  "requested_locale": "en", "resolved_locale": "en", "available_locales": ["en"],
   "content": {
     "title": "Field guide",
     "featured": "atlas"
@@ -324,6 +330,7 @@ when `atlas` is a visible published Entry in the same Space:
       "title": "Atlas",
       "published_at_ms": 900,
       "revision_id": "rev0",
+      "requested_locale": "en", "resolved_locale": "en", "available_locales": ["en"],
       "content": {"title": "Atlas"}
     }
   }
@@ -342,7 +349,8 @@ published index the response looks like this, with IDs shortened.
     {
       "id": "article", "space_id": "site", "type": "index", "schema_version": 1,
       "slug": "guide", "path": "/guide", "title": "Field guide",
-      "published_at_ms": 1000, "revision_id": "first", "content": {}
+      "published_at_ms": 1000, "revision_id": "first", "content": {},
+      "requested_locale": "en", "resolved_locale": "en", "available_locales": ["en"]
     }
   ],
   "next_cursor": null
@@ -383,7 +391,8 @@ configuration is required.
 
 `GET /v1/delivery/resolve?path=guide%2F%2F` resolves to `/guide` and
 returns the Entry object shown inside `items` above. The lookup uses
-the published path reservation in the Space root's locale with no fallback.
+the published path reservation in the requested locale, which defaults to
+the Space default. Use `fallback=true` to follow its configured chain.
 Saving a draft rename keeps the old public URL. Publishing the rename
 switches the reservation atomically. For a move between parents, withdraw,
 [move and republish](entries.md). Reusable Entries have no reservation.
@@ -421,6 +430,7 @@ snippets and highlight offset spans:
       "title": "Field guide",
       "published_at_ms": 1000,
       "revision_id": "rev1",
+      "requested_locale": "en", "resolved_locale": "en", "available_locales": ["en"],
       "relevance": 240,
       "snippet": "Field guide for travelers",
       "highlights": [

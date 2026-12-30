@@ -511,7 +511,7 @@ export class McpServer {
     if (published) {
       return this.#readApiResource(id, uri, `/v1/delivery/entries/${published[1]}${published[2] ?? ""}`, "delivery", validator);
     }
-    const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions|reviews|preview-destinations)$/.exec(uri);
+    const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions|reviews|translations|preview-destinations)$/.exec(uri);
     if (entryResource) {
       return this.#readApiResource(id, uri, `/v1/manage/entries/${entryResource[1]}/${entryResource[2]}`, "manage");
     }
@@ -551,6 +551,9 @@ export class McpServer {
 
       case "sanguine://spaces":
         return this.#readApiResource(id, uri, "/v1/manage/spaces", "manage");
+
+      case "sanguine://locales":
+        return this.#readApiResource(id, uri, "/v1/manage/locales", "manage");
 
       case "sanguine://folders":
         return this.#readApiResource(id, uri, "/v1/manage/folders", "manage");

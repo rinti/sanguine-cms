@@ -235,8 +235,11 @@ Created` with `Cache-Control: private, no-store`:
 
 From the authenticated external frontend server, send `POST /v1/preview/exchange`
 with its dedicated `preview`-scoped service bearer token,
-`Content-Type: application/json`, and **no query string** (any query parameter,
-including `?secret=...`, is rejected with `400` without reflecting the secret):
+and `Content-Type: application/json`. Only [locale and fallback](locales.md#read-a-locale)
+are accepted in the query. Specify the grant Entry's locale to preview its
+draft if it differs from the Space default. Other locales can select only
+visible publications. An invalid query or missing translation leaves the
+grant usable. Always send the secret in the JSON body.
 
 ```json
 {
@@ -299,6 +302,7 @@ Example `200 OK` response (`Cache-Control: private, no-store`):
   "title": "Draft Story v1",
   "published_at_ms": null,
   "revision_id": "<pinned-revision-id>",
+  "requested_locale": "en", "resolved_locale": "en", "available_locales": [],
   "content": {
     "title": "Draft Story v1",
     "reading_minutes": 4,
@@ -372,7 +376,7 @@ Both commands print `{"purged_snapshots":<count>}` and exit `0` (or `2` if
 
 | Status | Code | When |
 | --- | --- | --- |
-| `400` | `bad_request` / `malformed_json` / `unexpected_body` | Invalid JSON, missing/wrong-type field, unknown key, supplying both or neither of `revision_id`/`candidate`, out-of-range `expand`, any query string (including `?secret=...`) on preview routes, or non-empty body on `DELETE`. |
+| `400` | `bad_request` / `malformed_json` / `unexpected_body` | Invalid JSON, missing/wrong-type field, unknown key, supplying both or neither of `revision_id`/`candidate`, out-of-range `expand`, unsupported query parameters (including `?secret=...`), or non-empty body on `DELETE`. |
 | `400` | Schema/draft validation codes (`invalid_draft`, `missing_required`, `invalid_rich_text`, `invalid_entry_ref`, etc.) | Invalid unsaved `candidate` title, slug, schema constraint, Composition/nested Part, `rich_text`, or Entry reference (`path: "/candidate/..."`). |
 | `400` | `unknown_audience` (`path: "/audience"`) | Audience not configured for this Space, or its configured `principal_id` is missing, disabled, or not a `service` principal (issuance only). |
 | `400` | `invalid_ttl` (`path: "/ttl_seconds"`) | `ttl_seconds < 1` or `ttl_seconds > 300` (issuance only). |

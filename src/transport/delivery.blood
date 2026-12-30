@@ -10,7 +10,22 @@ priv fn delivery_route(route: u32) -> bool {
         route == DELIVERY_ENTRY || route == DELIVERY_LIST || route == DELIVERY_RESOLVE || route == DELIVERY_SEARCH
 }
 
+priv fn locale_field(mut selection: sanguine.entries.LocaleSelection, key: str, value: str) -> bool fails { Fault } {
+    if key == "locale" {
+        if value.is_empty() { fail .BadRequest }
+        selection.requested = value.clone()
+        return true
+    }
+    if key == "fallback" {
+        if value != "true" && value != "false" { fail .BadRequest }
+        selection.fallback = value == "true"
+        return true
+    }
+    false
+}
+
 priv fn search_request(raw: [u8]) -> sanguine.entries.SearchQuery fails { Fault } {
+    let selection = sanguine.entries.LocaleSelection {}
     let q: Option<str> = .None
     let type_key = ""
     let limit = sanguine.entries.SEARCH_DEFAULT_LIMIT
@@ -19,6 +34,7 @@ priv fn search_request(raw: [u8]) -> sanguine.entries.SearchQuery fails { Fault 
     for pair in parse_query_str(raw)? {
         let (key, value) = pair
         if value.is_empty() || !seen.insert(key.clone()) { fail .BadRequest }
+        if locale_field(mut selection, key, value)? { continue }
         match key {
             "q" => {
                 if !sanguine.entries.valid_search_query(value) { fail .BadRequest }
@@ -42,7 +58,7 @@ priv fn search_request(raw: [u8]) -> sanguine.entries.SearchQuery fails { Fault 
     }
     let .Some(q_str) = q else { fail .BadRequest }
     sanguine.entries.SearchQuery {
-        filters: sanguine.entries.SearchFilters { q: q_str, type_key },
+        filters: sanguine.entries.SearchFilters { q: q_str, type_key, selection },
         limit,
         cursor,
     }
@@ -55,6 +71,7 @@ priv fn published_request(route: u32, raw: [u8]) -> (sanguine.entries.PublishedQ
     for pair in parse_query_str(raw)? {
         let (key, value) = pair
         if value.is_empty() || !seen.insert(key.clone()) { fail .BadRequest }
+        if locale_field(mut query.filters.selection, key, value)? { continue }
         if key == "expand" {
             for c in value.chars() {
                 if c < 48 || c > 57 { fail .BadRequest }
@@ -115,29 +132,36 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
     let actor = authorize(path, req, failures)?
     let db = sanguine.storage.Connection.open(path, .ReadOnly) catch { _ => fail .Internal }
     defer sanguine.storage.Connection.close(move db)
-    let (body, version) = try {
+    let (body, version, partition) = try {
         db.snapshot { mut tx =>
             if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+            let partition = ""
             let json = if req.route_id == DELIVERY_SEARCH {
                 let query = search_request(req.query())?
+                query.filters.selection = sanguine.entries.select_locale(mut tx, actor.space_id,
+                    query.filters.selection.requested, query.filters.selection.fallback)?
+                partition = std.json.encode(query.filters.selection)
                 sanguine.entries.search_published(mut tx, registry, actor.space_id, query, cursor_key)?
             } else {
                 let (query, canonical) = published_request(req.route_id, req.query())?
+                query.filters.selection = sanguine.entries.select_locale(mut tx, actor.space_id,
+                    query.filters.selection.requested, query.filters.selection.fallback)?
+                partition = std.json.encode(query.filters.selection)
                 match req.route_id {
                     DELIVERY_LIST => {
                         sanguine.entries.browse_published(mut tx, registry, actor.space_id, query, cursor_key)?
                     },
                     DELIVERY_RESOLVE => {
-                        sanguine.entries.resolve_published(mut tx, registry, actor.space_id, canonical, query.expand)?
+                        sanguine.entries.resolve_published(mut tx, registry, actor.space_id, canonical, query.expand, query.filters.selection)?
                     },
                     _ => {
                         let .Some(id) = req.param(0) else { fail Fault.NotFound }
                         let key = sanguine.entries.Key { space_id: actor.space_id.clone(), id: id.clone() }
-                        sanguine.entries.published_json(mut tx, registry, key, query.expand)?
+                        sanguine.entries.published_json(mut tx, registry, key, query.expand, query.filters.selection)?
                     },
                 }
             }
-            (json, sanguine.policy.policy_version(mut tx, actor.space_id)?)
+            (json, sanguine.policy.policy_version(mut tx, actor.space_id)?, partition)
         }?
     } catch {
         sanguine.entries.DeliveryLimit.Targets => return problem_detail(413, "expansion_limit", "/expand"),
@@ -148,7 +172,7 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
         _ => fail .Internal,
     }
     // Compare only after authentication, projection and all visibility checks.
-    let digest = sanguine.identity.sha256_hex("${actor.space_id.len()}:${actor.space_id}:$version:$body") catch { _ => fail .Internal }
+    let digest = sanguine.identity.sha256_hex("${actor.space_id.len()}:${actor.space_id}:$version:$partition:$body") catch { _ => fail .Internal }
     let tag = "\"$digest\""
     let response = if if_none_match_matches(req.header("If-None-Match") ?? "", tag) {
         http.Response { status: 304, content_type: "", headers: "", body: .Empty }

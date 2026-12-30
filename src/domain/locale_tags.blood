@@ -1,0 +1,79 @@
+namespace sanguine.entries
+
+priv fn letters(s: str) -> bool {
+    for c in s.chars() { if c < 97 || c > 122 { return false } }
+    true
+}
+
+priv fn digits(s: str) -> bool {
+    for c in s.chars() { if c < 48 || c > 57 { return false } }
+    true
+}
+
+/// BCP 47 syntax and conventional casing. No registry lookup or alias rewriting.
+pub fn locale_tag(raw: str) -> str fails { Error } {
+    if raw.is_empty() || raw.len() > 255 { fail .InvalidQuery }
+    let lower = std.text.ascii_lower_str(raw)
+    for tag in ["en-GB-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon",
+        "i-lux", "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu",
+        "sgn-BE-FR", "sgn-BE-NL", "sgn-CH-DE"] {
+        if lower == std.text.ascii_lower_str(tag) { return tag.clone() }
+    }
+    let parts = lower.split("-")
+    for p in parts {
+        if p.is_empty() || p.len() > 8 { fail .InvalidQuery }
+        for c in p.chars() {
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57) { fail .InvalidQuery }
+        }
+    }
+    let n = parts.len()
+    if parts[0] == "x" && n > 1 { return lower }
+    if parts[0].len() < 2 || !letters(parts[0]) { fail .InvalidQuery }
+    let out: Vec<str> = [parts[0].clone()]
+    let i: u64 = 1
+    if parts[0].len() <= 3 {
+        while i < n && i <= 3 && parts[i].len() == 3 && letters(parts[i]) {
+            out.push(parts[i].clone())
+            i += 1
+        }
+    }
+    if i < n && parts[i].len() == 4 && letters(parts[i]) {
+        let script = std.text.ascii_upper_str(parts[i][0..1].clone())
+        script.push(parts[i][1..4].clone())
+        out.push(script)
+        i += 1
+    }
+    if i < n && ((parts[i].len() == 2 && letters(parts[i])) || (parts[i].len() == 3 && digits(parts[i]))) {
+        out.push(std.text.ascii_upper_str(parts[i]))
+        i += 1
+    }
+    let seen: Set<str> = Set.new()
+    while i < n && (parts[i].len() >= 5 || (parts[i].len() == 4 && digits(parts[i][0..1].clone()))) {
+        if !seen.insert(parts[i].clone()) { fail .InvalidQuery }
+        out.push(parts[i].clone())
+        i += 1
+    }
+    while i < n {
+        let key = parts[i]
+        if key.len() != 1 || !seen.insert(key.clone()) || i + 1 == n { fail .InvalidQuery }
+        out.push(key.clone())
+        i += 1
+        if key != "x" && parts[i].len() == 1 { fail .InvalidQuery }
+        while i < n && (key == "x" || parts[i].len() > 1) {
+            out.push(parts[i].clone())
+            i += 1
+        }
+    }
+    std.text.join(out, "-")
+}
+
+test "locale tags normalize language script region variants extensions and private use" {
+    assert locale_tag("ZH-hant-tw")? == "zh-Hant-TW"
+    assert locale_tag("es-419")? == "es-419"
+    assert locale_tag("de-CH-1901-u-CO-phonebk-x-TEST")? == "de-CH-1901-u-co-phonebk-x-test"
+    assert locale_tag("x-DEMO")? == "x-demo"
+    for bad in ["", "en_US", "a", "en--GB", "en-u", "en-Latn-US-GB", "en-x", "en-abcde-ABCDE",
+        "en-a-aa-a-bb", "en-", "-fr", "en-😅", "12"] {
+        assert (try locale_tag(bad)) is .Err(.InvalidQuery)
+    }
+}

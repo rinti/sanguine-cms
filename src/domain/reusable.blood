@@ -65,6 +65,8 @@ pub struct ResolveOptions {
 /// `version`, `archived_at`, or `restricted` are intentionally omitted).
 @derive(Eq, Show, std.Json)
 pub struct ResolvedEntry {
+    pub requested_locale: str = "",
+    pub available_locales: Vec<str> = [],
     pub space_id: str,
     pub entry_id: str,
     pub revision_id: str,

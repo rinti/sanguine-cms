@@ -297,7 +297,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 70);
+  assert.equal(toolsList.result.tools.length, 74);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -334,6 +334,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
       "sanguine://health",
       "sanguine://me",
       "sanguine://spaces",
+      "sanguine://locales",
       "sanguine://folders",
       "sanguine://entries",
       "sanguine://schemas",
@@ -592,7 +593,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 15);
+  assert.equal(templates.result.resourceTemplates.length, 16);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1328,7 +1329,7 @@ test("delivery tool and resource use only the service token and return the publi
     id: e.id, expected_version: e.version, revision_id: e.draft_revision_id,
   });
   const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
-  assert.ok(templates.some((r) => r.uriTemplate === `${uri("{id}")}{?expand}`));
+  assert.ok(templates.some((r) => r.uriTemplate === `${uri("{id}")}{?expand,locale,fallback}`));
   await missing("absent");
   const atlas = await publish(await call("create_entry", {
     type_key: "article", title: "Atlas", slug: "atlas",
@@ -1524,9 +1525,9 @@ test("delivery expansion deduplicates targets, stops cycles, redacts hidden IDs 
 
   const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
   for (const tmpl of [
-    "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}",
-    "sanguine://delivery/resolve{?path,expand}",
-    "sanguine://delivery/entries/{id}{?expand}",
+    "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor,locale,fallback}",
+    "sanguine://delivery/resolve{?path,expand,locale,fallback}",
+    "sanguine://delivery/entries/{id}{?expand,locale,fallback}",
   ]) {
     assert.ok(templates.some((r) => r.uriTemplate === tmpl), tmpl);
   }
@@ -1635,7 +1636,7 @@ test("delivery search ranks deterministically, treats metacharacters literally, 
   });
 
   const templates = (await client.request("resources/templates/list")).result.resourceTemplates;
-  assert.ok(templates.some((r) => r.uriTemplate === "sanguine://delivery/search{?q,type,limit,cursor}"));
+  assert.ok(templates.some((r) => r.uriTemplate === "sanguine://delivery/search{?q,type,limit,cursor,locale,fallback}"));
 
   const primary = await call("create_entry", {
     type_key: "article", title: "Café Compass", slug: "cafe-compass",
@@ -1928,7 +1929,8 @@ test("stdio MCP server issues and idempotently revokes short-lived preview grant
   previewMcp.secrets.push(hubGrant.secret);
 
   // Exchange story grant: returns exact pinned revision with non-public fields stripped.
-  const exchanged = await call(previewMcp, "exchange_preview_grant", { secret: exGrant.secret });
+  const exchanged = await call(previewMcp, "exchange_preview_grant", { secret: exGrant.secret, locale: "en", fallback: false });
+  assert.equal(exchanged.resolved_locale, "en");
   assert.equal(exchanged.id, story.id);
   assert.equal(exchanged.revision_id, story.draft_revision_id);
   assert.equal(exchanged.title, "Pinned Preview v1");
@@ -2072,4 +2074,42 @@ test("media usage and conditional binary delivery follow publication and release
   assert.equal((await call("get_published_asset", { id: b.id })).content_base64, png);
   await withdraw(shared);
   await call("get_published_asset", { id: b.id }, 404);
+});
+
+test("locale tools and resources select published siblings and isolate search", async (t) => {
+  const srv = await setupServer(t);
+  const service = srv.manage("provision", "--kind", "service", "--name", "Localized");
+  const client = new StdioMcpClient({
+    ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: srv.issue(srv.owner).token,
+    SANGUINE_DELIVERY_TOKEN: srv.issue(service, "delivery").token,
+  }, srv.secrets);
+  t.after(() => client.close());
+  await client.initialize();
+  const call = async (name, args = {}) => {
+    const result = await client.callTool(`sanguine_${name}`, args);
+    assert.equal(result.isError, false, JSON.stringify(result.payload.error));
+    return result.payload;
+  };
+  const read = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
+  const config = await call("get_locales");
+  assert.deepEqual(await read("sanguine://locales"), config);
+  await call("update_locales", { expected_version: config.version, locales: [...config.locales,
+    { locale_code: "fr", label: "French", is_default: false, enabled: true, fallback_locale_code: "en" }] });
+  const draft = await call("create_entry", { type_key: "index", title: "Guide", slug: "guide", content: {} });
+  const publish = (e) => call("publish_entry", { id: e.id, expected_version: e.version, revision_id: e.draft_revision_id });
+  const { id, version } = await publish(draft);
+  const fr = await call("create_translation", { id, expected_version: version, locale_code: "fr" });
+  const group = await call("list_translations", { id });
+  assert.deepEqual(await read(`sanguine://entries/${id}/translations`), group);
+  assert.equal(group.items[0].source_revision_id, draft.draft_revision_id);
+  const fallback = await call("get_published_entry", { id, locale: "fr", fallback: true });
+  assert.deepEqual(fallback.available_locales, ["en"]);
+  assert.equal(fallback.resolved_locale, "en");
+  assert.deepEqual((await call("search_published_entries", { q: "guide", locale: "fr" })).items, []);
+  await publish(fr);
+  const resolved = await call("resolve_published_entry", { path: "/guide", locale: "fr" });
+  assert.equal(resolved.id, fr.id);
+  assert.deepEqual((await call("list_published_entries", { locale: "fr", fallback: true })).items, [resolved]);
+  assert.deepEqual(await read(`sanguine://delivery/entries/${id}?locale=fr`), resolved);
+  assert.equal((await read("sanguine://delivery/search?q=guide&locale=fr")).items[0].id, fr.id);
 });

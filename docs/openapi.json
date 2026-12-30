@@ -3,6 +3,229 @@
   "info": {"title": "Sanguine HTTP API", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8080"}],
   "paths": {
+    "/v1/manage/locales": {
+      "get": {
+        "operationId": "getLocales",
+        "summary": "Read locale configuration as Space administrator",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read locale configuration as Space administrator",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocaleDirectory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateLocales",
+        "summary": "Replace the locale list as Space administrator with an expected version and one enabled default",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LocaleUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replace the locale list as Space administrator with an expected version and one enabled default",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocaleDirectory"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/translations": {
+      "get": {
+        "operationId": "listTranslations",
+        "summary": "List readable active siblings with source provenance and staleness",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List readable active siblings with source provenance and staleness",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranslationGroup"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createTranslation",
+        "summary": "Copy a readable draft under the same parent with create permission and an expected source version. Duplicate locales return 409.",
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslationCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Copy a readable draft under the same parent with create permission and an expected source version. Duplicate locales return 409.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranslationDraft"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "422": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/v1/delivery/assets/{id}": {
       "parameters": [
         {
@@ -145,6 +368,8 @@
     },
     "/v1/delivery/entries": {
       "parameters": [
+        {"in": "query", "name": "locale", "description": "Enabled locale. Defaults to the Space default.", "schema": {"type": "string", "minLength": 1, "maxLength": 255, "description": "BCP 47 language tag"}},
+        {"in": "query", "name": "fallback", "description": "Follow the configured chain to a visible publication.", "schema": {"type": "boolean", "default": false}},
         {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
         {"in": "query", "name": "parent_id", "description": "Direct children only", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
@@ -187,6 +412,8 @@
     },
     "/v1/delivery/resolve": {
       "parameters": [
+        {"in": "query", "name": "locale", "description": "Enabled locale. Defaults to the Space default.", "schema": {"type": "string", "minLength": 1, "maxLength": 255, "description": "BCP 47 language tag"}},
+        {"in": "query", "name": "fallback", "description": "Follow the configured chain to a visible publication.", "schema": {"type": "boolean", "default": false}},
         {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "query", "name": "path", "required": true, "example": "guide//", "description": "Decoded and normalized paths each allow 1 to 2048 UTF-8 bytes. Add a leading slash, collapse repeated slashes and remove trailing slashes except at root. For example, guide// resolves to /guide. Reject dot segments, controls, surrounding segment whitespace, backslash, percent, question mark and hash.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}},
         {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}}
@@ -194,13 +421,13 @@
       "get": {
         "operationId": "resolvePublishedEntry",
         "summary": "Read the visible published reservation for a canonical path",
-        "description": "Use the delivery Space root locale without fallback. Apply detail visibility, reference redaction and optional expand (0 to 3, up to 50 targets and 1,048,576 bytes) in the same snapshot. No body. Invalid, repeated or unknown query parameters return 400.",
+        "description": "Use reservations in the requested locale and optionally its configured fallback chain. Apply detail visibility, reference redaction and optional expand (0 to 3, up to 50 targets and 1,048,576 bytes) in the same snapshot. No body. Invalid, repeated or unknown query parameters return 400.",
         "security": [{"deliveryBearer": []}],
         "responses": {
           "200": {
             "description": "Published JSON with public fields only and optional included map when expand > 0",
             "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}},
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryResponse"}, "example": {"id": "article", "space_id": "site", "type": "index", "schema_version": 1, "slug": "guide", "path": "/guide", "title": "Field guide", "published_at_ms": 1000, "revision_id": "first", "content": {}}}}
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryResponse"}, "example": {"id": "article", "space_id": "site", "type": "index", "schema_version": 1, "slug": "guide", "path": "/guide", "title": "Field guide", "published_at_ms": 1000, "revision_id": "first", "requested_locale": "en", "resolved_locale": "en", "available_locales": ["en"], "content": {}}}}
           },
           "304": {"$ref": "#/components/responses/DeliveryNotModified"},
           "400": {"$ref": "#/components/responses/Error"},
@@ -231,6 +458,8 @@
     },
     "/v1/delivery/search": {
       "parameters": [
+        {"in": "query", "name": "locale", "description": "Enabled locale. Defaults to the Space default.", "schema": {"type": "string", "minLength": 1, "maxLength": 255, "description": "BCP 47 language tag"}},
+        {"in": "query", "name": "fallback", "description": "Follow the configured chain to a visible publication.", "schema": {"type": "boolean", "default": false}},
         {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "query", "name": "q", "required": true, "example": "field guide", "description": "Required bounded plain-text query (1 to 256 UTF-8 bytes, non-whitespace, no control characters). All punctuation, quotes, boolean operators, and SQLite FTS metacharacters (*, NEAR, OR, NOT, ^, :, -, \") are treated strictly as literal search text.", "schema": {"type": "string", "minLength": 1, "maxLength": 256}},
         {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
@@ -272,6 +501,8 @@
     },
     "/v1/delivery/entries/{id}": {
       "parameters": [
+        {"in": "query", "name": "locale", "description": "Enabled locale. Defaults to the Space default.", "schema": {"type": "string", "minLength": 1, "maxLength": 255, "description": "BCP 47 language tag"}},
+        {"in": "query", "name": "fallback", "description": "Follow the configured chain to a visible publication.", "schema": {"type": "boolean", "default": false}},
         {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
         {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}}
@@ -279,7 +510,7 @@
       "get": {
         "operationId": "getPublishedEntry",
         "summary": "Read the current public revision in the delivery service's Space",
-        "description": "Accepts no body and only the optional expand query parameter (0 to 3, default 0). Checks the published pointer, ancestor visibility, field policy, reference redaction and optional expansion (up to 50 targets and 1,048,576 bytes) in one snapshot. Management credentials cannot access this operation.",
+        "description": "Accepts no body and supports locale, fallback and optional expand (0 to 3, default 0). Checks the published pointer, ancestor visibility, field policy, reference redaction and optional expansion (up to 50 targets and 1,048,576 bytes) in one snapshot. Management credentials cannot access this operation.",
         "security": [{"deliveryBearer": []}],
         "responses": {
           "200": {
@@ -1834,8 +2065,9 @@
     "/v1/preview/exchange": {
       "post": {
         "operationId": "exchangePreviewGrant",
+        "parameters": [{"in": "query", "name": "locale", "description": "Enabled locale. Defaults to the Space default.", "schema": {"type": "string", "minLength": 1, "maxLength": 255, "description": "BCP 47 language tag"}}, {"in": "query", "name": "fallback", "description": "Follow the configured chain to a visible publication.", "schema": {"type": "boolean", "default": false}}],
         "summary": "Atomically exchange a single-use preview grant for the pinned revision or bound unsaved candidate snapshot",
-        "description": "Requires a service bearer credential with preview scope bound to the grant's Space and configured audience principal. Accepts secret and optional expand (0..3) strictly in the JSON body; any query parameter (including secret) is rejected with 400. Verifies the SHA-256 digest in constant time, checks unconsumed/unrevoked/unexpired state, active issuing principal with current preview and view_draft permissions (plus edit_own/edit_any when exchanging a bound unsaved candidate snapshot), and target revision binding inside one atomic SQLite write transaction, marks consumed_at_ms, atomically deletes any bound preview_snapshots row, purges expired snapshots in the Space, and records a secret-free preview.exchange audit event. Returns the bound unsaved snapshot (with published_at_ms: null) or pinned saved revision using the shared delivery JSON shape with field visibility policies applied and public-only reference expansion. Returns identical 404 not_found responses for unknown, expired, revoked, consumed, wrong-audience, cross-Space, or issuer-revoked grants. Always returns Cache-Control: private, no-store.",
+        "description": "Requires a service bearer credential with preview scope bound to the grant's Space and configured audience principal. Accepts secret and optional expand (0..3) strictly in the JSON body; only locale and fallback are allowed in the query. A different locale can select only a visible publication. Verifies the SHA-256 digest in constant time, checks unconsumed/unrevoked/unexpired state, active issuing principal with current preview and view_draft permissions (plus edit_own/edit_any when exchanging a bound unsaved candidate snapshot), and target revision binding inside one atomic SQLite write transaction, marks consumed_at_ms, atomically deletes any bound preview_snapshots row, purges expired snapshots in the Space, and records a secret-free preview.exchange audit event. Returns the bound unsaved snapshot (with published_at_ms: null) or pinned saved revision using the shared delivery JSON shape with field visibility policies applied and public-only reference expansion. Returns identical 404 not_found responses for unknown, expired, revoked, consumed, wrong-audience, cross-Space, or issuer-revoked grants. Always returns Cache-Control: private, no-store.",
         "security": [{"bearer": []}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExchangePreviewGrant"}}}},
         "responses": {
@@ -2209,6 +2441,313 @@
       }
     },
     "schemas": {
+      "SpaceLocale": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "locale_code",
+          "label",
+          "is_default",
+          "enabled"
+        ],
+        "properties": {
+          "locale_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "BCP 47 language tag"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "is_default": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fallback_locale_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "BCP 47 language tag"
+          }
+        }
+      },
+      "LocaleDirectory": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "locales"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "locales": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpaceLocale"
+            },
+            "minItems": 1
+          }
+        }
+      },
+      "LocaleUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expected_version",
+          "locales"
+        ],
+        "properties": {
+          "expected_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "locales": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpaceLocale"
+            },
+            "minItems": 1
+          }
+        }
+      },
+      "TranslationCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "locale_code",
+          "expected_version"
+        ],
+        "properties": {
+          "locale_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "BCP 47 language tag"
+          },
+          "expected_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "slug": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "TranslationGroup": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "translation_group_id",
+          "items"
+        ],
+        "properties": {
+          "translation_group_id": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TranslationSibling"
+            }
+          }
+        }
+      },
+      "TranslationSibling": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "locale_code",
+          "title",
+          "draft_revision_id",
+          "published_revision_id",
+          "source_entry_id",
+          "source_revision_id",
+          "is_stale_source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "locale_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "BCP 47 language tag"
+          },
+          "title": {
+            "type": "string"
+          },
+          "draft_revision_id": {
+            "type": "string"
+          },
+          "published_revision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_entry_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_revision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "is_stale_source": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TranslationDraft": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "space_id",
+          "parent_id",
+          "position",
+          "slug",
+          "title",
+          "locale",
+          "type_key",
+          "schema_version",
+          "version",
+          "draft_revision_id",
+          "published_revision_id",
+          "published_path",
+          "archived_at",
+          "restricted",
+          "author_id",
+          "created_ms",
+          "breadcrumbs",
+          "content",
+          "translation_group_id",
+          "locale_code",
+          "source_entry_id",
+          "source_revision_id",
+          "is_stale_source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "space_id": {
+            "type": "string"
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "locale": {
+            "type": "string"
+          },
+          "type_key": {
+            "type": "string"
+          },
+          "schema_version": {
+            "type": "integer",
+            "minimum": 1,
+            "format": "int64"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "format": "int64"
+          },
+          "draft_revision_id": {
+            "type": "string"
+          },
+          "published_revision_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "published_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "archived_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "restricted": {
+            "type": "boolean"
+          },
+          "author_id": {
+            "type": "string"
+          },
+          "created_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "breadcrumbs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Breadcrumb"
+            }
+          },
+          "content": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "translation_group_id": {
+            "type": "string"
+          },
+          "locale_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "BCP 47 language tag"
+          },
+          "source_entry_id": {
+            "type": "string"
+          },
+          "source_revision_id": {
+            "type": "string"
+          },
+          "is_stale_source": {
+            "const": false
+          }
+        }
+      },
       "PublicIncludedMap": {
         "type": "object",
         "description": "Deduplicated map of visible expanded target Entries keyed by Entry ID. Included when expand > 0; omits roots already in the primary payload.",
@@ -2228,8 +2767,11 @@
       "PublicEntryResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
+        "required": ["requested_locale", "resolved_locale", "available_locales", "id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
         "properties": {
+          "requested_locale": {"type": "string"},
+          "resolved_locale": {"type": "string"},
+          "available_locales": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
           "id": {"type": "string"},
           "space_id": {"type": "string"},
           "type": {"type": "string", "description": "Registered content type key"},
@@ -2246,8 +2788,11 @@
       "PublicEntry": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
+        "required": ["requested_locale", "resolved_locale", "available_locales", "id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
         "properties": {
+          "requested_locale": {"type": "string"},
+          "resolved_locale": {"type": "string"},
+          "available_locales": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
           "id": {"type": "string"},
           "space_id": {"type": "string"},
           "type": {"type": "string", "description": "Registered content type key"},
@@ -2272,8 +2817,11 @@
       "PublicSearchHit": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "relevance", "snippet", "highlights"],
+        "required": ["requested_locale", "resolved_locale", "available_locales", "id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "relevance", "snippet", "highlights"],
         "properties": {
+          "requested_locale": {"type": "string"},
+          "resolved_locale": {"type": "string"},
+          "available_locales": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
           "id": {"type": "string"},
           "space_id": {"type": "string"},
           "type": {"type": "string", "description": "Registered content type key"},
@@ -2922,7 +3470,7 @@
           "content": {"type": "object", "additionalProperties": true},
           "position": {"type": "integer", "minimum": 0, "format": "int64"},
           "schema_version": {"type": "integer", "minimum": 1, "format": "int64"},
-          "locale": {"type": "string", "minLength": 1, "maxLength": 64}
+          "locale": {"type": "string", "minLength": 1, "maxLength": 255, "description": "BCP 47 language tag"}
         }
       },
       "EntryDraftSave": {
@@ -3302,8 +3850,11 @@
       "PreviewEntryResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
+        "required": ["requested_locale", "resolved_locale", "available_locales", "id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
         "properties": {
+          "requested_locale": {"type": "string"},
+          "resolved_locale": {"type": "string"},
+          "available_locales": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
           "id": {"type": "string"},
           "space_id": {"type": "string"},
           "type": {"type": "string", "description": "Registered content type key"},

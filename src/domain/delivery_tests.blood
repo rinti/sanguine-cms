@@ -28,7 +28,7 @@ test "delivery writes only public data from the published revision and its pin t
         })?
         let body = db.snapshot { mut tx => published_json(mut tx, reg, key)? }?
         let content = r#"{"title":"Public","body":[{"id":"h","kind":"heading","value":{"level":2,"text":"Welcome"}},{"id":"tip","kind":"callout","value":{"tone":"info","text":"Hello"}}]}"#
-        assert body == "{\"id\":\"${item.id}\",\"space_id\":\"$space\",\"type\":\"page\",\"schema_version\":1,\"slug\":\"first\",\"path\":\"/first\",\"title\":\"First\",\"published_at_ms\":123,\"revision_id\":\"${item.draft_revision_id}\",\"content\":$content}"
+        assert body == "{\"id\":\"${item.id}\",\"space_id\":\"$space\",\"type\":\"page\",\"schema_version\":1,\"slug\":\"first\",\"path\":\"/first\",\"title\":\"First\",\"published_at_ms\":123,\"revision_id\":\"${item.draft_revision_id}\",\"requested_locale\":\"en\",\"resolved_locale\":\"en\",\"available_locales\":[\"en\"],\"content\":$content}"
         for missing in [Key { space_id: "other", id: item.id.clone() }, Key { space_id: space.clone(), id: "absent" }] {
             assert delivery_missing(mut db, reg, missing)?
         }
@@ -184,12 +184,12 @@ test "delivery batches fifty reusable targets across a page and enforces a share
             let key = Key { space_id: space.clone(), id: item.id.clone() }
             let start = db.query_count()
             let detail = published_json(mut db, reg, key, 0)?
-            assert db.query_count() - start == 2
+            assert db.query_count() - start == 4
             assert !detail.contains("\"included\"")
             let before = db.query_count()
             let page = db.snapshot { mut tx => browse_published(mut tx, reg, space, query, secret)? }?
-            // One page scan, one root batch, one shared target batch.
-            assert db.query_count() - before == 3
+            // Config, page scan, two projection batches and two group lookups.
+            assert db.query_count() - before == 6
             for j in 0..50 {
                 let id = ids[j]
                 assert page.split("\"$id\":{").len() == 2

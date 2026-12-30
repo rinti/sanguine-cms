@@ -363,6 +363,9 @@ priv fn entries_request(
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError, sanguine.entries.Error, sanguine.entries.PreviewError, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
     match req.route_id {
+        LOCALES_GET | LOCALES_PUT | TRANSLATIONS_LIST | TRANSLATIONS_CREATE => {
+            locale_request(mut db, registry, actor, req, request_id)?.with_header("Cache-Control", "private, no-store")
+        },
         AUDIT_LIST => {
             let query = parse_audit_query(req.query()) catch { fault => fail EntryHttpError.Fault(fault, "") }
             let page = sanguine.entries.audit_history(mut db, actor, query.filters, query.limit, query.cursor)?
@@ -483,7 +486,8 @@ priv fn entries_api(
 ) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
-    let readonly = req.route_id == PREVIEW_DESTINATIONS || req.route_id == AUDIT_LIST || req.route_id == DISCUSSION_LIST ||
+    let readonly = req.route_id == LOCALES_GET || req.route_id == TRANSLATIONS_LIST ||
+        req.route_id == PREVIEW_DESTINATIONS || req.route_id == AUDIT_LIST || req.route_id == DISCUSSION_LIST ||
         req.route_id == SCHEDULE_LIST || req.route_id == REVIEW_STATUS ||
         req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
         req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
@@ -522,6 +526,7 @@ priv fn entries_api(
         sanguine.entries.Error.LeaseHeld => fail .Custom { status: 409, code: "lease_held", path: "" },
         sanguine.entries.Error.StaleLease => fail .Custom { status: 409, code: "stale_lease", path: "" },
         sanguine.entries.Error.Conflict => fail .Custom { status: 409, code: "version_conflict", path: "" },
+        sanguine.entries.Error.DuplicateTranslation => fail .Custom { status: 409, code: "duplicate_translation", path: "/locale_code" },
         sanguine.entries.Error.DuplicateSlug => fail .Custom { status: 409, code: "duplicate_slug", path: "" },
         sanguine.entries.Error.Root => fail .Custom { status: 409, code: "cannot_modify_root", path: "" },
         sanguine.entries.Error.Cycle => fail .Custom { status: 409, code: "tree_cycle", path: "" },

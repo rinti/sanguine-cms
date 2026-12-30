@@ -67,6 +67,12 @@ pub struct EntryDetail {
 pub fn EntryDetail.to_json(detail: EntryDetail) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
+    write_entry_fields(detail, mut w)?
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_entry_fields(detail: EntryDetail, mut w: std.json.Writer) fails { std.json.Bad } {
     w.field_str("id", detail.id)
     w.field_str("space_id", detail.space_id)
     match detail.parent_id {
@@ -98,8 +104,6 @@ pub fn EntryDetail.to_json(detail: EntryDetail) -> str fails { std.json.Bad } {
     w.field_i64("created_ms", detail.created_ms)
     w.field("breadcrumbs", detail.breadcrumbs)
     w.field_raw("content", detail.content)?
-    w.end_object()
-    w.finish()
 }
 
 /// Parameters for creating a new child Entry via the authenticated management API.
@@ -144,10 +148,6 @@ pub struct MoveEntryInput {
 
 priv fn valid_entry_title(title: str) -> bool {
     valid_label(title) && title.len() <= 256
-}
-
-priv fn valid_entry_locale(locale: str) -> bool {
-    valid_label(locale) && locale.len() <= 64
 }
 
 priv fn unknown_schema_error() -> sanguine.schema.ValidationError {
@@ -356,13 +356,9 @@ pub fn create_entry_managed(
         if parent_entry.archived_at.is_some() { fail Error.Archived }
         if !valid_entry_title(input.title) { fail Error.InvalidDraft }
         if input.slug.len() > 128 { fail Error.InvalidDraft }
-        let locale = match input.locale {
-            .Some(loc) => {
-                if !valid_entry_locale(loc) { fail Error.InvalidDraft }
-                loc.clone()
-            },
-            .None => parent_entry.locale.clone(),
-        }
+        let requested = input.locale ?? parent_entry.locale.clone()
+        if requested.is_empty() { fail Error.InvalidQuery }
+        let locale = select_locale(mut tx, actor.space_id, requested, false)?.requested
         if !valid_label(input.type_key) { fail Error.InvalidDraft }
 
         let target_schema = match input.schema_version {

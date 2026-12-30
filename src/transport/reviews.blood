@@ -35,10 +35,18 @@ priv fn check_workflow_fields(mut obj: std.json.Cursor, allowed: Vec<str>) fails
         let .Some(field) = next else { break }
         let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
         let kind = field.value.kind() catch { _ => fail .Fault(.BadRequest, "") }
-        if !allowed.contains(key) || !seen.insert(key.clone()) || kind is .Null { fail .Fault(.BadRequest, "") }
+        if !allowed.contains(key) || !seen.insert(key.clone()) || (kind is .Null && key != "fallback_locale_code") { fail .Fault(.BadRequest, "") }
         if key == "scope" {
             let scope = field.value
             check_workflow_fields(mut scope, ["kind", "id"])?
+        }
+        if key == "locales" {
+            let locales = field.value
+            loop {
+                let item = locales.next_elem() catch { _ => fail .Fault(.BadRequest, "/locales") }
+                let .Some(locale) = item else { break }
+                check_workflow_fields(mut locale, ["locale_code", "label", "is_default", "enabled", "fallback_locale_code"])?
+            }
         }
         if key == "stages" {
             let stages = field.value

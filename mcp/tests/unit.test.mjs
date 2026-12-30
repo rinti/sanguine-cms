@@ -340,7 +340,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 70\/70/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 74\/74/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 
@@ -721,4 +721,15 @@ test("preview grant tools validate arguments strictly and redact request/respons
   assert.equal(exErr.result.isError, true);
   assert.ok(!exErr.result.content[0].text.includes(inlineSecret));
   assert.ok(!exErr.result.content[0].text.includes("preview-service-token-value"));
+});
+
+test("locale query flags are boolean and locale writes require strict guards", () => {
+  const valid = (operation, args) =>
+    validateToolArguments(args, TOOLS.find((tool) => tool.operationId === operation).inputSchema).ok;
+  assert.equal(valid("getPublishedEntry", { id: "x", locale: "fr", fallback: "false" }), false);
+  assert.equal(valid("exchangePreviewGrant", { secret: "example", locale: "fr", fallback: false }), true);
+  assert.equal(valid("createTranslation", { id: "x", locale_code: "fr" }), false);
+  const row = { locale_code: "en", enabled: true, is_default: true, label: "English", fallback_locale_code: null };
+  assert.equal(valid("updateLocales", { expected_version: 1, locales: [row] }), true);
+  assert.equal(valid("updateLocales", { expected_version: 1, locales: [{ ...row, fallback_locale_code: 3 }] }), false);
 });

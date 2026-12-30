@@ -1,0 +1,22 @@
+namespace sanguine.entries
+
+test "locale updates reject cycles and stale overwrites without changing the configured chain" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let (space, _, admin, editor, _) = setup_manage_space(mut db)?
+        let initial = manage_locales(mut db, admin)?
+        assert initial.version == 1
+        let config = initial.locales.clone()
+        config.push(SpaceLocale { locale_code: "FR-ca", label: "French", is_default: false,
+            enabled: true, fallback_locale_code: .Some("EN") })
+        assert try { let _ = replace_locales(mut db, editor, 1, config, "")?; false } catch { Error.Forbidden => true, _ => ? }
+        assert replace_locales(mut db, admin, 1, config, "")?.version == 2
+        assert try { let _ = replace_locales(mut db, admin, 1, config, "")?; false } catch { Error.Conflict => true, _ => ? }
+        config[0].fallback_locale_code = .Some("fr-ca")
+        assert try { let _ = replace_locales(mut db, admin, 2, config, "")?; false } catch { Error.InvalidQuery => true, _ => ? }
+        let selection = select_locale(mut db, space, "fr-CA", true)?
+        assert selection.chain.len() == 2 && selection.chain[0] == "fr-CA" && selection.chain[1] == "en"
+        assert manage_locales(mut db, admin)?.version == 2
+    }
+}

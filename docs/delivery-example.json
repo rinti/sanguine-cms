@@ -8,6 +8,9 @@
   "title": "Field guide",
   "published_at_ms": 1735689600000,
   "revision_id": "edition1",
+  "requested_locale": "en",
+  "resolved_locale": "en",
+  "available_locales": ["en"],
   "content": {
     "title": "Field guide",
     "sections": [

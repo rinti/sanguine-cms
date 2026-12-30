@@ -30,6 +30,7 @@ priv fn public_batch(mut db: sanguine.storage.Connection, registry: sanguine.sch
                r.id,r.slug,r.title,r.schema_version,r.content
         FROM chain c JOIN spaces s ON s.id=?1 AND s.root_id=c.id AND c.parent_id IS NULL
         JOIN entries e ON e.space_id=?1 AND e.id=c.target
+        JOIN space_locales l ON l.space_id=?1 AND l.locale_code=e.locale AND l.enabled=1
         JOIN revisions r ON r.space_id=?1 AND r.entry_id=e.id AND r.id=e.published_id AND r.type_key=e.type_key
         WHERE e.published_ms IS NOT NULL
         """, [.Text(space.clone()), .Text(std.json.encode(ids))]) { move row =>
@@ -128,5 +129,8 @@ priv fn expand_public(mut db: sanguine.storage.Connection, registry: sanguine.sc
     }
     // At most one extra metadata query per frontier, including the roots.
     if db.query_count() - start_queries > 3 * depth + 2 { fail .InvalidValue }
+    if !included.is_empty() {
+        included_locales(mut db, registry, space, roots[0].requested_locale, mut included)?
+    }
     included
 }

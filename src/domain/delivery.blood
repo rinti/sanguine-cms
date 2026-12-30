@@ -41,6 +41,7 @@ priv fn write_public_fields(entry: ResolvedEntry, mut w: std.json.Writer) fails 
         .None => w.field_null("published_at_ms"),
     }
     w.field_str("revision_id", entry.revision_id)
+    write_locales(entry, mut w)
     w.field_raw("content", entry.content)?
 }
 
@@ -68,10 +69,15 @@ priv fn finish_delivery(move w: std.json.Writer, depth: u64, included: Vec<Resol
 }
 
 pub fn published_json(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    key: Key, depth: u64 = 0) -> str needs { sanguine.storage.SQLite }
+    key: Key, depth: u64 = 0, selection: LocaleSelection = LocaleSelection {}) -> str needs { sanguine.storage.SQLite }
     fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
     db.snapshot { mut tx =>
-        let roots = public_root(mut tx, registry, key)?
+        let chosen = effective_selection(mut tx, key.space_id, selection)?
+        let batch = localized_batch(mut tx, registry, key.space_id, [key.id.clone()], chosen, .Detail)?
+        if batch.selected.len() == 0 { fail Error.Missing }
+        let id = batch.selected.keys_view()[0].clone()
+        let .Some(entry) = batch.selected.remove(id) else { fail Error.Missing }
+        let roots: Vec<ResolvedEntry> = [entry]
         let included = expand_public(mut tx, registry, key.space_id, mut roots, depth)?
         let w = std.json.Writer.new()
         w.begin_object()

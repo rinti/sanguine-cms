@@ -103,13 +103,14 @@ priv fn slug_failure(mut db: sanguine.storage.Connection, key: Key, parent: Opti
 priv fn insert_entry(mut db: sanguine.storage.Connection, key: Key, parent: Option<str>, pos: i64, locale: str, type_key: str, draft: Draft) -> Entry
     needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
     let id = new_id(mut db)?
+    let code = locale_tag(locale) catch { _ => fail Error.InvalidDraft }
     let parent_id: sanguine.storage.Value = match parent { .Some(p) => .Text(p.clone()), .None => .Null }
     let _ = db.execute("""
         INSERT INTO entries (space_id, id, parent_id, position, slug, title, locale, type_key, version, draft_id)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         """, [
         .Text(key.space_id.clone()), .Text(key.id.clone()), parent_id, .Integer(pos),
-        .Text(draft.slug.clone()), .Text(draft.title.clone()), .Text(locale.clone()), .Text(type_key.clone()), .Text(id.clone()),
+        .Text(draft.slug.clone()), .Text(draft.title.clone()), .Text(code.clone()), .Text(type_key.clone()), .Text(id.clone()),
     ]) catch {
         sanguine.storage.Error.Constraint => fail slug_failure(mut db, key, parent, locale, draft.slug)?,
         _ => ?,

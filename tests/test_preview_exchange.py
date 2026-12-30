@@ -20,7 +20,7 @@ from local_http import BINARY, local_server
 from test_entries_api import article_content
 
 
-class PreviewExchangeTest(unittest.TestCase):
+class PreviewExchangeCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -144,6 +144,8 @@ class PreviewExchangeTest(unittest.TestCase):
         self.assertEqual(reply.headers.get("Cache-Control"), "private, no-store")
         self.assertEqual(reply.headers.get("X-Content-Type-Options"), "nosniff")
 
+
+class PreviewExchangeTest(PreviewExchangeCase):
     def test_race_denials_pinned_revision_visibility_expansion_and_zero_leakage(self):
         # Create an article containing non-public fields (editorial_status, internal_notes, author.internal_email).
         v1_content = article_content("Pinned Story v1")

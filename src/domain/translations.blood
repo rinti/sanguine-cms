@@ -1,0 +1,123 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+pub struct Translation {
+    pub id: str,
+    pub locale_code: str,
+    pub title: str,
+    pub draft_revision_id: str,
+    pub published_revision_id: Option<str>,
+    pub source_entry_id: Option<str>,
+    pub source_revision_id: Option<str>,
+    pub is_stale_source: bool,
+}
+
+@derive(std.Json)
+pub struct TranslationGroup {
+    pub translation_group_id: str,
+    pub items: Vec<Translation>,
+}
+
+priv fn group_id(mut db: sanguine.storage.Connection, key: Key) -> str
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("SELECT translation_group_id FROM entry_translations WHERE space_id=? AND entry_id=?",
+        [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    if rows.is_empty() { fail .InvalidValue }
+    text(rows[0][0])?
+}
+
+priv fn can_view_translation(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, id: str) -> bool
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    sanguine.policy.effective(mut db, actor.space_id, actor.principal_id,
+        sanguine.policy.Scope { kind: "entry", id: id.clone() })?.actions.contains("view_draft")
+}
+
+pub fn translations(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity, id: str) -> TranslationGroup
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let entry = require_entry_permission(mut db, actor, id, "view_draft")?
+    let group = group_id(mut db, entry.key)?
+    let rows = db.query("""
+        SELECT e.id,t.locale_code,e.title,e.draft_id,e.published_id,t.source_entry_id,t.source_revision_id,s.draft_id
+        FROM entry_translations t JOIN entries e ON e.space_id=t.space_id AND e.id=t.entry_id
+        LEFT JOIN entries s ON s.space_id=t.space_id AND s.id=t.source_entry_id
+        WHERE t.space_id=? AND t.translation_group_id=? AND e.id<>? AND e.archived_at IS NULL
+        ORDER BY t.locale_code
+        """, [.Text(actor.space_id.clone()), .Text(group.clone()), .Text(id.clone())])?
+    let items: Vec<Translation> = []
+    for row in rows {
+        let sibling = text(row[0])?
+        if !can_view_translation(mut db, actor, sibling)? { continue }
+        let source = optional(row[5])?
+        let revision_id = optional(row[6])?
+        let stale = false
+        if source is .Some(origin) {
+            if can_view_translation(mut db, actor, origin)? {
+                stale = revision_id != optional(row[7])?
+            } else {
+                source = .None
+                revision_id = .None
+            }
+        }
+        items.push(Translation {
+            id: sibling, locale_code: text(row[1])?, title: text(row[2])?, draft_revision_id: text(row[3])?,
+            published_revision_id: optional(row[4])?, source_entry_id: source, source_revision_id: revision_id,
+            is_stale_source: stale,
+        })
+    }
+    TranslationGroup { translation_group_id: group, items }
+}
+
+@derive(std.Json)
+pub struct TranslateInput {
+    pub locale_code: str,
+    pub expected_version: i64,
+    pub slug: Option<str> = .None,
+}
+
+/// Copy only the readable draft, rechecking destination write and reference permissions.
+pub fn translate(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, id: str, input: TranslateInput, request_id: str) -> str
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let entry = require_entry_permission(mut tx, actor, id, "view_draft")?
+        let .Some(parent) = entry.parent_id else { fail Error.Root }
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != input.expected_version { fail Error.Conflict }
+        let _ = require_entry_permission(mut tx, actor, parent, "create")?
+        if input.locale_code.is_empty() { fail Error.InvalidQuery }
+        let locale = select_locale(mut tx, actor.space_id, input.locale_code, false)?.requested
+        let group = group_id(mut tx, entry.key)?
+        if !tx.query("""
+            SELECT 1 FROM entry_translations WHERE space_id=? AND translation_group_id=? AND locale_code=?
+            """, [.Text(actor.space_id.clone()), .Text(group.clone()), .Text(locale.clone())])?.is_empty() {
+            fail Error.DuplicateTranslation
+        }
+        let source = build_entry_detail(mut tx, registry, actor, entry)?
+        let created = create_entry_managed(mut tx, registry, actor, CreateEntryInput {
+            parent_id: entry.parent_id.clone(), type_key: entry.type_key.clone(),
+            schema_version: .Some(source.schema_version), locale: .Some(locale.clone()),
+            title: source.title.clone(), slug: input.slug.clone() ?? source.slug.clone(), content: source.content.clone(),
+        }, request_id)?
+        let _ = tx.execute("""
+            UPDATE entry_translations SET translation_group_id=?,source_entry_id=?,source_revision_id=?
+            WHERE space_id=? AND entry_id=?
+            """, [.Text(group.clone()), .Text(id.clone()), .Text(entry.draft_id.clone()),
+                .Text(actor.space_id.clone()), .Text(created.id.clone())])?
+        if entry.restricted {
+            let _ = tx.execute("UPDATE entries SET restricted=1 WHERE space_id=? AND id=?",
+                [.Text(actor.space_id.clone()), .Text(created.id.clone())])?
+            created.restricted = true
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_entry_fields(created, mut w) catch { _ => fail sanguine.storage.Error.InvalidValue }
+        w.field_str("translation_group_id", group)
+        w.field_str("locale_code", locale)
+        w.field_str("source_entry_id", id)
+        w.field_str("source_revision_id", entry.draft_id)
+        w.field_bool("is_stale_source", false)
+        w.end_object()
+        w.finish()
+    }?
+}

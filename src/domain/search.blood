@@ -10,6 +10,7 @@ priv const SEARCH_BATCH_SIZE: u64 = 51
 
 @derive(std.Json)
 pub struct SearchFilters {
+    pub selection: LocaleSelection = LocaleSelection {},
     pub q: str,
     pub type_key: str = "",
 }
@@ -269,8 +270,8 @@ priv fn index_search_document(mut tx: sanguine.storage.Connection, doc: SearchDo
         }
     }
     let _ = tx.execute("""
-        INSERT INTO public_search_docs(space_id, entry_id, revision_id, type_key, title_text, body_text, token_count)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO public_search_docs(space_id, entry_id, revision_id, type_key, title_text, body_text, token_count, locale_code)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT locale FROM entries WHERE space_id=?1 AND id=?2))
         """, [
         .Text(doc.space_id.clone()), .Text(doc.entry_id.clone()), .Text(doc.revision_id.clone()),
         .Text(doc.type_key.clone()), .Text(doc.title_text.clone()), .Text(doc.body_text.clone()),
@@ -663,6 +664,7 @@ priv fn write_search_hit(hit: SearchHit, mut w: std.json.Writer) {
         .None => w.field_null("published_at_ms"),
     }
     w.field_str("revision_id", hit.entry.revision_id)
+    write_locales(hit.entry, mut w)
     w.field_i64("relevance", hit.relevance)
     w.field_str("snippet", hit.snippet)
     w.field("highlights", hit.highlights)
@@ -682,6 +684,7 @@ pub fn search_published(mut db: sanguine.storage.Connection, registry: sanguine.
         fail .InvalidQuery
     }
     if query.limit < 1 || query.limit > SEARCH_MAX_LIMIT { fail .InvalidQuery }
+    let chosen = effective_selection(mut db, space, query.filters.selection)?
     let scan = SearchBoundary { score: std.i64.MAX, id: "" }
     if query.cursor is .Some(token) {
         scan = search_boundary(secret, space, query.filters, token)?
@@ -714,6 +717,7 @@ pub fn search_published(mut db: sanguine.storage.Connection, registry: sanguine.
             JOIN public_search_docs d ON d.space_id = t.space_id AND d.entry_id = t.entry_id
             JOIN entries e ON e.space_id = d.space_id AND e.id = d.entry_id
             WHERE (?3 = '' OR d.type_key = ?3)
+              AND d.locale_code IN (SELECT value FROM json_each(?7)) AND d.locale_code=e.locale
               AND e.published_id = d.revision_id
               AND e.archived_at IS NULL
               AND e.restricted = 0
@@ -730,6 +734,7 @@ pub fn search_published(mut db: sanguine.storage.Connection, registry: sanguine.
             .Integer(token_count),
             .Integer(scan.score),
             .Text(scan.id.clone()),
+            .Text(std.json.encode(chosen.chain)),
         ])?
         let candidates: Vec<SearchCandidate> = []
         let ids: Vec<str> = []
@@ -744,8 +749,7 @@ pub fn search_published(mut db: sanguine.storage.Connection, registry: sanguine.
                 body_text: text(row[4])?,
             })
         }
-        let visible: Set<str> = Set.new()
-        let batch = public_batch(mut db, registry, space, ids, mut visible, true)?
+        let batch = localized_batch(mut db, registry, space, ids, chosen)?.selected
         for cand in candidates {
             scan = SearchBoundary { score: cand.relevance, id: cand.entry_id.clone() }
             let .Some(entry) = batch.remove(cand.entry_id) else { continue }

@@ -4,6 +4,7 @@ Start with the [build and configuration instructions](../README.md). Run command
 
 - [Loopback JSON API](transport.md) covers health, request limits, errors and real HTTP tests. See the [OpenAPI contract](openapi.json).
 - [Editor and service credentials](identity.md) covers local provisioning, bearer authentication and revocation.
+- [Space locales and Entry translations](locales.md) covers locale configuration, independent translated drafts, source staleness, fallback, search and preview.
 - [Published Entry delivery](delivery.md) covers Space-bound service credentials, public JSON, visibility, [reference expansion](delivery.md#expand-references), [pagination](delivery.md#browse-published-entries), [path resolution](delivery.md#resolve-a-path), [full-text search](delivery.md#search-published-entries), [cache revalidation](delivery.md#revalidate-cached-responses), [signed webhooks](delivery.md#send-public-webhooks) and a disposable example.
 - [Short-lived preview grants and exchange](preview.md) covers `SANGUINE_PREVIEW_AUDIENCES`, `preview` service credentials, one-time grant issuance for saved revisions and unsaved candidate edits (`candidate`, 256 KiB cap, field-write validation), idempotent revocation, atomic server-to-server exchange (`POST /v1/preview/exchange`), restart-safe expiry cleanup (`jobs clean-previews`), `Cache-Control: private, no-store`, secret redaction, migrations 19–21 and a runnable external frontend POST handoff example.
 - [Editorial permissions](policy.md) covers the first administrator, inherited access, groups and delegation.

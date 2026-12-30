@@ -684,7 +684,7 @@ test "migration 21 binds temporary preview snapshots 1-to-1 to preview grants wi
                 """, [])?
         }?
         let upgraded = apply(mut db, migrations())?
-        assert upgraded.version == 23 && upgraded.latest == 23
+        assert upgraded.version == upgraded.latest && upgraded.latest >= 24
 
         // Valid 1-to-1 snapshot insert succeeds.
         assert db.execute("""
@@ -740,6 +740,36 @@ test "migration 21 binds temporary preview snapshots 1-to-1 to preview grants wi
         let _ = db.execute("DELETE FROM preview_grants WHERE space_id='s' AND id='g3'", [])?
         assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id='s' AND grant_id='g3'", [])?.is_empty()
 
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}
+
+test "migration 24 normalizes historical locales and initializes independent translation groups" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 23))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','home')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,title,locale,type_key,version,draft_id)
+                VALUES ('s','home',NULL,0,'','Home','en-gb','index',1,'r1'),
+                       ('s','child','home',0,'guide','Guide','FR','index',1,'r2')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,id,entry_id,type_key,slug,title,author_id,created_ms,schema_version,content)
+                VALUES ('s','r1','home','index','','Home','local',0,1,'{}'),
+                       ('s','r2','child','index','guide','Guide','local',0,1,'{}')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO public_search_docs(space_id,entry_id,revision_id,type_key,title_text,body_text,token_count)
+                VALUES ('s','child','r2','index','Guide','',1)
+                """, [])?
+        }?
+        let _ = apply(mut db, migrations())?
+        assert db.query("SELECT locale_code FROM space_locales WHERE is_default=1", [])?[0][0] == Value.Text("en-GB")
+        assert db.query("SELECT locale_code FROM public_search_docs", [])?[0][0] == Value.Text("fr")
+        assert db.query("SELECT DISTINCT translation_group_id FROM entry_translations", [])?.len() == 2
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }

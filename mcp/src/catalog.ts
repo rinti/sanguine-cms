@@ -1,7 +1,7 @@
 export type JsonSchemaType = "array" | "object" | "string" | "integer" | "number" | "boolean";
 
 export interface JsonSchema {
-  readonly type: JsonSchemaType;
+  readonly type: JsonSchemaType | readonly ["string", "null"];
   readonly items?: JsonSchema;
   readonly minItems?: number;
   readonly maxItems?: number;
@@ -123,6 +123,11 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
 const ASSET_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Asset ID in this Space." };
 const VALIDATOR: JsonSchema = { type: "string", minLength: 1, maxLength: 1024, description: "Quoted ETag from result._meta.etag." };
 const ENTRY_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Entry ID in the authenticated Space." };
+const LOCALE_CODE: JsonSchema = { type: "string", minLength: 1, maxLength: 255, description: "BCP 47 language tag." };
+const LOCALE_QUERY: Record<string, JsonSchema> = {
+  locale: { ...LOCALE_CODE, description: "Enabled locale. Defaults to the Space default." },
+  fallback: { type: "boolean", description: "Follow the configured chain to a visible publication. Defaults to false." },
+};
 const DISCUSSION_BODY: JsonSchema = {
   type: "string", minLength: 1, maxLength: 4000, description: "Nonblank plain text up to 4000 UTF-8 bytes.",
 };
@@ -950,9 +955,57 @@ export const TOOLS: readonly ToolDefinition[] = [
         locale: {
           type: "string",
           minLength: 1,
-          maxLength: 64,
-          description: "Optional locale tag (defaults to the parent Entry locale).",
+          maxLength: 255,
+          description: "Enabled locale tag (defaults to the parent Entry locale).",
         },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_locales", operationId: "getLocales",
+    description: "Read the Space locale list and version as a Space administrator.",
+    method: "GET", path: "/v1/manage/locales", auth: "manage", requestKind: "query",
+    inputSchema: EMPTY_OBJECT_SCHEMA, annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_update_locales", operationId: "updateLocales",
+    description: "Replace Space locales and acyclic fallback chains with one enabled default. Disable in-use locales to retire them.",
+    method: "PUT", path: "/v1/manage/locales", auth: "manage",
+    inputSchema: {
+      type: "object", required: ["expected_version", "locales"], additionalProperties: false,
+      properties: {
+        expected_version: { type: "integer", minimum: 1 },
+        locales: {
+          type: "array", minItems: 1, items: {
+            type: "object", additionalProperties: false, required: ["locale_code", "label", "enabled", "is_default"],
+            properties: {
+              locale_code: LOCALE_CODE, label: { type: "string", minLength: 1, maxLength: 128 },
+              enabled: { type: "boolean" }, is_default: { type: "boolean" },
+              fallback_locale_code: { ...LOCALE_CODE, type: ["string", "null"] },
+            },
+          },
+        },
+      },
+    },
+    annotations: MUTATING_POLICY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_list_translations", operationId: "listTranslations",
+    description: "List readable sibling translations and source staleness for this Entry.",
+    method: "GET", path: "/v1/manage/entries/{id}/translations", auth: "manage", pathParams: ["id"], requestKind: "query",
+    inputSchema: { type: "object", required: ["id"], additionalProperties: false, properties: { id: ENTRY_ID } },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_create_translation", operationId: "createTranslation",
+    description: "Copy the readable source draft into a new independent Entry in an enabled locale. Supply the source version.",
+    method: "POST", path: "/v1/manage/entries/{id}/translations", auth: "manage", pathParams: ["id"],
+    inputSchema: {
+      type: "object", required: ["id", "expected_version", "locale_code"], additionalProperties: false,
+      properties: {
+        id: ENTRY_ID, expected_version: { type: "integer", minimum: 1 }, locale_code: LOCALE_CODE,
+        slug: { type: "string", minLength: 1, maxLength: 128 },
       },
     },
     annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
@@ -965,10 +1018,11 @@ export const TOOLS: readonly ToolDefinition[] = [
     path: "/v1/delivery/entries",
     auth: "delivery",
     requestKind: "query",
-    queryParams: ["type", "parent_id", "expand", "limit", "cursor"],
+    queryParams: ["locale", "fallback", "type", "parent_id", "expand", "limit", "cursor"],
     inputSchema: {
       type: "object", required: [], additionalProperties: false,
       properties: {
+        ...LOCALE_QUERY,
         if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         type: { type: "string", minLength: 1, maxLength: 64, description: "Exact schema key." },
         parent_id: { ...ENTRY_ID, description: "Return only direct children of this Entry." },
@@ -981,16 +1035,17 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_resolve_published_entry",
-    description: "Read a public Entry by its reserved path in the Space root locale. For example, guide//map/ resolves to /guide/map. Optional expand (0 to 3) adds a deduplicated included map.",
+    description: "Read a public Entry by its reserved path in the requested locale. For example, guide//map/ resolves to /guide/map. Optional expand (0 to 3) adds a deduplicated included map.",
     operationId: "resolvePublishedEntry",
     method: "GET",
     path: "/v1/delivery/resolve",
     auth: "delivery",
     requestKind: "query",
-    queryParams: ["path", "expand"],
+    queryParams: ["locale", "fallback", "path", "expand"],
     inputSchema: {
       type: "object", required: ["path"], additionalProperties: false,
       properties: {
+        ...LOCALE_QUERY,
         if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         path: { type: "string", minLength: 1, maxLength: 2048, description: "Unencoded path, up to 2048 UTF-8 bytes." },
         expand: { type: "integer", minimum: 0, maximum: 3, description: "Reference expansion depth (0 to 3, default 0)." },
@@ -1006,10 +1061,11 @@ export const TOOLS: readonly ToolDefinition[] = [
     path: "/v1/delivery/search",
     auth: "delivery",
     requestKind: "query",
-    queryParams: ["q", "type", "limit", "cursor"],
+    queryParams: ["locale", "fallback", "q", "type", "limit", "cursor"],
     inputSchema: {
       type: "object", required: ["q"], additionalProperties: false,
       properties: {
+        ...LOCALE_QUERY,
         if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         q: { type: "string", minLength: 1, maxLength: 256, description: "Required non-whitespace plain-text search query (up to 256 UTF-8 bytes)." },
         type: { type: "string", minLength: 1, maxLength: 64, description: "Optional exact schema key filter." },
@@ -1028,12 +1084,13 @@ export const TOOLS: readonly ToolDefinition[] = [
     auth: "delivery",
     requestKind: "query",
     pathParams: ["id"],
-    queryParams: ["expand"],
+    queryParams: ["locale", "fallback", "expand"],
     inputSchema: {
       type: "object",
       required: ["id"],
       additionalProperties: false,
       properties: {
+        ...LOCALE_QUERY,
         if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         id: { type: "string", minLength: 1, maxLength: 128 },
         expand: { type: "integer", minimum: 0, maximum: 3, description: "Reference expansion depth (0 to 3, default 0)." },
@@ -1666,17 +1723,19 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_exchange_preview_grant",
-    description: "Atomically consume a single-use preview grant using SANGUINE_PREVIEW_TOKEN (preview service scope) and return the bound unsaved candidate snapshot (when present) or pinned saved revision in the shared delivery JSON shape with optional public-only reference expansion (0..3).",
+    description: "Atomically consume a single-use preview grant using SANGUINE_PREVIEW_TOKEN (preview service scope) and return the pinned draft in its locale or a visible publication for other locales in the shared delivery JSON shape with optional public-only reference expansion (0..3).",
     operationId: "exchangePreviewGrant",
     method: "POST",
     path: "/v1/preview/exchange",
     auth: "preview",
+    queryParams: ["locale", "fallback"],
     requestKind: "json",
     inputSchema: {
       type: "object",
       required: ["secret"],
       additionalProperties: false,
       properties: {
+        ...LOCALE_QUERY,
         secret: { type: "string", minLength: 1, maxLength: 256, description: "Opaque one-time preview grant secret." },
         expand: { type: "integer", minimum: 0, maximum: 3, description: "Optional public-only reference expansion depth (0 to 3, default 0)." },
       },
@@ -1793,6 +1852,10 @@ export const RESOURCES: readonly ResourceDefinition[] = [
     mimeType: "application/json",
   },
   {
+    uri: "sanguine://locales", name: "Space locales",
+    description: "Locale configuration and current version for administrators.", mimeType: "application/json",
+  },
+  {
     uri: "sanguine://folders",
     name: "Authorized Media Folders",
     description: "Authorized media folders from GET /v1/manage/folders.",
@@ -1846,14 +1909,15 @@ export const ENTRY_TEMPLATES = [
   { uriTemplate: "sanguine://assets/{id}/usage{?scope,limit,offset}", name: "Asset usage", mimeType: "application/json" },
   { uriTemplate: "sanguine://delivery/assets/{id}", name: "Published asset" },
   { uriTemplate: "sanguine://delivery/assets/{id}/variants/{preset}", name: "Published image variant" },
-  { uriTemplate: "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}", name: "Browse published Entries", mimeType: "application/json" },
-  { uriTemplate: "sanguine://delivery/resolve{?path,expand}", name: "Resolve published path", mimeType: "application/json" },
-  { uriTemplate: "sanguine://delivery/search{?q,type,limit,cursor}", name: "Search published Entries", mimeType: "application/json" },
-  { uriTemplate: "sanguine://delivery/entries/{id}{?expand}", name: "Published Entry", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor,locale,fallback}", name: "Browse published Entries", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/resolve{?path,expand,locale,fallback}", name: "Resolve published path", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/search{?q,type,limit,cursor,locale,fallback}", name: "Search published Entries", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/entries/{id}{?expand,locale,fallback}", name: "Published Entry", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/reviews", name: "Draft review status", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/schedules", name: "Entry schedules", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/lease", name: "Entry edit lease", mimeType: "application/json" },
+  { uriTemplate: "sanguine://entries/{id}/translations", name: "Entry translations", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/preview-destinations", name: "Preview destinations", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions", name: "Entry revision history", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions/{rev_id}", name: "Entry revision detail", mimeType: "application/json" },

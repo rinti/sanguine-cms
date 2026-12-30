@@ -52,6 +52,7 @@ pub struct PreviewCleanupSummary {
 
 @derive(Eq, Show)
 pub struct ExchangePreviewInput {
+    pub selection: LocaleSelection = LocaleSelection {},
     pub secret: str,
     pub expand: u64 = 0,
 }
@@ -664,7 +665,7 @@ pub fn exchange_preview_grant(
             revision_id: rev_id,
             slug,
             title,
-            locale,
+            locale: locale.clone(),
             type_key,
             reusable: schema.reusable,
             published_path: if schema.reusable { .None } else { published_path },
@@ -672,8 +673,21 @@ pub fn exchange_preview_grant(
             schema_version,
             content: visible_content,
         }
+        let chosen = effective_selection(mut tx, grant_space_id, input.selection)?
+        let batch = localized_batch(mut tx, registry, grant_space_id, [entry_id.clone()], chosen, .Preview)?
+        if chosen.requested == root.locale {
+            root.requested_locale = chosen.requested.clone()
+            root.available_locales = batch.available.clone()
+        } else {
+            // The grant can never authorize a different draft, even as a fallback.
+            if batch.selected.len() == 0 { fail PreviewError.GrantDenied }
+            let selected_id = batch.selected.keys_view()[0].clone()
+            let .Some(public_entry) = batch.selected.remove(selected_id) else { fail PreviewError.GrantDenied }
+            root = public_entry
+        }
         let roots: Vec<ResolvedEntry> = [root]
-        let included = expand_public(mut tx, registry, grant_space_id, mut roots, input.expand, .Some(issued_by.clone()))?
+        let included = expand_public(mut tx, registry, grant_space_id, mut roots, input.expand,
+            if chosen.requested == locale { .Some(issued_by.clone()) } else { .None })?
         let w = std.json.Writer.new()
         w.begin_object()
         write_public_fields(roots[0], mut w)?

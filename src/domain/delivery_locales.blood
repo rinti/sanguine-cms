@@ -1,0 +1,117 @@
+namespace sanguine.entries
+
+priv struct PublicGroup {
+    available: Vec<str>,
+    by_code: Map<str, str>,
+}
+
+/// The caller has already checked the candidate IDs. Stream other siblings
+/// through the same visibility checks without retaining their entire content.
+priv fn public_groups(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, ids: Vec<str>, mut visible: Set<str>) -> Vec<PublicGroup>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let groups: Vec<PublicGroup> = []
+    if ids.is_empty() { return groups }
+    let members = db.query("""
+        SELECT t.translation_group_id,t.entry_id,t.locale_code
+        FROM entry_translations t
+        WHERE t.space_id=?1 AND t.translation_group_id IN (
+            SELECT a.translation_group_id FROM json_each(?2) j
+            JOIN entry_translations a ON a.space_id=?1 AND a.entry_id=j.value)
+        ORDER BY t.translation_group_id,t.locale_code
+        """, [.Text(space.clone()), .Text(std.json.encode(ids))])?
+    let siblings: Vec<str> = []
+    for row in members {
+        let id = text(row[1])?
+        if !ids.contains(id) { siblings.push(id) }
+    }
+    let _ = public_batch(mut db, registry, space, siblings, mut visible, false)?
+    let i: u64 = 0
+    while i < members.len() {
+        let start = i
+        let available: Vec<str> = []
+        let by_code: Map<str, str> = Map.new()
+        while i < members.len() && members[i][0] == members[start][0] {
+            let id = text(members[i][1])?
+            if visible.contains(id) {
+                let code = text(members[i][2])?
+                available.push(code.clone())
+                by_code.insert(code, id)
+            }
+            i += 1
+        }
+        groups.push(PublicGroup { available, by_code })
+    }
+    groups
+}
+
+/// Resolve whole groups before filtering hits. A nonmatching translation
+/// still suppresses a lower-priority search hit. Only a visible ID or a
+/// verified preview grant can address a group directly.
+@derive(Copy)
+priv enum LocaleLookup { Page, Detail, Preview }
+priv struct LocalizedBatch {
+    selected: Map<str, ResolvedEntry>,
+    available: Vec<str>,
+}
+
+priv fn localized_batch(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, ids: Vec<str>, selection: LocaleSelection, lookup: LocaleLookup = .Page) -> LocalizedBatch
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let result = LocalizedBatch { selected: Map.new(), available: [] }
+    let visible: Set<str> = Set.new()
+    let batch = public_batch(mut db, registry, space, ids, mut visible, true)?
+    if lookup is .Detail && !visible.contains(ids[0]) { return result }
+    let groups = public_groups(mut db, registry, space, ids, mut visible)?
+    for group in groups {
+        if lookup is .Preview { result.available = group.available.clone() }
+        for code in selection.chain {
+            let .Some(id) = group.by_code.lookup(code) else { continue }
+            if !batch.contains(id) {
+                if lookup is .Page { break }
+                batch = public_batch(mut db, registry, space, [id.clone()], mut visible, true)?
+            }
+            let .Some(entry) = batch.remove(id) else { fail .InvalidValue }
+            entry.requested_locale = selection.requested.clone()
+            entry.available_locales = group.available.clone()
+            result.selected.insert(id.clone(), entry)
+            break
+        }
+    }
+    result
+}
+
+/// References are explicit Entry IDs. Keep each target pinned while reporting
+/// sibling availability, using one group lookup for the complete included map.
+priv fn included_locales(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, requested: str, mut included: Vec<ResolvedEntry>)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let visible: Set<str> = Set.new()
+    let ids: Vec<str> = []
+    for item in included {
+        ids.push(item.entry_id.clone())
+        let _ = visible.insert(item.entry_id.clone())
+    }
+    let groups = public_groups(mut db, registry, space, ids, mut visible)?
+    for item in mut included {
+        for group in groups {
+            if group.by_code.lookup(item.locale) == .Some(item.entry_id.clone()) {
+                item.requested_locale = requested.clone()
+                item.available_locales = group.available.clone()
+                break
+            }
+        }
+    }
+}
+
+priv fn write_locales(entry: ResolvedEntry, mut w: std.json.Writer) {
+    w.field_str("requested_locale", entry.requested_locale)
+    w.field_str("resolved_locale", entry.locale)
+    w.field("available_locales", entry.available_locales)
+}
+
+priv fn effective_selection(mut db: sanguine.storage.Connection, space: str, selection: LocaleSelection) -> LocaleSelection
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if !selection.chain.is_empty() { return selection.clone() }
+    select_locale(mut db, space, selection.requested, selection.fallback)?
+}

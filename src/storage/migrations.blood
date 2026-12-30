@@ -959,6 +959,69 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 24,
+            name: "Space locales and Entry translations",
+            statements: [
+                "ALTER TABLE spaces ADD COLUMN locale_version INTEGER NOT NULL DEFAULT 1",
+                """
+                CREATE TABLE space_locales (
+                    space_id TEXT NOT NULL REFERENCES spaces(id),
+                    locale_code TEXT NOT NULL COLLATE NOCASE,
+                    label TEXT NOT NULL CHECK(length(label)>0),
+                    is_default INTEGER NOT NULL CHECK(is_default IN (0,1)),
+                    fallback_locale_code TEXT COLLATE NOCASE,
+                    enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+                    PRIMARY KEY(space_id,locale_code),
+                    CHECK(is_default=0 OR enabled=1),
+                    FOREIGN KEY(space_id,fallback_locale_code) REFERENCES space_locales(space_id,locale_code)
+                        DEFERRABLE INITIALLY DEFERRED
+                )
+                """,
+                "CREATE UNIQUE INDEX default_locale ON space_locales(space_id) WHERE is_default=1",
+                """
+                INSERT INTO space_locales(space_id,locale_code,label,is_default,enabled)
+                SELECT space_id,locale,locale,max(parent_id IS NULL),1 FROM entries GROUP BY space_id,locale
+                """,
+                """
+                CREATE TABLE entry_translations (
+                    space_id TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    translation_group_id TEXT NOT NULL,
+                    locale_code TEXT NOT NULL COLLATE NOCASE,
+                    source_entry_id TEXT,
+                    source_revision_id TEXT,
+                    PRIMARY KEY(space_id,entry_id),
+                    UNIQUE(space_id,translation_group_id,locale_code),
+                    CHECK((source_entry_id IS NULL)=(source_revision_id IS NULL)),
+                    FOREIGN KEY(space_id,entry_id) REFERENCES entries(space_id,id),
+                    FOREIGN KEY(space_id,source_entry_id,source_revision_id) REFERENCES revisions(space_id,entry_id,id),
+                    FOREIGN KEY(space_id,locale_code) REFERENCES space_locales(space_id,locale_code)
+                        DEFERRABLE INITIALLY DEFERRED
+                )
+                """,
+                """
+                INSERT INTO entry_translations(space_id,entry_id,translation_group_id,locale_code)
+                SELECT space_id,id,lower(hex(randomblob(16))),locale FROM entries
+                """,
+                """
+                CREATE TRIGGER initialize_translation AFTER INSERT ON entries
+                BEGIN
+                    INSERT INTO space_locales(space_id,locale_code,label,is_default,enabled)
+                    VALUES(NEW.space_id,NEW.locale,NEW.locale,NEW.parent_id IS NULL,1)
+                    ON CONFLICT(space_id,locale_code) DO NOTHING;
+                    INSERT INTO entry_translations(space_id,entry_id,translation_group_id,locale_code)
+                    VALUES(NEW.space_id,NEW.id,lower(hex(randomblob(16))),NEW.locale);
+                END
+                """,
+                "ALTER TABLE public_search_docs ADD COLUMN locale_code TEXT NOT NULL DEFAULT ''",
+                """
+                UPDATE public_search_docs SET locale_code=(SELECT locale FROM entries
+                    WHERE space_id=public_search_docs.space_id AND id=public_search_docs.entry_id)
+                """,
+                "CREATE INDEX search_locale ON public_search_docs(space_id,locale_code,entry_id)",
+            ],
+        },
     ]
 }
 
@@ -999,6 +1062,14 @@ priv fn apply(mut db: Connection, plan: Vec<Migration>) -> Status needs { SQLite
             let step = plan[i]
             if step.version != (i + 1).to_i64() { fail Error.InvalidSchema }
             if step.version <= before.version { continue }
+            if step.version == 24 {
+                // Refuse ambiguous legacy labels before creating locale keys.
+                for row in tx.query("SELECT DISTINCT locale FROM entries", [])? {
+                    let .Text(tag) = row[0] else { fail Error.InvalidSchema }
+                    let code = sanguine.entries.locale_tag(tag) catch { _ => fail Error.InvalidSchema }
+                    let _ = tx.execute("UPDATE entries SET locale=? WHERE locale=?", [.Text(code), .Text(tag.clone())])?
+                }
+            }
             for sql in step.statements {
                 let _ = tx.execute(sql, [])?
             }

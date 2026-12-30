@@ -2,6 +2,7 @@ namespace sanguine.entries
 
 @derive(std.Json)
 pub struct PublishedFilters {
+    pub selection: LocaleSelection = LocaleSelection {},
     pub type_key: str = "",
     pub parent_id: str = "",
 }
@@ -54,6 +55,7 @@ pub fn browse_published(mut db: sanguine.storage.Connection, registry: sanguine.
     needs { sanguine.storage.SQLite, sanguine.identity.Digest }
     fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
     if query.limit < 1 || query.limit > 100 { fail .InvalidQuery }
+    let chosen = effective_selection(mut db, space, query.filters.selection)?
     let scan = PublishedBoundary { time: std.i64.MAX, id: "" }
     if query.cursor is .Some(token) {
         scan = published_boundary(secret, space, query.filters, token)?
@@ -65,17 +67,17 @@ pub fn browse_published(mut db: sanguine.storage.Connection, registry: sanguine.
         let rows = db.query("""
             SELECT published_ms,id FROM entries
             WHERE space_id=?1 AND published_id IS NOT NULL AND archived_at IS NULL AND restricted=0
+              AND locale IN (SELECT value FROM json_each(?6))
               AND (?2='' OR type_key=?2) AND (?3='' OR parent_id=?3)
               AND (published_ms < ?4 OR (published_ms = ?4 AND id > ?5))
             ORDER BY published_ms DESC,id ASC LIMIT 101
             """, [
             .Text(space.clone()), .Text(query.filters.type_key.clone()), .Text(query.filters.parent_id.clone()),
-            .Integer(scan.time), .Text(scan.id.clone()),
+            .Integer(scan.time), .Text(scan.id.clone()), .Text(std.json.encode(chosen.chain)),
         ])?
         let ids: Vec<str> = []
         for row in rows { ids.push(text(row[1])?) }
-        let visible: Set<str> = Set.new()
-        let batch = public_batch(mut db, registry, space, ids, mut visible, true)?
+        let batch = localized_batch(mut db, registry, space, ids, chosen)?.selected
         for row in rows {
             scan = PublishedBoundary { time: integer(row[0])?, id: text(row[1])? }
             let .Some(item) = batch.remove(scan.id) else { continue }
@@ -99,13 +101,19 @@ pub fn browse_published(mut db: sanguine.storage.Connection, registry: sanguine.
     finish_delivery(move w, query.expand, included)?
 }
 
-/// Reservations are unique per Space and locale. Use the root locale with
-/// no fallback, and check the same public projection as the detail route.
+/// Only follow path reservations in the requested chain. Invisible owners
+/// cannot identify a group, or block an eligible lower-priority reservation.
 pub fn resolve_published(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    space: str, path: str, depth: u64 = 0) -> str needs { sanguine.storage.SQLite }
+    space: str, path: str, depth: u64 = 0, selection: LocaleSelection = LocaleSelection {}) -> str
+    needs { sanguine.storage.SQLite }
     fails { Error, DeliveryLimit, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
-    let root_key = root(mut db, space)?
-    let container = read(mut db, root_key)?
-    let .Some(owner) = reservation(mut db, space, container.locale, path)? else { fail .Missing }
-    published_json(mut db, registry, owner.key, depth)?
+    let chosen = effective_selection(mut db, space, selection)?
+    for code in chosen.chain {
+        let .Some(owner) = reservation(mut db, space, code, path)? else { continue }
+        return published_json(mut db, registry, owner.key, depth, chosen) catch {
+            Error.Missing => continue,
+            _ => ?,
+        }
+    }
+    fail .Missing
 }

@@ -100,7 +100,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | --- | --- | --- | --- | --- | --- | --- |
 | `sanguine_health` | `health` | `GET /v1/health` | `true` | `false` | `true` | Process liveness check (no credential required). |
 | `sanguine_list_published_entries` | `listPublishedEntries` | `GET /v1/delivery/entries` | `true` | `false` | `true` | Browse [published Entries](delivery.md#browse-published-entries) by type and parent, newest first, with optional `expand` (0–3). |
-| `sanguine_resolve_published_entry` | `resolvePublishedEntry` | `GET /v1/delivery/resolve` | `true` | `false` | `true` | Resolve a [published path](delivery.md#resolve-a-path) in the Space root locale, with optional `expand` (0–3). |
+| `sanguine_resolve_published_entry` | `resolvePublishedEntry` | `GET /v1/delivery/resolve` | `true` | `false` | `true` | Resolve a [published path](delivery.md#resolve-a-path) in the selected locale, with optional `expand` (0–3). |
 | `sanguine_search_published_entries` | `searchPublishedEntries` | `GET /v1/delivery/search` | `true` | `false` | `true` | [Search published Entries](delivery.md#search-published-entries) across public searchable fields by `q`, optional `type`, `limit` (1–50) and `cursor`. |
 | `sanguine_get_published_entry` | `getPublishedEntry` | `GET /v1/delivery/entries/{id}` | `true` | `false` | `true` | Read [published JSON](delivery.md) by `id` with optional `expand` (0–3). Hidden and missing Entries return `404 not_found`. |
 | `sanguine_current_identity` | `currentIdentity` | `GET /v1/manage/me` | `true` | `false` | `true` | Read principal, Space, credential ID, scope and expiry. |
@@ -126,6 +126,10 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_list_asset_variants` | `listAssetVariants` | `GET /v1/manage/assets/{id}/variants` | `true` | `false` | `true` | List bounded image transform presets, resolved dimensions, cache status, and variant URLs for an authorized image asset. |
 | `sanguine_get_asset_variant` | `getAssetVariant` | `GET /v1/manage/assets/{id}/variants/{preset}` | `true` | `false` | `true` | Generate on demand or fetch a cached metadata-stripped derivative image variant (`thumb`, `card`, `hero`) as base64. |
 | `sanguine_list_entries` | `listEntries` | `GET /v1/manage/entries` | `true` | `false` | `true` | List authorized child Entries of a parent Entry or the Space root, filtered by `view_draft` before pagination. |
+| `sanguine_get_locales` | `getLocales` | `GET /v1/manage/locales` | `true` | `false` | `true` | Read [Space locales](locales.md) and version as administrator. |
+| `sanguine_update_locales` | `updateLocales` | `PUT /v1/manage/locales` | `false` | `true` | `false` | Replace `locales` with `expected_version`. |
+| `sanguine_list_translations` | `listTranslations` | `GET /v1/manage/entries/{id}/translations` | `true` | `false` | `true` | Read permitted siblings with source staleness. |
+| `sanguine_create_translation` | `createTranslation` | `POST /v1/manage/entries/{id}/translations` | `false` | `false` | `false` | Copy the readable draft with `id`, `locale_code`, `expected_version` and optional `slug`. |
 | `sanguine_create_entry` | `createEntry` | `POST /v1/manage/entries` | `false` | `false` | `false` | Create a typed child Entry with `parent_id`, `type_key`, `slug`, `title`, initial `content`, and optional `position`, `schema_version`, and `locale`. |
 | `sanguine_get_entry` | `getEntry` | `GET /v1/manage/entries/{id}` | `true` | `false` | `true` | Read Entry metadata, authorized breadcrumbs, revision pointers, and current draft payload. |
 | `sanguine_save_entry_draft` | `saveEntryDraft` | `PUT /v1/manage/entries/{id}/draft` | `false` | `false` | `false` | Append a schema-validated immutable draft revision guarded by `expected_version` without altering published pointers. |
@@ -170,6 +174,11 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_get_schema` | `getSchema` | `GET /v1/manage/schemas/{type_key}` | `true` | `false` | `true` | Fetch the caller-filtered schema description for one `type_key` with optional `version` and `entry_id`. |
 
 ### Browse, resolve, search and expand published Entries
+
+Delivery JSON tools and preview exchange accept an optional `locale` string
+and boolean `fallback`. The [locale rules](locales.md#read-a-locale) apply
+to tools and resource queries. Use the grant Entry's own locale for drafts.
+Only the locale options go into the preview query. The secret stays in the body.
 
 Use `SANGUINE_DELIVERY_TOKEN` for all delivery tools. Their results
 and delivery resources expose the quoted validator in
@@ -328,6 +337,7 @@ The following fixed resources return read-only JSON.
 | `sanguine://health` | `GET /v1/health` | None | Live liveness status JSON. |
 | `sanguine://me` | `GET /v1/manage/me` | `SANGUINE_API_TOKEN` | Authenticated principal and Space metadata. |
 | `sanguine://spaces` | `GET /v1/manage/spaces` | `SANGUINE_API_TOKEN` | Space IDs bound to the manage credential. |
+| `sanguine://locales` | `GET /v1/manage/locales` | `SANGUINE_API_TOKEN` | Space administrator locale configuration. |
 | `sanguine://folders` | `GET /v1/manage/folders` | `SANGUINE_API_TOKEN` | Authorized media folders in the authenticated Space. |
 | `sanguine://delivery/entries` | `GET /v1/delivery/entries` | `SANGUINE_DELIVERY_TOKEN` | First 20 visible published Entries. |
 | `sanguine://entries` | `GET /v1/manage/entries` | `SANGUINE_API_TOKEN` | Authorized Space-root children with versions, draft and published revision IDs and published paths. |
@@ -344,14 +354,15 @@ The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 
 - `sanguine://assets/{id}/usage{?scope,limit,offset}` uses the management credential. The default `active` scope includes both heads. Use `historical` or `all` for past usage.
 - `sanguine://delivery/assets/{id}` and `sanguine://delivery/assets/{id}/variants/{preset}` return a base64 `blob` with its file MIME type, or empty `contents` on 304. The matching tools return `content_base64`, `content_type`, `content_disposition` and `byte_size`, or `{"not_modified":true}` on 304. Both check current publication and release before comparing tags.
-- `sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}` accepts the same filters, expansion depth and cursor as the list tool.
-- `sanguine://delivery/resolve{?path,expand}` accepts a query-encoded path and optional `expand` (0–3), such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap&expand=1`.
-- `sanguine://delivery/search{?q,type,limit,cursor}` searches visible published Entries with the same parameters as `sanguine_search_published_entries`, such as `sanguine://delivery/search?q=field%20guide&limit=10`.
-- `sanguine://delivery/entries/{id}{?expand}` returns the [public projection](delivery-example.json) in the service's Space, with optional `expand` (0–3).
+- `sanguine://delivery/entries{?type,parent_id,expand,limit,cursor,locale,fallback}` accepts the same filters, expansion depth and cursor as the list tool.
+- `sanguine://delivery/resolve{?path,expand,locale,fallback}` accepts a query-encoded path and optional `expand` (0–3), such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap&expand=1`.
+- `sanguine://delivery/search{?q,type,limit,cursor,locale,fallback}` searches visible published Entries with the same parameters as `sanguine_search_published_entries`, such as `sanguine://delivery/search?q=field%20guide&limit=10`.
+- `sanguine://delivery/entries/{id}{?expand,locale,fallback}` returns the [public projection](delivery-example.json) in the service's Space, with optional `expand` (0–3).
 - `sanguine://entries/{id}/reviews` returns the current draft review gate.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.
 - `sanguine://entries/{id}/schedules` returns the first 50 schedules by run time. Page with `sanguine_list_entry_schedules`.
 - `sanguine://entries/{id}/lease` returns the current edit lease status.
+- `sanguine://entries/{id}/translations` lists permitted sibling translations.
 - `sanguine://entries/{id}/preview-destinations` returns the same Space-scoped allowlist as the list tool. No grant is issued.
 - `sanguine://entries/{id}/revisions` returns the first page. Use the list tool for pagination.
 - `sanguine://entries/{id}/revisions/{rev_id}` returns revision detail.

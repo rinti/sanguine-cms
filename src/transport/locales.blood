@@ -1,0 +1,37 @@
+namespace sanguine.transport
+
+priv const LOCALES_GET: u32 = 68
+priv const LOCALES_PUT: u32 = 69
+priv const TRANSLATIONS_LIST: u32 = 70
+priv const TRANSLATIONS_CREATE: u32 = 71
+
+@derive(std.Json)
+priv struct LocaleUpdate {
+    expected_version: i64,
+    locales: Vec<sanguine.entries.SpaceLocale>,
+}
+
+priv fn locale_request(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, req: http.Request, request_id: str) -> http.Response
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random }
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.schema.FieldPermissionError,
+        sanguine.schema.ValidationError, sanguine.storage.Error } {
+    if !req.query().is_empty() { fail EntryHttpError.Fault(.BadRequest, "") }
+    if req.route_id == LOCALES_GET {
+        return http.Response.json(200, sanguine.entries.manage_locales(mut db, actor)?)
+    }
+    if req.route_id == LOCALES_PUT {
+        let input = decode_workflow<LocaleUpdate>(req.body_bytes(), ["expected_version", "locales"])?
+        if input.expected_version < 1 { fail EntryHttpError.Fault(.BadRequest, "/expected_version") }
+        return http.Response.json(200, sanguine.entries.replace_locales(mut db, actor,
+            input.expected_version, input.locales, request_id)?)
+    }
+    let .Some(id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+    if req.route_id == TRANSLATIONS_LIST {
+        return http.Response.json(200, sanguine.entries.translations(mut db, actor, id)?)
+    }
+    let input = decode_workflow<sanguine.entries.TranslateInput>(req.body_bytes(), ["locale_code", "expected_version", "slug"])?
+    if input.expected_version < 1 { fail EntryHttpError.Fault(.BadRequest, "/expected_version") }
+    let json = sanguine.entries.translate(mut db, registry, actor, id, input, request_id)?
+    http.Response.text(201, move json).with_content_type("application/json")
+}

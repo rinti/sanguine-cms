@@ -1,0 +1,135 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+pub struct SpaceLocale {
+    pub locale_code: str,
+    pub label: str,
+    pub is_default: bool,
+    pub enabled: bool,
+    pub fallback_locale_code: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct LocaleDirectory {
+    pub version: i64,
+    pub locales: Vec<SpaceLocale>,
+}
+
+priv fn locale_directory(mut db: sanguine.storage.Connection, space: str) -> LocaleDirectory
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT s.locale_version,l.locale_code,l.label,l.is_default,l.enabled,l.fallback_locale_code
+        FROM space_locales l JOIN spaces s ON s.id=l.space_id
+        WHERE l.space_id=? ORDER BY l.is_default DESC,l.locale_code
+        """, [.Text(space.clone())])?
+    if rows.is_empty() { fail Error.Missing }
+    let locales: Vec<SpaceLocale> = []
+    for row in rows {
+        locales.push(SpaceLocale {
+            locale_code: text(row[1])?, label: text(row[2])?, is_default: integer(row[3])? == 1,
+            enabled: integer(row[4])? == 1, fallback_locale_code: optional(row[5])?,
+        })
+    }
+    LocaleDirectory { version: integer(rows[0][0])?, locales }
+}
+
+pub fn manage_locales(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity) -> LocaleDirectory
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    require_scope_admin(mut db, actor, sanguine.policy.Scope { kind: "space", id: actor.space_id.clone() })?
+    locale_directory(mut db, actor.space_id)?
+}
+
+priv fn validate_locales(mut locales: Vec<SpaceLocale>) fails { Error } {
+    let enabled: Set<str> = Set.new()
+    let edges: Map<str, str> = Map.new()
+    let has_default = false
+    for item in mut locales {
+        item.locale_code = locale_tag(item.locale_code)?
+        if !valid_label(item.label) || item.label.len() > 128 || edges.contains(item.locale_code) { fail .InvalidQuery }
+        if item.is_default {
+            if !item.enabled || has_default { fail .InvalidQuery }
+            has_default = true
+        }
+        if item.enabled { let _ = enabled.insert(item.locale_code.clone()) }
+        let target = ""
+        if item.fallback_locale_code is .Some(code) {
+            target = locale_tag(code)?
+            item.fallback_locale_code = .Some(target.clone())
+        }
+        edges.insert(item.locale_code.clone(), target)
+    }
+    if !has_default { fail .InvalidQuery }
+    let checked: Set<str> = Set.new()
+    for item in locales {
+        let path: Set<str> = Set.new()
+        let next = item.locale_code.clone()
+        while !checked.contains(next) {
+            if !path.insert(next.clone()) { fail .InvalidQuery }
+            next = edges.lookup(next) ?? ""
+            if next.is_empty() { break }
+            if !enabled.contains(next) { fail .InvalidQuery }
+        }
+        for code in path.items_view() { let _ = checked.insert(code.clone()) }
+    }
+}
+
+pub fn replace_locales(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    expected: i64, changes: Vec<SpaceLocale>, request_id: str) -> LocaleDirectory
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let before = manage_locales(mut tx, actor)?
+        if before.version != expected { fail Error.Conflict }
+        let locales = changes.clone()
+        validate_locales(mut locales)?
+        let space = actor.space_id.clone()
+        let _ = tx.execute("DELETE FROM space_locales WHERE space_id=?", [.Text(space.clone())])?
+        for item in locales {
+            let _ = tx.execute("""
+                INSERT INTO space_locales(space_id,locale_code,label,is_default,enabled,fallback_locale_code)
+                VALUES(?,?,?,?,?,nullif(?,''))
+                """, [
+                .Text(space.clone()), .Text(item.locale_code.clone()), .Text(item.label.clone()),
+                .Integer(if item.is_default { 1 } else { 0 }), .Integer(if item.enabled { 1 } else { 0 }),
+                .Text(item.fallback_locale_code.clone() ?? ""),
+            ])?
+        }
+        if !tx.query("""
+            SELECT 1 FROM entry_translations t WHERE t.space_id=? AND NOT EXISTS (
+                SELECT 1 FROM space_locales l WHERE l.space_id=t.space_id AND l.locale_code=t.locale_code)
+            LIMIT 1
+            """, [.Text(space.clone())])?.is_empty() { fail Error.InvalidQuery }
+        let _ = tx.execute("UPDATE spaces SET locale_version=locale_version+1 WHERE id=?", [.Text(space.clone())])?
+        tx.record(space, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(), action: "locales.update", target_kind: "space",
+            target_id: space.clone(), request_id: request_id.clone(),
+        })?
+        locale_directory(mut tx, space)?
+    }?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LocaleSelection {
+    pub requested: str = "",
+    pub fallback: bool = false,
+    pub chain: Vec<str> = [],
+}
+
+pub fn select_locale(mut db: sanguine.storage.Connection, space: str, raw: str, fallback: bool) -> LocaleSelection
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let directory = locale_directory(mut db, space)?
+    let requested = if raw.is_empty() { directory.locales[0].locale_code.clone() } else { locale_tag(raw)? }
+    let targets: Map<str, str> = Map.new()
+    for item in directory.locales {
+        if item.enabled { targets.insert(item.locale_code.clone(), item.fallback_locale_code.clone() ?? "") }
+    }
+    let chain: Vec<str> = []
+    let next = requested.clone()
+    while !next.is_empty() {
+        let .Some(target) = targets.lookup(next) else { fail .InvalidQuery }
+        if chain.len() >= targets.len() { fail .InvalidQuery }
+        chain.push(next.clone())
+        if !fallback { break }
+        next = target
+    }
+    LocaleSelection { requested, fallback, chain }
+}
