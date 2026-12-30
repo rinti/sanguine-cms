@@ -907,6 +907,58 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 23,
+            name: "asset release and revision usage",
+            statements: [
+                "ALTER TABLE assets ADD COLUMN public_release INTEGER NOT NULL DEFAULT 0",
+                """
+                CREATE TRIGGER asset_release_insert BEFORE INSERT ON assets WHEN NEW.public_release NOT IN (0,1)
+                BEGIN SELECT RAISE(ABORT,'invalid public release'); END
+                """,
+                """
+                CREATE TRIGGER asset_release_update BEFORE UPDATE OF public_release ON assets WHEN NEW.public_release NOT IN (0,1)
+                BEGIN SELECT RAISE(ABORT,'invalid public release'); END
+                """,
+                """
+                CREATE TABLE asset_references (
+                    space_id TEXT NOT NULL, source_entry_id TEXT NOT NULL, source_revision_id TEXT NOT NULL,
+                    asset_id TEXT NOT NULL, field_path TEXT NOT NULL CHECK(length(field_path)>0),
+                    PRIMARY KEY(space_id,source_entry_id,source_revision_id,field_path),
+                    FOREIGN KEY(space_id,source_entry_id,source_revision_id) REFERENCES revisions(space_id,entry_id,id),
+                    FOREIGN KEY(space_id,asset_id) REFERENCES assets(space_id,id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX asset_references_target ON asset_references(space_id,asset_id,source_entry_id,source_revision_id)",
+                """
+                CREATE VIEW asset_usage AS
+                    SELECT r.*, e.archived_at IS NULL AND e.draft_id=r.source_revision_id AS in_draft,
+                        e.archived_at IS NULL AND e.published_id IS r.source_revision_id AS in_published
+                    FROM asset_references r JOIN entries e ON e.space_id=r.space_id AND e.id=r.source_entry_id
+                """,
+                """
+                CREATE TRIGGER prevent_asset_reference_replacement BEFORE INSERT ON asset_references
+                WHEN EXISTS (SELECT 1 FROM asset_references WHERE space_id=NEW.space_id
+                    AND source_entry_id=NEW.source_entry_id AND source_revision_id=NEW.source_revision_id
+                    AND field_path=NEW.field_path)
+                BEGIN SELECT RAISE(ABORT,'immutable asset reference'); END
+                """,
+                """
+                CREATE TRIGGER immutable_asset_references BEFORE UPDATE ON asset_references
+                BEGIN SELECT RAISE(ABORT,'immutable asset reference'); END
+                """,
+                """
+                CREATE TRIGGER retain_asset_references BEFORE DELETE ON asset_references
+                BEGIN SELECT RAISE(ABORT,'immutable asset reference'); END
+                """,
+                """
+                CREATE TRIGGER guard_asset_archive BEFORE UPDATE OF archived_at ON assets
+                WHEN NEW.archived_at IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM asset_usage WHERE space_id=NEW.space_id AND asset_id=NEW.id AND (in_draft OR in_published))
+                BEGIN SELECT RAISE(ABORT,'active asset reference'); END
+                """,
+            ],
+        },
     ]
 }
 

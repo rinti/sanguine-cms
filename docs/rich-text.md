@@ -104,11 +104,12 @@ every node.
 
 | `type` | Allowed properties | Allowed `children` | Structural placement |
 | --- | --- | --- | --- |
+| `image` | `type`, `asset_id`, optional `alt_override` and `preset` | No children. [Asset checks](media.md#link-media-to-entries) apply. Search omits the entire block. | Root `blocks` or inside `list_item` |
 | `paragraph` | `type`, `children` | Inline nodes (`text`, `link`, `entry_link`) | Root `blocks` or inside `list_item` |
 | `heading` | `type`, `level` (integer `1`–`6`), `children` | Inline nodes (`text`, `link`, `entry_link`) | Root `blocks` or inside `list_item` |
 | `bullet_list` | `type`, `children` | `list_item` nodes only | Root `blocks` or inside `list_item` |
 | `ordered_list` | `type`, `children` | `list_item` nodes only | Root `blocks` or inside `list_item` |
-| `list_item` | `type`, `children` | Non-`list_item` block nodes (`paragraph`, `heading`, `bullet_list`, `ordered_list`) | Directly inside `bullet_list` or `ordered_list` only |
+| `list_item` | `type`, `children` | Non-`list_item` block nodes (`paragraph`, `heading`, `bullet_list`, `ordered_list`, `image`) | Directly inside `bullet_list` or `ordered_list` only |
 
 #### Inline nodes
 
@@ -131,12 +132,12 @@ Configure each `rich_text` field with `RichTextConstraints` (or
 
 | Constraint | Type | Rules & bounds |
 | --- | --- | --- |
-| `blocks` | `Vec<str>` | Non-empty unique subset of `["paragraph", "heading", "bullet_list", "ordered_list", "list_item"]`. Unknown names fail registration with `invalid_rich_text_feature`, duplicates fail with `duplicate_rich_text_feature`, and empty lists fail with `empty_rich_text_blocks`. Inside an enabled `bullet_list` or `ordered_list`, `list_item` is structurally permitted; outside a list, `list_item` is always rejected with `invalid_child_type`. |
+| `blocks` | `Vec<str>` | Non-empty unique subset of `["paragraph", "heading", "bullet_list", "ordered_list", "list_item", "image"]`. Unknown names fail registration with `invalid_rich_text_feature`, duplicates fail with `duplicate_rich_text_feature`, and empty lists fail with `empty_rich_text_blocks`. Inside an enabled `bullet_list` or `ordered_list`, `list_item` is structurally permitted; outside a list, `list_item` is always rejected with `invalid_child_type`. |
 | `marks` | `Vec<str>` | Unique subset (may be empty `[]`) of `["emphasis", "strong"]`. Unknown names fail registration with `invalid_rich_text_feature`; duplicates fail with `duplicate_rich_text_feature`. |
 | `links` | `bool` | Enables or disables external inline `link` nodes (`feature_disabled` when `false`). |
 | `entry_links` | `bool` | Enables or disables internal inline `entry_link` nodes (`feature_disabled` when `false`; default `false`). Omitted from canonical schema JSON when `false`. |
 | `allowed_types` | `Vec<str>` | Optional allowlist of target Entry `type_key` slugs for `entry_link` nodes (default `[]` = any type). Requires `entry_links: true` at registration. Omitted from canonical schema JSON when empty. |
-| `max_depth` | `i64` | Bounded block nesting depth in `1..=MAX_RICH_TEXT_DEPTH` (`16`, default `DEFAULT_RICH_TEXT_MAX_DEPTH = 8`). Root `blocks` sit at depth `0`; top-level blocks (`paragraph`, `heading`, `bullet_list`, `ordered_list`) are depth `1`; `list_item` inside a top-level list is depth `2`; blocks inside that `list_item` are depth `3`, and so on. |
+| `max_depth` | `i64` | Bounded block nesting depth in `1..=MAX_RICH_TEXT_DEPTH` (`16`, default `DEFAULT_RICH_TEXT_MAX_DEPTH = 8`). Root `blocks` sit at depth `0`; top-level blocks (`paragraph`, `heading`, `bullet_list`, `ordered_list`, `image`) are depth `1`; `list_item` inside a top-level list is depth `2`; blocks inside that `list_item` are depth `3`, and so on. |
 | `max_chars` | `i64` | Maximum total UTF-8 Unicode scalar values across all `text` nodes in the field (including text inside links), in `0..=MAX_RICH_TEXT_CHARS` (`500000`, default `DEFAULT_RICH_TEXT_MAX_CHARS = 50000`). |
 
 ### Canonical schema JSON metadata
@@ -148,7 +149,7 @@ In `Schema.to_json()` and `Registry.to_json()`, a `rich_text` field emits its
 ```json
 {
   "constraints": {
-    "blocks": ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
+    "blocks": ["paragraph", "heading", "bullet_list", "ordered_list", "list_item", "image"],
     "links": true,
     "marks": ["emphasis", "strong"],
     "max_chars": 50000,

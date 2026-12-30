@@ -343,6 +343,7 @@ pub fn issue_candidate_preview_grant(
         }
         validate(draft, is_root)?
 
+        let _ = check_asset_links(mut tx, target_schema, actor.space_id, normalized_content, .Some(actor.clone()))?
         let refs = registry.extract_references(entry.type_key, target_schema.version, normalized_content)?
         let writable_refs: Vec<sanguine.schema.ExtractedReference> = []
         let preserved_refs: Vec<sanguine.schema.ExtractedReference> = []
@@ -672,7 +673,7 @@ pub fn exchange_preview_grant(
             content: visible_content,
         }
         let roots: Vec<ResolvedEntry> = [root]
-        let included = expand_public(mut tx, registry, grant_space_id, mut roots, input.expand)?
+        let included = expand_public(mut tx, registry, grant_space_id, mut roots, input.expand, .Some(issued_by.clone()))?
         let w = std.json.Writer.new()
         w.begin_object()
         write_public_fields(roots[0], mut w)?

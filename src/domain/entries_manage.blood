@@ -414,6 +414,7 @@ pub fn create_entry_managed(
         let key = Key { space_id: actor.space_id.clone(), id: new_id(mut tx)? }
         let created = insert_entry(mut tx, key, .Some(parent_key.id.clone()), pos, locale, input.type_key, draft)?
         insert_entry_references(mut tx, key, created.draft_id, refs)?
+        index_assets(mut tx, registry, key, created.draft_id, input.type_key, draft, .Some(actor.clone()))?
         record(mut tx, created, "entry.create", actor.principal_id, request_id, .None)?
         build_entry_detail(mut tx, registry, actor, created)?
     }?
@@ -640,6 +641,7 @@ priv fn persist_managed_draft(
     let rev_id = new_id(mut tx)?
     append_revision(mut tx, current.key, rev_id, current.type_key, draft, restored_from)?
     insert_entry_references(mut tx, current.key, rev_id, refs)?
+    index_assets(mut tx, registry, current.key, rev_id, current.type_key, draft, .Some(actor.clone()))?
     advance_draft(mut tx, current, rev_id, draft.slug, draft.title)?
     let saved = read(mut tx, current.key)?
     let action = if restored_from.is_some() { "entry.restore" } else { "entry.save" }

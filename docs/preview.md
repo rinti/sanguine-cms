@@ -27,6 +27,13 @@ Every preview response (success or error, including early transport errors)
 carries `Cache-Control: private, no-store` and
 `X-Content-Type-Options: nosniff`.
 
+Saved and candidate previews show [linked media](media.md#link-media-to-entries)
+on the root revision when the issuer still holds folder `media` at exchange.
+This includes unreleased assets. Variant URLs point to management routes
+that require a separate authorized management credential. Exchange grants
+no byte access. Expanded Entries follow public delivery rules. Candidates
+validate folder access and type constraints without recording usage.
+
 ## Migration and storage
 
 Stop older processes and run `./sanguine migrate` against `SANGUINE_DB_PATH`

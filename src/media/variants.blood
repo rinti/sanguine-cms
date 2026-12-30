@@ -451,6 +451,12 @@ pub fn get_asset_variant(mut db: sanguine.storage.Connection, actor: sanguine.id
     if actor.scope != "manage" { fail .Forbidden }
     let (asset, key) = load_asset_and_key(mut db, actor.space_id, asset_id)?
     if !can_access_folder(mut db, actor, asset.folder_id)? { fail .Missing }
+    materialize_variant(media_dir, asset, key, preset_name, max_upload_bytes, flight)?
+}
+
+priv fn materialize_variant(media_dir: str, asset: Asset, key: str, preset_name: str,
+    max_upload_bytes: u64, flight: VariantFlight) -> VariantOutput
+    needs { sanguine.identity.Digest, NativeImage, std.sys.Fs, std.sys.Random } fails { Error } {
     let .Some(preset) = find_preset(preset_name) else { fail .Missing }
     if !is_image_mime(asset.mime_type) { fail .Invalid }
 
@@ -487,4 +493,37 @@ pub fn get_asset_variant(mut db: sanguine.storage.Connection, actor: sanguine.id
         _ => fail .Storage,
     }
     res?
+}
+
+pub struct DeliveredAsset {
+    pub mime_type: str,
+    pub etag: str,
+    pub bytes: Vec<u8>,
+}
+
+pub fn deliver_asset(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    actor: sanguine.identity.Identity, media_dir: str, id: str, preset: Option<str>,
+    max_bytes: u64, flight: VariantFlight) -> DeliveredAsset
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, NativeImage, std.sys.Fs, std.sys.Random }
+    fails { Error, sanguine.storage.Error } {
+    if actor.scope != "delivery" || actor.kind != "service" { fail .Forbidden }
+    let (asset, key) = load_asset_and_key(mut db, actor.space_id, id)?
+    if !asset.public_release || asset.archived_at.is_some() ||
+        !sanguine.entries.published_asset_used(mut db, registry, actor.space_id, id)? { fail .Missing }
+    let mime_type = asset.mime_type.clone()
+    let bytes = if preset is .Some(name) {
+        if !is_image_mime(asset.mime_type) { fail .Missing }
+        let variant = materialize_variant(media_dir, asset, key, name, max_bytes, flight)?
+        mime_type = variant.mime_type
+        variant.bytes
+    } else {
+        read_source_blob(media_dir, key, asset.byte_size, max_bytes)?
+    }
+    // Include the encoded bytes so a codec change cannot reuse a strong tag.
+    let hasher = Hasher.new()?
+    let transform = preset ?? "source"
+    hasher.update("${actor.space_id}:$id:${asset.version}:$transform:")?
+    hasher.update(bytes)?
+    let digest = hasher.finish()?
+    DeliveredAsset { mime_type, etag: "\"$digest\"", bytes: move bytes }
 }

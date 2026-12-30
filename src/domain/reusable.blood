@@ -318,7 +318,14 @@ pub fn resolve(mut db: sanguine.storage.Connection, registry: sanguine.schema.Re
                 }
             }
 
-            let redacted = node.schema.redact_references(field_filtered, visible_ids)?
+            let issuer: Option<str> = match options.context {
+                .Public => .None,
+                .AuthorizedPreview { actor } => .Some(actor.principal_id.clone()),
+            }
+            let ids: Vec<str> = []
+            for ref in node.schema.extract_assets(field_filtered)? { ids.push(ref.asset_id.clone()) }
+            let assets = asset_batch(mut tx, key.space_id, ids, issuer.is_none(), issuer)?
+            let redacted = node.schema.redact_references(field_filtered, visible_ids, assets)?
             let projected = to_resolved_entry(node, redacted)
             if item.depth == 0 {
                 resolved_root = .Some(projected)

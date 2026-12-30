@@ -281,7 +281,10 @@ test "version 6 upgrade adds normalized focal point columns and backfills image 
             VALUES ('s','img1','f1','k1','a.png','image/png',64,?,4,4,'u1',1,1),
                    ('s','pdf1','f1','k2','a.pdf','application/pdf',64,?,NULL,NULL,'u1',1,1)
             """, [.Text(sha.clone()), .Text(sha.clone())])?
-        assert apply(mut db, migrations())?.version >= 7
+        assert apply(mut db, migrations())?.version >= 23
+        let private_assets = db.query("SELECT id FROM assets WHERE space_id='s' AND public_release=0", [])?
+        assert private_assets.len() == 2
+        assert (try db.execute("UPDATE assets SET public_release=2 WHERE space_id='s'", [])) is .Err(.Constraint)
         let img = db.query("SELECT focal_x, focal_y FROM assets WHERE space_id='s' AND id='img1'", [])?
         assert img[0][0] == Value.Real(0.5)
         assert img[0][1] == Value.Real(0.5)
@@ -681,7 +684,7 @@ test "migration 21 binds temporary preview snapshots 1-to-1 to preview grants wi
                 """, [])?
         }?
         let upgraded = apply(mut db, migrations())?
-        assert upgraded.version == 22 && upgraded.latest == 22
+        assert upgraded.version == 23 && upgraded.latest == 23
 
         // Valid 1-to-1 snapshot insert succeeds.
         assert db.execute("""

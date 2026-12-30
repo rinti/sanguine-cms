@@ -119,7 +119,7 @@ pub struct RichTextConstraints {
 /// Full standard `rich_text` feature set (all v1 blocks, marks, external links, default depth and char bounds).
 pub fn RichTextConstraints.standard() -> RichTextConstraints {
     RichTextConstraints {
-        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
+        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item", "image"],
         marks: ["emphasis", "strong"],
         links: true,
         entry_links: false,
@@ -132,7 +132,7 @@ pub fn RichTextConstraints.standard() -> RichTextConstraints {
 /// Standard `rich_text` feature set with internal `entry_link` inline nodes enabled.
 pub fn RichTextConstraints.with_entry_links(allowed_types: Vec<str> = []) -> RichTextConstraints {
     RichTextConstraints {
-        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item"],
+        blocks: ["paragraph", "heading", "bullet_list", "ordered_list", "list_item", "image"],
         marks: ["emphasis", "strong"],
         links: true,
         entry_links: true,
@@ -165,6 +165,7 @@ pub enum FieldKind {
     Record(Vec<Field>),
     Composition(CompositionConstraints),
     RichText(RichTextConstraints),
+    Asset(AssetConstraints),
     EntryRef(EntryRefConstraints),
 }
 
@@ -529,6 +530,7 @@ priv fn kind_name(kind: FieldKind) -> str {
         .Record(_) => "record",
         .Composition(_) => "composition",
         .RichText(_) => "rich_text",
+        .Asset(_) => "asset",
         .EntryRef(_) => "entry_ref",
     }
 }
@@ -1038,6 +1040,7 @@ priv fn validate_field_value(field: Field, value: std.json.Value, path: str, dep
         .Composition(constraints) => {
             validate_composition_value(constraints, value, path, depth, require_part_ids, mut seen_ids, mut part_count, mut issues)
         },
+        .Asset(c) => validate_asset_link(value, path, c, false, mut issues),
         .RichText(constraints) => {
             validate_rich_text_value(constraints, value, path, mut issues)
         },
@@ -1330,6 +1333,7 @@ priv fn validate_field_list(fields: Vec<Field>, base_path: str, depth: u64) fail
                     }
                 }
             },
+            .Asset(c) => validate_asset_constraints(c, path)?,
             .RichText(c) => {
                 validate_rich_text_constraints(c, path)?
             },
@@ -1739,6 +1743,7 @@ priv fn write_field(mut w: std.json.Writer, field: Field) {
             for part in c.parts { write_part_kind(mut w, part) }
             w.end_array()
         },
+        .Asset(c) => write_asset_constraints(mut w, c),
         .RichText(c) => {
             if !c.allowed_types.is_empty() {
                 w.key("allowed_types")
@@ -2032,6 +2037,13 @@ priv fn parse_field_json(value: std.json.Value, path: str, depth: u64) -> Field 
             })
         }
         .Composition(CompositionConstraints { min_items, max_items, parts })
+    } else if kind_str == "asset" {
+        reject_extra_keys(c_obj, ["allowed_mime_types", "required_alt", "presets"], c_path)?
+        .Asset(AssetConstraints {
+            allowed_mime_types: parse_str_list_opt(c_obj, "allowed_mime_types", c_path)?,
+            required_alt: if c_obj.contains("required_alt") { req_bool(c_obj, "required_alt", c_path)? } else { false },
+            presets: parse_str_list_opt(c_obj, "presets", c_path)?,
+        })
     } else if kind_str == "rich_text" {
         reject_extra_keys(c_obj, ["allowed_types", "blocks", "entry_links", "links", "marks", "max_chars", "max_depth"], c_path)?
         let b_path = pointer_push(c_path, "blocks")
@@ -2831,6 +2843,17 @@ pub fn rich_article_v1() -> Schema {
                 kind: .Text(TextConstraints { min_length: .Some(1), max_length: .Some(160), format: .Plain }),
             },
             Field {
+                key: "cover", label: "Cover image", public: true,
+                kind: .Asset(AssetConstraints {
+                    allowed_mime_types: image_constraints().allowed_mime_types,
+                    required_alt: true, presets: ["card", "hero"],
+                }),
+            },
+            Field {
+                key: "attachment", label: "Document", public: true,
+                kind: .Asset(AssetConstraints { allowed_mime_types: ["application/pdf"] }),
+            },
+            Field {
                 key: "intro",
                 label: "Intro",
                 help: "Optional short lead paragraph with inline marks and links.",
@@ -2862,6 +2885,13 @@ pub fn rich_article_v1() -> Schema {
                     min_items: .Some(0),
                     max_items: .Some(20),
                     parts: [
+                        PartKind {
+                            kind: "image", label: "Image",
+                            fields: [Field {
+                                key: "image", label: "Image", public: true, required: true,
+                                kind: .Asset(image_constraints()),
+                            }],
+                        },
                         PartKind {
                             kind: "rich_block",
                             label: "Rich Block",
@@ -2923,9 +2953,13 @@ priv fn collect_rich_text_inline_refs(node: std.json.Value, node_path: str, allo
 }
 
 priv fn collect_rich_text_block_refs(node: std.json.Value, node_path: str, allowed_types: Vec<str>,
-    depth: u64, mut out: Vec<ExtractedReference>) {
+    depth: u64, mut out: Vec<ExtractedReference>, mut assets: Vec<AssetReference>) {
     if depth > MAX_JSON_DEPTH { return }
     let .Some(std.json.Value.Str { value: node_type }) = lookup_object_field(node, "type") else { return }
+    if node_type == "image" {
+        assets.push(asset_reference(node, pointer_push(node_path, "asset_id"), image_constraints()))
+        return
+    }
     let .Some(std.json.Value.List { items }) = lookup_object_field(node, "children") else { return }
     let children_path = pointer_push(node_path, "children")
     if node_type == "paragraph" || node_type == "heading" {
@@ -2944,19 +2978,20 @@ priv fn collect_rich_text_block_refs(node: std.json.Value, node_path: str, allow
                 pointer_push(children_path, std.text.show(i)),
                 allowed_types,
                 depth + 1,
-                mut out,
+                mut out, mut assets,
             )
         }
     }
 }
 
 priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path: str, depth: u64,
-    mut out: Vec<ExtractedReference>) {
+    mut out: Vec<ExtractedReference>, mut assets: Vec<AssetReference>) {
     if depth > MAX_NESTING_DEPTH { return }
     for field in fields {
         let .Some(fv) = lookup_object_field(value, field.key) else { continue }
         let field_path = pointer_push(base_path, field.key)
         match field.kind {
+            .Asset(c) => assets.push(asset_reference(fv, field_path, c)),
             .EntryRef(c) => {
                 if !c.multiple {
                     if fv is .Str { value: tid } {
@@ -2993,13 +3028,13 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
                             pointer_push(blocks_path, std.text.show(i)),
                             c.allowed_types,
                             1,
-                            mut out,
+                            mut out, mut assets,
                         )
                     }
                 }
             },
             .Record(nested) => {
-                collect_record_refs(nested, fv, field_path, depth + 1, mut out)
+                collect_record_refs(nested, fv, field_path, depth + 1, mut out, mut assets)
             },
             .Composition(c) => {
                 let .List { items } = fv else { continue }
@@ -3014,7 +3049,7 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
                                     v_val,
                                     pointer_push(item_path, "value"),
                                     depth + 1,
-                                    mut out,
+                                    mut out, mut assets,
                                 )
                             }
                         }
@@ -3031,7 +3066,8 @@ priv fn collect_record_refs(fields: Vec<Field>, value: std.json.Value, base_path
 /// and `rich_text` `entry_link` inline nodes.
 pub fn Schema.extract_references_value(schema: Schema, value: std.json.Value) -> Vec<ExtractedReference> {
     let out: Vec<ExtractedReference> = []
-    collect_record_refs(schema.fields, value, "", 0, mut out)
+    let assets: Vec<AssetReference> = []
+    collect_record_refs(schema.fields, value, "", 0, mut out, mut assets)
     out
 }
 
@@ -3077,12 +3113,15 @@ pub fn Registry.extract_reusable_ref_ids(reg: Registry, type_key: str, version: 
     out
 }
 
-priv fn record_has_missing_required_ref(fields: Vec<Field>, value: std.json.Value, visible_ids: Set<str>, depth: u64) -> bool {
+priv fn record_has_missing_required_ref(fields: Vec<Field>, value: std.json.Value, visible_ids: Set<str>, assets: Map<str, AssetMetadata>, depth: u64) -> bool {
     if depth > MAX_NESTING_DEPTH { return false }
     for field in fields {
         if !field.required { continue }
         let .Some(fv) = lookup_object_field(value, field.key) else { continue }
         match field.kind {
+            .Asset(c) => {
+                if !assets.contains(asset_reference(fv, "", c).asset_id) { return true }
+            },
             .EntryRef(c) => {
                 if !c.multiple {
                     if fv is .Str { value: tid } {
@@ -3091,7 +3130,7 @@ priv fn record_has_missing_required_ref(fields: Vec<Field>, value: std.json.Valu
                 }
             },
             .Record(nested) => {
-                if record_has_missing_required_ref(nested, fv, visible_ids, depth + 1) { return true }
+                if record_has_missing_required_ref(nested, fv, visible_ids, assets, depth + 1) { return true }
             },
             _ => (),
         }
@@ -3128,7 +3167,7 @@ priv fn write_redacted_rich_text_inlines(mut w: std.json.Writer, v: std.json.Val
     w.end_array()
 }
 
-priv fn write_redacted_rich_text_block(mut w: std.json.Writer, node: std.json.Value, visible_ids: Set<str>, depth: u64) {
+priv fn write_redacted_rich_text_block(mut w: std.json.Writer, node: std.json.Value, visible_ids: Set<str>, assets: Map<str, AssetMetadata>, depth: u64) {
     if depth > MAX_JSON_DEPTH {
         write_canonical_value(mut w, node)
         return
@@ -3140,6 +3179,11 @@ priv fn write_redacted_rich_text_block(mut w: std.json.Writer, node: std.json.Va
     let node_type = match lookup_object_field(node, "type") {
         .Some(std.json.Value.Str { value: s }) => s,
         _ => "",
+    }
+    if node_type == "image" {
+        let ref = asset_reference(node, "", image_constraints())
+        if assets.get_view(ref.asset_id) is .Some(asset) { write_asset(mut w, ref, asset, true) }
+        return
     }
     let count = std.num.min<u64>(keys.len(), values.len())
     let order: Vec<u64> = []
@@ -3171,7 +3215,7 @@ priv fn write_redacted_rich_text_block(mut w: std.json.Writer, node: std.json.Va
                 if node_type == "bullet_list" || node_type == "ordered_list" || node_type == "list_item" {
                     w.begin_array()
                     for j in 0..items.len() {
-                        write_redacted_rich_text_block(mut w, items.get(j), visible_ids, depth + 1)
+                        write_redacted_rich_text_block(mut w, items.get(j), visible_ids, assets, depth + 1)
                     }
                     w.end_array()
                 } else {
@@ -3187,7 +3231,7 @@ priv fn write_redacted_rich_text_block(mut w: std.json.Writer, node: std.json.Va
     w.end_object()
 }
 
-priv fn write_redacted_rich_text(mut w: std.json.Writer, value: std.json.Value, visible_ids: Set<str>) {
+priv fn write_redacted_rich_text(mut w: std.json.Writer, value: std.json.Value, visible_ids: Set<str>, assets: Map<str, AssetMetadata>) {
     let .Object { keys, values } = value else {
         write_canonical_value(mut w, value)
         return
@@ -3219,7 +3263,7 @@ priv fn write_redacted_rich_text(mut w: std.json.Writer, value: std.json.Value, 
             if v is .List { items } {
                 w.begin_array()
                 for j in 0..items.len() {
-                    write_redacted_rich_text_block(mut w, items.get(j), visible_ids, 1)
+                    write_redacted_rich_text_block(mut w, items.get(j), visible_ids, assets, 1)
                 }
                 w.end_array()
             } else {
@@ -3233,7 +3277,7 @@ priv fn write_redacted_rich_text(mut w: std.json.Writer, value: std.json.Value, 
 }
 
 priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value: std.json.Value,
-    visible_ids: Set<str>, depth: u64) {
+    visible_ids: Set<str>, assets: Map<str, AssetMetadata>, depth: u64) {
     w.begin_object()
     if depth > MAX_NESTING_DEPTH {
         w.end_object()
@@ -3242,6 +3286,13 @@ priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value:
     for field in fields {
         let .Some(fv) = lookup_object_field(value, field.key) else { continue }
         match field.kind {
+            .Asset(c) => {
+                let ref = asset_reference(fv, "", c)
+                if assets.get_view(ref.asset_id) is .Some(asset) {
+                    w.key(field.key)
+                    write_asset(mut w, ref, asset, false)
+                }
+            },
             .EntryRef(c) => {
                 if !c.multiple {
                     if fv is .Str { value: tid } {
@@ -3264,7 +3315,7 @@ priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value:
             },
             .Record(nested) => {
                 w.key(field.key)
-                write_redacted_record(mut w, nested, fv, visible_ids, depth + 1)
+                write_redacted_record(mut w, nested, fv, visible_ids, assets, depth + 1)
             },
             .Composition(c) => {
                 w.key(field.key)
@@ -3286,14 +3337,14 @@ priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value:
                     match (find_part_kind(c.parts, k_str), lookup_object_field(item, "value")) {
                         (.Some(part_idx), .Some(v_val)) => {
                             let part_fields = c.parts[part_idx].fields
-                            if record_has_missing_required_ref(part_fields, v_val, visible_ids, depth + 1) {
+                            if record_has_missing_required_ref(part_fields, v_val, visible_ids, assets, depth + 1) {
                                 continue
                             }
                             w.begin_object()
                             w.field_str("id", pid)
                             w.field_str("kind", k_str)
                             w.key("value")
-                            write_redacted_record(mut w, part_fields, v_val, visible_ids, depth + 1)
+                            write_redacted_record(mut w, part_fields, v_val, visible_ids, assets, depth + 1)
                             w.end_object()
                         },
                         (_, .Some(v_val)) => {
@@ -3311,7 +3362,7 @@ priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value:
             },
             .RichText(_) => {
                 w.key(field.key)
-                write_redacted_rich_text(mut w, fv, visible_ids)
+                write_redacted_rich_text(mut w, fv, visible_ids, assets)
             },
             _ => {
                 w.key(field.key)
@@ -3329,16 +3380,18 @@ priv fn write_redacted_record(mut w: std.json.Writer, fields: Vec<Field>, value:
 /// - Composition Parts whose required single `entry_ref` target (such as a `reusable_ref` Part)
 ///   is invisible are omitted entirely from the Composition array.
 /// - Invisible `rich_text` `entry_link` nodes are unwrapped into their plain inline `children`.
-pub fn Schema.redact_references_value(schema: Schema, value: std.json.Value, visible_ids: Set<str>) -> str {
+pub fn Schema.redact_references_value(schema: Schema, value: std.json.Value, visible_ids: Set<str>,
+    assets: Map<str, AssetMetadata> = Map.new()) -> str {
     let w = std.json.Writer.new()
-    write_redacted_record(mut w, schema.fields, value, visible_ids, 0)
+    write_redacted_record(mut w, schema.fields, value, visible_ids, assets, 0)
     w.finish()
 }
 
 /// Strictly parse `raw` and redact all references whose target IDs are absent from `visible_ids`.
-pub fn Schema.redact_references(schema: Schema, raw: str, visible_ids: Set<str>) -> str fails { ValidationError } {
+pub fn Schema.redact_references(schema: Schema, raw: str, visible_ids: Set<str>,
+    assets: Map<str, AssetMetadata> = Map.new()) -> str fails { ValidationError } {
     let value = parse_json_strict(raw)?
-    schema.redact_references_value(value, visible_ids)
+    schema.redact_references_value(value, visible_ids, assets)
 }
 
 /// Build a typed Composition `PartKind` that embeds a reusable Entry strictly by storing its

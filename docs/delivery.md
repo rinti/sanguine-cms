@@ -10,8 +10,10 @@ and returns the same status and headers without a body.
 | [`/v1/delivery/entries`](#browse-published-entries) | A page of published Entries. Optional `type`, `parent_id`, `expand`, `limit`, `cursor`. |
 | [`/v1/delivery/resolve?path=/guide`](#resolve-a-path) | One published Entry by path. Optional `expand` (`0`–`3`). |
 | [`/v1/delivery/search?q=guide`](#search-published-entries) | Ranked full-text search across public searchable fields. Required `q`, optional `type`, `limit`, `cursor`. |
+| `/v1/delivery/assets/{id}` | [Released original bytes](#deliver-released-media). |
+| `/v1/delivery/assets/{id}/variants/{preset}` | Released image derivative using `thumb`, `card` or `hero`. |
 
-The service returns JSON and leaves rendering to the client.
+Entry and search routes return JSON. Clients handle rendering.
 
 ## Credentials and migration
 
@@ -43,7 +45,7 @@ pre-alpha.
 
 ## Published JSON
 
-A full read returns `200 application/json` with `Cache-Control: public, no-cache`.
+A full JSON read returns `200 application/json` with `Cache-Control: public, no-cache`.
 The [complete example](delivery-example.json) shows a `linked_article` v2
 with two levels of Composition, deliberately unsorted Part IDs and a
 rich-text link. The example uses short IDs for readability. The HTTP and
@@ -74,11 +76,45 @@ published. Restrictions and archival apply at every level, including the
 root. A request already reading its snapshot can finish after a concurrent
 change. The next request sees the committed change.
 
+## Deliver released media
+
+Use the same Space-bound delivery service credential for both binary
+routes. Run the [media migration](media.md#link-media-to-entries) before
+starting the service. An asset must be active, explicitly released and
+referenced by at least one currently visible published revision in a public
+field. Every read checks this condition, including conditional requests
+and cached variants. Missing, foreign, unreleased, hidden and draft-only
+assets return the same `404 not_found`. A PDF has no variants. Unknown
+presets also return 404.
+
+Detail, path, browse and expanded Entries replace each available asset
+field or image block with `asset_id`, `mime_type`, `width`, `height`,
+`alt_text`, `attribution`, `source_version` and `variants`. An image block
+keeps `type: image`. A selected `preset` is retained. The effective
+`alt_text` includes the local override. Each variant gives a preset, MIME
+type and relative delivery URL. PDF dimensions are null and its variants
+array is empty. The schema limits which presets appear in the array.
+Release applies to the original and all named image derivatives.
+
+Omitted assets leave no ID, override or placeholder. A Part with an
+unavailable required asset disappears. A draft replacement leaves the
+published image visible until republication. Withdrawal, replacement or a
+restricted ancestor removes access once the last visible reference is gone.
+An unreleased draft may still be inspected through [preview](preview.md).
+
+Originals retain their embedded metadata. Derivatives use the
+[bounded transform pipeline](media.md#bounded-image-variants). A successful
+read returns the file MIME type and `X-Content-Type-Options: nosniff`.
+Strong binary tags cover the Space, asset ID, asset version (including
+focal changes), original or preset selector and actual bytes. Revalidate
+even when the Entry revision ID is unchanged. Library metadata and
+release changes can change delivery immediately without an Entry webhook.
+
 ## Revalidate cached responses
 
-On all four routes, save the quoted `ETag` with the exact request URL,
+On all delivery routes, save the quoted `ETag` with the exact request URL,
 credential context and response body. Send it back in `If-None-Match` on
-the next GET or HEAD. The server generates a strong SHA-256 tag from the
+the next GET or HEAD. For JSON, the server generates a strong SHA-256 tag from the
 Space ID, its current `policy_version` and every byte of the selected JSON,
 including page cursors, search hits and the complete `included` map.
 
@@ -421,7 +457,7 @@ Only public searchable fields of visible published revisions are indexed:
 Private (`public: false`) fields (including `internal_notes`,
 `author.internal_email`, `review_note`, and `internal_note`), technical
 non-plain text fields (`slug`, `url`), non-text fields (`integer`,
-`boolean`, `enum`, `entry_ref`), draft-only edits, private discussions,
+`boolean`, `enum`, `entry_ref`, `asset`), image blocks and alt overrides, draft-only edits, private discussions,
 unpublished Entries, archived Entries, and restricted Entries (or Entries
 beneath a restricted or unpublished non-root ancestor) are never indexed.
 
@@ -588,6 +624,7 @@ PY
 Run `blood test`, `python3 -B tests/test_delivery.py`,
 `python3 -B tests/test_delivery_browse.py`,
 `python3 -B tests/test_delivery_links.py`,
+`python3 -B tests/test_media_links.py`,
 `python3 -B tests/test_search.py`,
 `python3 -B tests/test_webhooks.py` and
 `(cd mcp && npm test)` for the regression suite.

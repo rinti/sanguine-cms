@@ -137,6 +137,7 @@ priv fn persist_upgraded_draft(
         let id = new_id(mut tx)?
         append_revision(mut tx, current.key, id, current.type_key, next_draft)?
         insert_entry_references(mut tx, current.key, id, refs)?
+        index_assets(mut tx, registry, current.key, id, current.type_key, next_draft, .None)?
         advance_draft(mut tx, current, id, next_draft.slug, next_draft.title)?
         let saved = read(mut tx, current.key)?
         record(mut tx, saved, "entry.schema_upgrade", actor_id, request_id, .None)?

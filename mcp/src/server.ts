@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { RESOURCES, ENTRY_TEMPLATES, TOOLS, type AuthRequirement, type ToolDefinition } from "./catalog.js";
 import type { Config } from "./config.js";
-import type { SanguineHttpClient } from "./http.js";
+import type { BinaryPayload, SanguineHttpClient } from "./http.js";
 import {
   extractInlineSecrets,
   redactDiagnosticText,
@@ -408,15 +408,9 @@ export class McpServer {
         rawBody: rawBytes,
         contentType,
       });
-    } else if (kind === "binary-download") {
+    } else if (kind === "binary-download" || kind === "query") {
       result = await this.#client.request({
-        method: tool.method,
-        path: resolvedPath,
-        auth: tool.auth,
-        responseMode: "binary",
-      });
-    } else if (kind === "query") {
-      result = await this.#client.request({
+        ...(kind === "binary-download" ? { responseMode: "binary" } : {}),
         ...(tool.auth === "delivery" && typeof validated.if_none_match === "string"
           ? { ifNoneMatch: validated.if_none_match } : {}),
         method: tool.method,
@@ -489,6 +483,22 @@ export class McpServer {
     const validator = isPlainObject(params._meta) ? params._meta.if_none_match : undefined;
     if (validator !== undefined && typeof validator !== "string") {
       return this.#err(id, ERR_INVALID_PARAMS, "Expected a string if_none_match");
+    }
+    const usage = /^sanguine:\/\/assets\/([A-Za-z0-9_-]{1,128})\/usage(\?[^#\s]*)?$/.exec(uri);
+    if (usage) {
+      return this.#readApiResource(id, uri, `/v1/manage/assets/${usage[1]}/usage${usage[2] ?? ""}`, "manage");
+    }
+    const asset = /^sanguine:\/\/delivery\/assets\/([A-Za-z0-9_-]{1,128})(\/variants\/(?:thumb|card|hero))?$/.exec(uri);
+    if (asset) {
+      const result = await this.#client.request<BinaryPayload>({
+        method: "GET", path: `/v1/delivery/assets/${asset[1]}${asset[2] ?? ""}`,
+        auth: "delivery", responseMode: "binary", ...(validator !== undefined ? { ifNoneMatch: validator } : {}),
+      });
+      if (!result.ok) return this.#err(id, ERR_SERVER, result.error.message, { error: result.error });
+      return this.#ok(id, {
+        _meta: { etag: result.etag, status: result.status },
+        contents: result.status === 304 ? [] : [{ uri, mimeType: result.data.content_type, blob: result.data.content_base64 }],
+      });
     }
     // Forward only the query to a fixed delivery endpoint. The API decodes
     // it once and rejects duplicates and unrecognized parameters.

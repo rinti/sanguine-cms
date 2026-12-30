@@ -6,7 +6,8 @@ priv const DELIVERY_RESOLVE: u32 = 62
 priv const DELIVERY_SEARCH: u32 = 63
 
 priv fn delivery_route(route: u32) -> bool {
-    route == DELIVERY_ENTRY || route == DELIVERY_LIST || route == DELIVERY_RESOLVE || route == DELIVERY_SEARCH
+    route == DELIVERY_ASSET || route == DELIVERY_VARIANT ||
+        route == DELIVERY_ENTRY || route == DELIVERY_LIST || route == DELIVERY_RESOLVE || route == DELIVERY_SEARCH
 }
 
 priv fn search_request(raw: [u8]) -> sanguine.entries.SearchQuery fails { Fault } {

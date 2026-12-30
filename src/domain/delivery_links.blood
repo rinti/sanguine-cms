@@ -59,26 +59,31 @@ priv fn public_batch(mut db: sanguine.storage.Connection, registry: sanguine.sch
 /// Always look one hop beyond the requested depth for redaction. Stream and
 /// discard that hop, and any frontier too wide to retain before redaction.
 priv fn redact_level(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    space: str, mut level: Vec<ResolvedEntry>, visited: Set<str>, expand: bool) -> Map<str, ResolvedEntry>
+    space: str, mut level: Vec<ResolvedEntry>, visited: Set<str>, expand: bool, preview_issuer: Option<str> = .None) -> Map<str, ResolvedEntry>
     needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
     let ids: Vec<str> = []
+    let asset_ids: Vec<str> = []
     let seen = visited.clone()
     for item in level {
-        for ref in registry.extract_references(item.type_key, item.schema_version, item.content)? {
+        let .Some(schema) = registry.get(item.type_key, item.schema_version) else { fail .InvalidValue }
+        let (refs, media) = schema.extract_links(item.content)?
+        for ref in media { asset_ids.push(ref.asset_id.clone()) }
+        for ref in refs {
             if seen.insert(ref.target_entry_id.clone()) { ids.push(ref.target_entry_id.clone()) }
         }
     }
     let visible = visited.clone()
     let candidates = public_batch(mut db, registry, space, ids, mut visible, expand && ids.len() <= DELIVERY_MAX_TARGETS)?
+    let assets = asset_batch(mut db, space, asset_ids, preview_issuer.is_none(), preview_issuer)?
     for item in mut level {
         let .Some(schema) = registry.get(item.type_key, item.schema_version) else { fail .InvalidValue }
-        item.content = schema.redact_references(item.content, visible)?
+        item.content = schema.redact_references(item.content, visible, assets)?
     }
     candidates
 }
 
 priv fn expand_public(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
-    space: str, mut roots: Vec<ResolvedEntry>, depth: u64) -> Vec<ResolvedEntry>
+    space: str, mut roots: Vec<ResolvedEntry>, depth: u64, preview_issuer: Option<str> = .None) -> Vec<ResolvedEntry>
     needs { sanguine.storage.SQLite } fails { Error, DeliveryLimit, sanguine.storage.Error, sanguine.schema.ValidationError } {
     if depth > DELIVERY_MAX_DEPTH { fail .InvalidQuery }
     let start_queries = db.query_count()
@@ -88,8 +93,10 @@ priv fn expand_public(mut db: sanguine.storage.Connection, registry: sanguine.sc
     let level = std.mem.take(mut roots)
     let included: Vec<ResolvedEntry> = []
     let bytes: u64 = 0
+    let issuer = preview_issuer.clone()
     for hop in 0..=depth {
-        let candidates = redact_level(mut db, registry, space, mut level, visited, hop < depth)?
+        let candidates = redact_level(mut db, registry, space, mut level, visited, hop < depth, issuer)?
+        issuer = .None
         let next: Vec<str> = []
         for item in level {
             bytes += item.content.len()
@@ -119,6 +126,7 @@ priv fn expand_public(mut db: sanguine.storage.Connection, registry: sanguine.sc
             level.push(item)
         }
     }
-    if db.query_count() - start_queries > 2 * depth + 1 { fail .InvalidValue }
+    // At most one extra metadata query per frontier, including the roots.
+    if db.query_count() - start_queries > 3 * depth + 2 { fail .InvalidValue }
     included
 }

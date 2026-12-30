@@ -116,9 +116,12 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_create_folder` | `createFolder` | `POST /v1/manage/folders` | `false` | `false` | `false` | Create a media folder with `name` and optional `parent_id`. |
 | `sanguine_list_assets` | `listAssets` | `GET /v1/manage/assets` | `true` | `false` | `true` | List authorized media assets filtered by `folder_id`, `q`, `include_archived`, `limit` and `offset`. |
 | `sanguine_upload_asset` | `uploadAsset` | `POST /v1/manage/assets` | `false` | `false` | `false` | Upload a base64-encoded PNG, JPEG, WebP or PDF into `folder_id` with magic-byte verification. |
+| `sanguine_get_asset_usage` | `getAssetUsage` | `GET /v1/manage/assets/{id}/usage` | `true` | `false` | `true` | Read [filtered usage](media.md#link-media-to-entries) with optional `scope`, `limit` and `offset`. |
+| `sanguine_get_published_asset` | `getPublishedAsset` | `GET /v1/delivery/assets/{id}` | `true` | `false` | `true` | Read a [released original](delivery.md#deliver-released-media) as base64. |
+| `sanguine_get_published_asset_variant` | `getPublishedAssetVariant` | `GET /v1/delivery/assets/{id}/variants/{preset}` | `true` | `false` | `true` | Read a released image derivative as base64. |
 | `sanguine_get_asset` | `getAsset` | `GET /v1/manage/assets/{id}` | `true` | `false` | `true` | Read metadata for one authorized media asset. |
-| `sanguine_update_asset` | `updateAsset` | `PATCH /v1/manage/assets/{id}` | `false` | `false` | `false` | Update `alt_text`, `attribution`, `filename`, `folder_id`, or focal point (`focal_x`, `focal_y`) guarded by expected `version`. |
-| `sanguine_archive_asset` | `archiveAsset` | `POST /v1/manage/assets/{id}/archive` | `false` | `true` | `false` | Archive an active media asset guarded by expected `version`. |
+| `sanguine_update_asset` | `updateAsset` | `PATCH /v1/manage/assets/{id}` | `false` | `false` | `false` | Update `alt_text`, `attribution`, `filename`, `folder_id`, `public_release` (folder `media` and Space `publish`) or focal point (`focal_x`, `focal_y`) guarded by expected `version`. |
+| `sanguine_archive_asset` | `archiveAsset` | `POST /v1/manage/assets/{id}/archive` | `false` | `true` | `false` | Archive an unreferenced asset by `version`. Active usage returns 409. |
 | `sanguine_download_asset_content` | `downloadAssetContent` | `GET /v1/manage/assets/{id}/content` | `true` | `false` | `true` | Download authorized raw asset bytes (returned as base64 with `content_type` and `content_disposition`). |
 | `sanguine_list_asset_variants` | `listAssetVariants` | `GET /v1/manage/assets/{id}/variants` | `true` | `false` | `true` | List bounded image transform presets, resolved dimensions, cache status, and variant URLs for an authorized image asset. |
 | `sanguine_get_asset_variant` | `getAssetVariant` | `GET /v1/manage/assets/{id}/variants/{preset}` | `true` | `false` | `true` | Generate on demand or fetch a cached metadata-stripped derivative image variant (`thumb`, `card`, `hero`) as base64. |
@@ -168,8 +171,8 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 
 ### Browse, resolve, search and expand published Entries
 
-Use `SANGUINE_DELIVERY_TOKEN` for all four delivery tools. Their results
-and all four delivery resources expose the quoted validator in
+Use `SANGUINE_DELIVERY_TOKEN` for all delivery tools. Their results
+and delivery resources expose the quoted validator in
 `result._meta.etag` and HTTP status in `result._meta.status`. For
 [conditional reads](delivery.md#revalidate-cached-responses), pass the
 saved string as the optional tool argument `if_none_match` or in
@@ -317,7 +320,7 @@ with `409`. See [publication rules and errors](entries.md#publish-and-withdraw).
 
 ## Resources
 
-All MCP resources are read-only and return `application/json`:
+The following fixed resources return read-only JSON.
 
 | URI | Source | Auth required | Description |
 | --- | --- | --- | --- |
@@ -339,6 +342,8 @@ Entry IDs and revision IDs. Delivery templates and tools use only
 `SANGUINE_DELIVERY_TOKEN`. If it is unset, they report `missing_credential`.
 The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 
+- `sanguine://assets/{id}/usage{?scope,limit,offset}` uses the management credential. The default `active` scope includes both heads. Use `historical` or `all` for past usage.
+- `sanguine://delivery/assets/{id}` and `sanguine://delivery/assets/{id}/variants/{preset}` return a base64 `blob` with its file MIME type, or empty `contents` on 304. The matching tools return `content_base64`, `content_type`, `content_disposition` and `byte_size`, or `{"not_modified":true}` on 304. Both check current publication and release before comparing tags.
 - `sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}` accepts the same filters, expansion depth and cursor as the list tool.
 - `sanguine://delivery/resolve{?path,expand}` accepts a query-encoded path and optional `expand` (0–3), such as `sanguine://delivery/resolve?path=%2Fguide%2Fmap&expand=1`.
 - `sanguine://delivery/search{?q,type,limit,cursor}` searches visible published Entries with the same parameters as `sanguine_search_published_entries`, such as `sanguine://delivery/search?q=field%20guide&limit=10`.

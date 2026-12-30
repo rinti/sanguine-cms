@@ -120,6 +120,8 @@ const MUTATING_POLICY_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
+const ASSET_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Asset ID in this Space." };
+const VALIDATOR: JsonSchema = { type: "string", minLength: 1, maxLength: 1024, description: "Quoted ETag from result._meta.etag." };
 const ENTRY_ID: JsonSchema = { type: "string", minLength: 1, maxLength: 128, description: "Entry ID in the authenticated Space." };
 const DISCUSSION_BODY: JsonSchema = {
   type: "string", minLength: 1, maxLength: 4000, description: "Nonblank plain text up to 4000 UTF-8 bytes.",
@@ -652,7 +654,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_update_asset",
-    description: "Update alt_text, attribution, filename, folder_id, or focal point coordinates on an active asset guarded by expected version.",
+    description: "Update alt_text, attribution, filename, folder_id, public_release, or focal point coordinates on an active asset guarded by expected version.",
     operationId: "updateAsset",
     method: "PATCH",
     path: "/v1/manage/assets/{id}",
@@ -673,6 +675,10 @@ export const TOOLS: readonly ToolDefinition[] = [
           type: "integer",
           minimum: 1,
           description: "Expected current asset version for optimistic concurrency.",
+        },
+        public_release: {
+          type: "boolean",
+          description: "Permit public delivery while visibly published. Requires folder media and Space publish.",
         },
         alt_text: {
           type: "string",
@@ -710,6 +716,45 @@ export const TOOLS: readonly ToolDefinition[] = [
       },
     },
     annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_asset_usage",
+    description: "List authorized revision references to an asset. Defaults to active draft and published usage.",
+    operationId: "getAssetUsage",
+    method: "GET", path: "/v1/manage/assets/{id}/usage", auth: "manage", requestKind: "query",
+    pathParams: ["id"], queryParams: ["scope", "limit", "offset"],
+    inputSchema: {
+      type: "object", required: ["id"], additionalProperties: false,
+      properties: {
+        id: ASSET_ID, scope: { type: "string", enum: ["active", "historical", "all"] },
+        limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0 },
+      },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_published_asset",
+    description: "Read original bytes of a released, publicly referenced asset as base64.",
+    operationId: "getPublishedAsset",
+    method: "GET", path: "/v1/delivery/assets/{id}", auth: "delivery", requestKind: "binary-download",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object", required: ["id"], additionalProperties: false,
+      properties: { id: ASSET_ID, if_none_match: VALIDATOR },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "sanguine_get_published_asset_variant",
+    description: "Read a metadata-stripped derivative of a released, publicly referenced image as base64.",
+    operationId: "getPublishedAssetVariant",
+    method: "GET", path: "/v1/delivery/assets/{id}/variants/{preset}", auth: "delivery", requestKind: "binary-download",
+    pathParams: ["id", "preset"],
+    inputSchema: {
+      type: "object", required: ["id", "preset"], additionalProperties: false,
+      properties: { id: ASSET_ID, preset: { type: "string", enum: VARIANT_PRESETS }, if_none_match: VALIDATOR },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "sanguine_archive_asset",
@@ -1798,6 +1843,9 @@ export const RESOURCES: readonly ResourceDefinition[] = [
 ];
 
 export const ENTRY_TEMPLATES = [
+  { uriTemplate: "sanguine://assets/{id}/usage{?scope,limit,offset}", name: "Asset usage", mimeType: "application/json" },
+  { uriTemplate: "sanguine://delivery/assets/{id}", name: "Published asset" },
+  { uriTemplate: "sanguine://delivery/assets/{id}/variants/{preset}", name: "Published image variant" },
   { uriTemplate: "sanguine://delivery/entries{?type,parent_id,expand,limit,cursor}", name: "Browse published Entries", mimeType: "application/json" },
   { uriTemplate: "sanguine://delivery/resolve{?path,expand}", name: "Resolve published path", mimeType: "application/json" },
   { uriTemplate: "sanguine://delivery/search{?q,type,limit,cursor}", name: "Search published Entries", mimeType: "application/json" },

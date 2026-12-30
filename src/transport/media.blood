@@ -10,6 +10,9 @@ priv const ASSET_ARCHIVE: u32 = 17
 priv const ASSET_CONTENT: u32 = 18
 priv const ASSET_VARIANTS: u32 = 19
 priv const ASSET_VARIANT: u32 = 20
+priv const ASSET_USAGE: u32 = 80
+priv const DELIVERY_ASSET: u32 = 81
+priv const DELIVERY_VARIANT: u32 = 82
 
 priv const STREAM_CHUNK_BYTES: u64 = 65536
 
@@ -139,6 +142,7 @@ priv fn decode_asset_patch(body: [u8]) -> sanguine.media.AssetUpdate fails { Fau
     let folder_id: Option<str> = .None
     let focal_x: Option<f64> = .None
     let focal_y: Option<f64> = .None
+    let public_release: Option<bool> = .None
     loop {
         let next = obj.next_field() catch { _ => fail .BadRequest }
         let .Some(field) = next else { break }
@@ -164,6 +168,10 @@ priv fn decode_asset_patch(body: [u8]) -> sanguine.media.AssetUpdate fails { Fau
                 if folder_id.is_some() { fail .BadRequest }
                 folder_id = .Some(field.value.as_str() catch { _ => fail .BadRequest })
             },
+            "public_release" => {
+                if public_release.is_some() { fail .BadRequest }
+                public_release = .Some(field.value.as_bool() catch { _ => fail .BadRequest })
+            },
             "focal_x" => {
                 if focal_x.is_some() { fail .BadRequest }
                 let n = field.value.as_f64() catch { _ => fail .BadRequest }
@@ -180,7 +188,7 @@ priv fn decode_asset_patch(body: [u8]) -> sanguine.media.AssetUpdate fails { Fau
         }
     }
     let .Some(v) = version else { fail .BadRequest }
-    sanguine.media.AssetUpdate { version: v, alt_text, attribution, filename, folder_id, focal_x, focal_y }
+    sanguine.media.AssetUpdate { version: v, alt_text, attribution, filename, folder_id, focal_x, focal_y, public_release }
 }
 
 priv fn decode_version_body(body: [u8]) -> i64 fails { Fault } {
@@ -209,7 +217,7 @@ priv fn decode_version_body(body: [u8]) -> i64 fails { Fault } {
 
 priv fn media_request(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
     req: http.Request, media_dir: str, max_upload_bytes: u64, variants: sanguine.media.VariantFlight,
-    request_id: str) -> http.Response
+    request_id: str, registry: sanguine.schema.Registry) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { Fault, sanguine.media.Error, sanguine.storage.Error } {
     match req.route_id {
@@ -304,6 +312,41 @@ priv fn media_request(mut db: sanguine.storage.Connection, actor: sanguine.ident
             )?
             http.Response.json(201, created)
         },
+        DELIVERY_ASSET | DELIVERY_VARIANT => {
+            if !req.query().is_empty() { fail Fault.BadRequest }
+            let .Some(id) = req.param(0) else { fail Fault.NotFound }
+            let preset: Option<str> = if req.route_id == DELIVERY_VARIANT {
+                let .Some(name) = req.param(1) else { fail Fault.NotFound }
+                .Some(name.clone())
+            } else { .None }
+            let out = sanguine.media.deliver_asset(mut db, registry, actor, media_dir, id, preset, max_upload_bytes, variants)?
+            let response = if if_none_match_matches(req.header("If-None-Match") ?? "", out.etag) {
+                http.Response { status: 304, content_type: "", headers: "", body: .Empty }
+            } else {
+                http.Response.bytes(200, move out.bytes).with_content_type(out.mime_type)
+            }
+            response.with_header("ETag", out.etag)
+                .with_header("Cache-Control", "public, no-cache")
+                .with_header("Vary", "Authorization")
+        },
+        ASSET_USAGE => {
+            let .Some(id) = req.param(0) else { fail Fault.NotFound }
+            let scope = "active"
+            let limit: i64 = 50
+            let offset: i64 = 0
+            let seen: Set<str> = Set.new()
+            for pair in parse_query_str(req.query())? {
+                let (key, value) = pair
+                if !seen.insert(key.clone()) { fail Fault.BadRequest }
+                match key {
+                    "scope" => scope = value.clone(),
+                    "limit" => limit = parse_i64_strict(value)?,
+                    "offset" => offset = parse_i64_strict(value)?,
+                    _ => fail Fault.BadRequest,
+                }
+            }
+            http.Response.json(200, sanguine.media.asset_usage(mut db, actor, id, scope, limit, offset)?)
+        },
         ASSET_GET => {
             let .Some(asset_id) = req.param(0) else { fail Fault.NotFound }
             http.Response.json(200, sanguine.media.get_asset(mut db, actor, asset_id)?)
@@ -346,11 +389,11 @@ priv fn media_request(mut db: sanguine.storage.Connection, actor: sanguine.ident
 }
 
 priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sanguine.identity.Identity,
-    req: http.Request, variants: sanguine.media.VariantFlight, request_id: str) -> http.Response
+    req: http.Request, variants: sanguine.media.VariantFlight, request_id: str, registry: sanguine.schema.Registry) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock }
     fails { Fault } {
-    let readonly = req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
-        req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
+    let readonly = delivery_route(req.route_id) || req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
+        req.route_id == ASSET_USAGE || req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
         req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT
     let access = if readonly { sanguine.storage.Access.ReadOnly } else { sanguine.storage.Access.ReadWrite }
     let db = sanguine.storage.Connection.open(path, access) catch { _ => fail .Internal }
@@ -359,12 +402,12 @@ priv fn media_api(path: str, media_dir: str, max_upload_bytes: u64, actor: sangu
         if readonly {
             db.snapshot { mut tx =>
                 if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
-                media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id)?
+                media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id, registry)?
             }?
         } else {
             db.transaction { mut tx =>
                 if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
-                media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id)?
+                media_request(mut tx, actor, req, media_dir, max_upload_bytes, variants, request_id, registry)?
             }?
         }
     } catch {

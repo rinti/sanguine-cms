@@ -3,6 +3,146 @@
   "info": {"title": "Sanguine HTTP API", "version": "1.0.0"},
   "servers": [{"url": "http://127.0.0.1:8080"}],
   "paths": {
+    "/v1/delivery/assets/{id}": {
+      "parameters": [
+        {
+          "in": "header",
+          "name": "If-None-Match",
+          "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.",
+          "schema": {"type": "string"}
+        },
+        {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+      ],
+      "get": {
+        "operationId": "getPublishedAsset",
+        "security": [{"deliveryBearer": []}],
+        "summary": "Read a released original referenced by a currently visible publication",
+        "description": "All unavailable assets return 404 even on conditional requests. HEAD omits all bodies.",
+        "responses": {
+          "200": {
+            "description": "Revalidated media representation",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/DeliveryTag"},
+              "Cache-Control": {"schema": {"const": "public, no-cache"}},
+              "Vary": {"schema": {"const": "Authorization"}},
+              "X-Content-Type-Options": {"schema": {"const": "nosniff"}}
+            },
+            "content": {
+              "image/png": {"schema": {"type": "string", "format": "binary"}},
+              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+              "image/webp": {"schema": {"type": "string", "format": "binary"}},
+              "application/pdf": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getPublishedAssetHeaders",
+        "security": [{"deliveryBearer": []}],
+        "summary": "Read a released original referenced by a currently visible publication",
+        "description": "All unavailable assets return 404 even on conditional requests. HEAD omits all bodies.",
+        "responses": {
+          "200": {
+            "description": "Revalidated media representation",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/DeliveryTag"},
+              "Cache-Control": {"schema": {"const": "public, no-cache"}},
+              "Vary": {"schema": {"const": "Authorization"}},
+              "X-Content-Type-Options": {"schema": {"const": "nosniff"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/delivery/assets/{id}/variants/{preset}": {
+      "parameters": [
+        {
+          "in": "header",
+          "name": "If-None-Match",
+          "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.",
+          "schema": {"type": "string"}
+        },
+        {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+        {"in": "path", "name": "preset", "required": true, "schema": {"enum": ["thumb", "card", "hero"]}}
+      ],
+      "get": {
+        "operationId": "getPublishedAssetVariant",
+        "security": [{"deliveryBearer": []}],
+        "summary": "Read a released image variant referenced by a currently visible publication",
+        "description": "All unavailable assets return 404 even on conditional requests. HEAD omits all bodies.",
+        "responses": {
+          "200": {
+            "description": "Revalidated media representation",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/DeliveryTag"},
+              "Cache-Control": {"schema": {"const": "public, no-cache"}},
+              "Vary": {"schema": {"const": "Authorization"}},
+              "X-Content-Type-Options": {"schema": {"const": "nosniff"}}
+            },
+            "content": {
+              "image/png": {"schema": {"type": "string", "format": "binary"}},
+              "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+              "image/webp": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getPublishedAssetVariantHeaders",
+        "security": [{"deliveryBearer": []}],
+        "summary": "Read a released image variant referenced by a currently visible publication",
+        "description": "All unavailable assets return 404 even on conditional requests. HEAD omits all bodies.",
+        "responses": {
+          "200": {
+            "description": "Revalidated media representation",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "ETag": {"$ref": "#/components/headers/DeliveryTag"},
+              "Cache-Control": {"schema": {"const": "public, no-cache"}},
+              "Vary": {"schema": {"const": "Authorization"}},
+              "X-Content-Type-Options": {"schema": {"const": "nosniff"}}
+            }
+          },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"},
+          "422": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/delivery/entries": {
       "parameters": [
         {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
@@ -604,7 +744,7 @@
       },
       "patch": {
         "operationId": "updateAsset",
-        "summary": "Update asset alt_text, attribution, filename, folder_id, or focal point guarded by expected version",
+        "summary": "Update asset metadata, focal point or public_release guarded by version",
         "security": [{"bearer": []}],
         "parameters": [
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
@@ -627,10 +767,41 @@
         }
       }
     },
+    "/v1/manage/assets/{id}/usage": {
+      "parameters": [
+        {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+        {"in": "query", "name": "scope", "schema": {"enum": ["active", "historical", "all"], "default": "active"}},
+        {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+        {"in": "query", "name": "offset", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+      ],
+      "get": {
+        "operationId": "getAssetUsage",
+        "security": [{"bearer": []}],
+        "summary": "List asset references with folder media and source view_draft checks before pagination",
+        "responses": {
+          "200": {
+            "description": "Revision edges by active state, Entry, revision and JSON Pointer",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AssetUsagePage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      },
+      "head": {
+        "operationId": "getAssetUsageHeaders",
+        "security": [{"bearer": []}],
+        "responses": {"default": {"description": "Same status and headers as GET without a response body"}}
+      }
+    },
     "/v1/manage/assets/{id}/archive": {
       "post": {
         "operationId": "archiveAsset",
-        "summary": "Archive an active media asset guarded by expected version",
+        "summary": "Archive an unreferenced asset by version. Active draft or published usage returns 409",
         "security": [{"bearer": []}],
         "parameters": [
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1}}
@@ -2002,7 +2173,7 @@
       },
       "DeliveryTag": {
         "required": true,
-        "description": "Strong validator over the full public representation including expanded entries, Space ID and policy version.",
+        "description": "Strong validator over the Space and representation. Includes policy version for JSON, or asset ID, source version, transform and bytes for media.",
         "schema": {"type": "string"}
       },
       "ETag": {
@@ -2068,7 +2239,7 @@
           "title": {"type": "string"},
           "published_at_ms": {"type": "integer", "format": "int64", "description": "UTC Unix milliseconds of this publication"},
           "revision_id": {"type": "string"},
-          "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references"},
+          "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references. Released asset fields and image blocks use PublicAsset"},
           "included": {"$ref": "#/components/schemas/PublicIncludedMap"}
         }
       },
@@ -2086,7 +2257,7 @@
           "title": {"type": "string"},
           "published_at_ms": {"type": "integer", "format": "int64", "description": "UTC Unix milliseconds of this publication"},
           "revision_id": {"type": "string"},
-          "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references"}
+          "content": {"type": "object", "description": "Only public fields of this schema version, with ordered Parts, structured rich text and visible references. Released asset fields and image blocks use PublicAsset"}
         }
       },
       "PublicSearchHighlight": {
@@ -2311,12 +2482,98 @@
           "parent_id": {"type": ["string", "null"]}
         }
       },
+      "AssetUsage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_entry_id", "source_revision_id", "asset_id", "field_path", "in_draft", "in_published", "active"],
+        "properties": {
+          "source_entry_id": {"type": "string"},
+          "source_revision_id": {"type": "string"},
+          "asset_id": {"type": "string"},
+          "field_path": {"type": "string"},
+          "in_draft": {"type": "boolean"},
+          "in_published": {"type": "boolean"},
+          "active": {"type": "boolean"}
+        }
+      },
+      "AssetUsagePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "limit", "offset", "has_more"],
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/AssetUsage"}},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+          "offset": {"type": "integer", "minimum": 0},
+          "has_more": {"type": "boolean"}
+        }
+      },
+      "AssetConstraints": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["allowed_mime_types"],
+        "properties": {
+          "allowed_mime_types": {"type": "array", "items": {"enum": ["image/png", "image/jpeg", "image/webp", "application/pdf"]}, "minItems": 1, "uniqueItems": true},
+          "required_alt": {"type": "boolean"},
+          "presets": {"type": "array", "items": {"enum": ["thumb", "card", "hero"]}, "uniqueItems": true}
+        }
+      },
+      "AssetLink": {
+        "oneOf": [
+          {"type": "string", "minLength": 1, "maxLength": 128},
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["asset_id"],
+            "properties": {
+              "asset_id": {"type": "string", "minLength": 1, "maxLength": 128},
+              "alt_override": {"type": "string", "maxLength": 2000},
+              "preset": {"enum": ["thumb", "card", "hero"]}
+            }
+          }
+        ]
+      },
+      "ImageBlock": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "asset_id"],
+        "properties": {
+          "type": {"const": "image"},
+          "asset_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "alt_override": {"type": "string", "maxLength": 2000},
+          "preset": {"enum": ["thumb", "card", "hero"]}
+        }
+      },
+      "PublicAsset": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["asset_id", "mime_type", "width", "height", "alt_text", "attribution", "source_version", "variants"],
+        "properties": {
+          "asset_id": {"type": "string"},
+          "mime_type": {"enum": ["image/png", "image/jpeg", "image/webp", "application/pdf"]},
+          "width": {"type": ["integer", "null"], "minimum": 1},
+          "height": {"type": ["integer", "null"], "minimum": 1},
+          "alt_text": {"type": "string"},
+          "attribution": {"type": "string"},
+          "source_version": {"type": "integer", "minimum": 1},
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["preset", "mime_type", "url"],
+              "properties": {"preset": {"enum": ["thumb", "card", "hero"]}, "mime_type": {"type": "string"}, "url": {"type": "string"}}
+            }
+          },
+          "type": {"const": "image"},
+          "preset": {"enum": ["thumb", "card", "hero"]}
+        }
+      },
       "Asset": {
         "type": "object",
         "required": [
           "id", "space_id", "folder_id", "filename", "mime_type", "byte_size",
           "sha256", "width", "height", "focal_x", "focal_y", "alt_text", "attribution", "version",
-          "archived_at", "created_by", "created_ms", "updated_ms"
+          "public_release", "archived_at", "created_by", "created_ms", "updated_ms"
         ],
         "additionalProperties": false,
         "properties": {
@@ -2326,6 +2583,7 @@
           "filename": {"type": "string"},
           "mime_type": {"enum": ["image/png", "image/jpeg", "image/webp", "application/pdf"]},
           "byte_size": {"type": "integer", "minimum": 1, "format": "int64"},
+          "public_release": {"type": "boolean", "default": false},
           "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
           "width": {"type": ["integer", "null"], "minimum": 1},
           "height": {"type": ["integer", "null"], "minimum": 1},
@@ -2356,6 +2614,7 @@
         "required": ["version"],
         "additionalProperties": false,
         "properties": {
+          "public_release": {"type": "boolean", "description": "Requires folder media and Space publish. Makes original bytes eligible for delivery while publicly referenced."},
           "version": {"type": "integer", "minimum": 1, "format": "int64"},
           "alt_text": {"type": "string", "maxLength": 2000},
           "attribution": {"type": "string", "maxLength": 1000},
@@ -2935,12 +3194,12 @@
           "key": {"type": "string"},
           "label": {"type": "string"},
           "help": {"type": "string"},
-          "kind": {"enum": ["text", "integer", "boolean", "enum", "record", "composition", "rich_text", "entry_ref"]},
+          "kind": {"enum": ["text", "integer", "boolean", "enum", "record", "composition", "rich_text", "entry_ref", "asset"]},
           "required": {"type": "boolean"},
           "public": {"type": "boolean"},
           "editable": {"type": "boolean"},
           "default": {},
-          "constraints": {"type": "object", "additionalProperties": true}
+          "constraints": {"type": "object", "additionalProperties": true, "description": "Asset fields use AssetConstraints and AssetLink. Rich text blocks may include ImageBlock when image is enabled."}
         }
       },
       "PermittedSchema": {
@@ -3112,6 +3371,10 @@
                   "missing_transform": 422,
                   "downgrade_not_allowed": 422,
                   "transform_cycle": 422,
+                  "invalid_asset_ref": 422,
+                  "disallowed_mime_type": 422,
+                  "required_alt": 422,
+                  "invalid_preset": 422,
                   "invalid_entry_ref": 422,
                   "disallowed_target_type": 422,
                   "non_reusable_target": 422,

@@ -297,7 +297,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 67);
+  assert.equal(toolsList.result.tools.length, 70);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -592,7 +592,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 12);
+  assert.equal(templates.result.resourceTemplates.length, 15);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -2006,4 +2006,70 @@ test("stdio MCP server issues and idempotently revokes short-lived preview grant
   assert.ok(!previewMcp.rawStderr.join("").includes(exGrant.secret));
   assert.ok(!previewMcp.rawStderr.join("").includes(hubGrant.secret));
   assert.ok(!previewMcp.rawStderr.join("").includes(candGrant.secret));
+});
+
+test("media usage and conditional binary delivery follow publication and release", async (t) => {
+  const srv = await setupServer(t);
+  const service = srv.manage("provision", "--kind", "service", "--name", "Website");
+  const client = new StdioMcpClient({
+    ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: srv.issue(srv.owner).token,
+    SANGUINE_DELIVERY_TOKEN: srv.issue(service, "delivery").token,
+  }, srv.secrets);
+  t.after(() => client.close());
+  await client.initialize();
+  const call = async (name, args, status) => {
+    const { isError, payload } = await client.callTool(`sanguine_${name}`, args);
+    assert.equal(isError, !!status, JSON.stringify(payload.error));
+    if (status) assert.equal(payload.error.status, status);
+    return payload;
+  };
+  const folder = await call("create_folder", { name: "Images" });
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const upload = async (filename) => {
+    const a = await call("upload_asset", {
+      folder_id: folder.id, filename, content_type: "image/png", content_base64: png, alt_text: "Map",
+    });
+    assert.equal(a.public_release, false);
+    return call("update_asset", { id: a.id, version: a.version, public_release: true });
+  };
+  const a = await upload("first.png");
+  const b = await upload("next.png");
+  const content = (asset) => ({ title: "Atlas", body: { version: 1, blocks: [{ type: "image", asset_id: asset.id }] } });
+  const create = (slug, asset) => call("create_entry", { type_key: "rich_article", slug, title: slug, content: content(asset) });
+  const publish = (e) => call("publish_entry", { id: e.id, expected_version: e.version, revision_id: e.draft_revision_id });
+  const withdraw = (e) => call("withdraw_entry", { id: e.id, expected_version: e.version, revision_id: e.published_revision_id });
+  const draft = await create("guide", a);
+  const usage = await call("get_asset_usage", { id: a.id, scope: "active", limit: 1 });
+  assert.equal(usage.items[0].in_draft, true);
+  const read = (uri, tag) => client.request("resources/read", { uri, ...(tag ? { _meta: { if_none_match: tag } } : {}) });
+  const edges = await read(`sanguine://assets/${a.id}/usage?limit=1`);
+  assert.deepEqual(JSON.parse(edges.result.contents[0].text), usage);
+  await call("archive_asset", { id: a.id, version: a.version }, 409);
+  await call("get_published_asset", { id: a.id }, 404);
+  const live = await publish(draft);
+  for (const variant of [false, true]) {
+    const uri = `sanguine://delivery/assets/${a.id}${variant ? "/variants/thumb" : ""}`;
+    const name = variant ? "sanguine_get_published_asset_variant" : "sanguine_get_published_asset";
+    const args = { id: a.id, ...(variant ? { preset: "thumb" } : {}) };
+    const initial = (await client.request("tools/call", { name, arguments: args })).result;
+    const tag = initial._meta.etag;
+    const resource = (await read(uri)).result;
+    assert.equal(resource._meta.etag, tag);
+    assert.equal(resource.contents[0].blob, JSON.parse(initial.content[0].text).content_base64);
+    assert.equal(resource.contents[0].mimeType, variant ? "image/webp" : "image/png");
+    if (!variant) assert.equal(resource.contents[0].blob, png);
+    assert.equal((await read(uri, tag)).result._meta.status, 304);
+    assert.deepEqual((await client.callTool(name, { ...args, if_none_match: tag })).payload, { not_modified: true });
+  }
+  const edit = await call("save_entry_draft", { id: live.id, expected_version: live.version, content: content(b) });
+  assert.equal((await call("get_published_asset", { id: a.id })).content_base64, png);
+  await call("get_published_asset", { id: b.id }, 404);
+  const next = await publish(edit);
+  await call("get_published_asset", { id: a.id, if_none_match: "*" }, 404);
+  assert.equal((await call("get_asset_usage", { id: a.id, scope: "historical" })).items.length, 1);
+  const shared = await publish(await create("shared", b));
+  await withdraw(next);
+  assert.equal((await call("get_published_asset", { id: b.id })).content_base64, png);
+  await withdraw(shared);
+  await call("get_published_asset", { id: b.id }, 404);
 });

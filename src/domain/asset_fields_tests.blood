@@ -1,0 +1,23 @@
+namespace sanguine.schema
+
+test "asset fields and image blocks round trip, validate and redact as typed references" {
+    let schema = rich_article_v1()
+    assert Schema.from_json(schema.to_json())? == schema
+    let doc = r#"{"title":"Map","cover":{"asset_id":"a","preset":"card"},"body":{"version":1,"blocks":[{"type":"bullet_list","children":[{"type":"list_item","children":[{"type":"image","asset_id":"b","alt_override":"North"}]}]}]},"sections":[{"id":"p","kind":"image","value":{"image":"c"}}]}"#
+    schema.validate_persisted_json(doc)?
+    let refs = schema.extract_assets(doc)?
+    assert refs.len() == 3
+    assert refs[0].constraints.required_alt
+    assert refs[1].field_path == "/body/blocks/0/children/0/children/0/asset_id"
+    assert refs[2].field_path == "/sections/0/value/image"
+    assert schema.extract_references(doc)?.is_empty()
+    let redacted = schema.redact_references(doc, Set.new())?
+    assert !redacted.contains("asset_id") && !redacted.contains("North") && !redacted.contains("cover")
+    assert redacted.contains(r#""sections":[]"#)
+    assert (try schema.validate_json(doc.replace("card", "thumb"))).is_err()
+    assert (try schema.validate_json(doc.replace("alt_override", "html"))).is_err()
+    assert (try schema.validate_json(doc.replace(r#""North""#, "false"))).is_err()
+    assert (try schema.validate_json(doc.replace(r#""asset_id":"b""#, r#""asset_id":"b","asset_id":"a""#))).is_err()
+    let bad: Option<Schema> = try Schema.from_json(schema.to_json().replace("image/jpeg", "image/svg+xml"))
+    assert bad.is_none()
+}

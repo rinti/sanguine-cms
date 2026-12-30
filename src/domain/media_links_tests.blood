@@ -1,0 +1,42 @@
+namespace sanguine.entries
+
+test "asset references protect both heads, respect release and retain historical usage" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, editor, _) = setup_manage_space(mut db)?
+        let folder = sanguine.media.create_folder(mut db, admin, "Maps")?
+        let image = sanguine.media.commit_asset(mut db, admin,
+            sanguine.media.NewAsset { folder_id: folder.id, filename: "map.png", alt_text: "Map" },
+            sanguine.media.StagedBlob {
+                storage_key: "map", blob_path: "", mime_type: "image/png", byte_size: 100,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+                width: .Some(1), height: .Some(1),
+            })?
+        assert !image.public_release
+        let draft = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "rich_article", slug: "atlas", title: "Atlas",
+            content: r#"{"title":"Map","body":{"version":1,"blocks":[]},"cover":"ID"}"#.replace("ID", image.id),
+        })?
+        let live = change_publication(mut db, reg, admin, draft.id, .Publish, 1, draft.draft_revision_id)?
+        assert !published_asset_used(mut db, reg, space, image.id)?
+        let asset = sanguine.media.update_asset(mut db, admin, image.id,
+            sanguine.media.AssetUpdate { version: 1, public_release: .Some(true) })?
+        assert asset.public_release && published_asset_used(mut db, reg, space, image.id)?
+        let saved = save_draft_managed(mut db, reg, admin, live.id, SaveDraftInput {
+            expected_version: live.version, content: r#"{"title":"Map","body":{"version":1,"blocks":[]}}"#,
+        })?
+        let page = sanguine.media.asset_usage(mut db, admin, image.id, "active", 1, 0)?
+        assert page.items.len() == 1 && page.items[0].in_published && !page.items[0].in_draft
+        assert (try { let _ = sanguine.media.asset_usage(mut db, editor, image.id, "all", 1, 0)?; false }
+            catch { sanguine.media.Error.Missing => true, _ => ? })
+        assert (try { let _ = sanguine.media.archive_asset(mut db, admin, asset.id, asset.version)?; false }
+            catch { sanguine.media.Error.Conflict => true, _ => ? })
+        let _ = change_publication(mut db, reg, admin, saved.id, .Publish, saved.version, saved.draft_revision_id)?
+        assert !published_asset_used(mut db, reg, space, image.id)?
+        let _ = sanguine.media.archive_asset(mut db, admin, asset.id, asset.version)?
+        let history = sanguine.media.asset_usage(mut db, admin, image.id, "historical", 1, 0)?
+        assert history.items.len() == 1 && history.items[0].field_path == "/cover"
+    }
+}

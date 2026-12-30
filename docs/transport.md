@@ -20,8 +20,10 @@ storage availability. HEAD returns the same headers without a body. See the [ide
 for the authenticated GET and HEAD route at `/v1/manage/me`.
 See [editorial permissions](policy.md) for the Space listing and policy POST routes.
 [Published Entry delivery](delivery.md) accepts a separate service token for
-`GET` and `HEAD` at `/v1/delivery/entries`, `/v1/delivery/entries/{id}` and
-`/v1/delivery/resolve`. Preview remains unavailable.
+`GET` and `HEAD` at `/v1/delivery/entries`, `/v1/delivery/entries/{id}`,
+`/v1/delivery/resolve`, `/v1/delivery/search` and the
+[released media routes](delivery.md#deliver-released-media).
+[Preview exchange](preview.md) requires its own separate token.
 
 ## Limits and access
 

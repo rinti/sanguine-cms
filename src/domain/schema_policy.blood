@@ -152,6 +152,7 @@ priv fn write_permitted_field(
             }
             w.end_array()
         },
+        .Asset(c) => write_asset_constraints(mut w, c),
         .RichText(c) => {
             if !c.allowed_types.is_empty() {
                 w.key("allowed_types")

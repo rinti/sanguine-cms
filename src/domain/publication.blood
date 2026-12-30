@@ -57,6 +57,19 @@ priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.sch
         fail unknown_schema_error()
     }
     schema.validate_persisted_json(rev.snapshot.content)?
+    let assets = check_asset_links(mut tx, schema, entry.key.space_id, rev.snapshot.content, .None)?
+    if !assets.is_empty() {
+        // Like Entry references, legacy untyped imports have no edges until first publication.
+        let rows = tx.query("""
+            SELECT count(*) FROM asset_references WHERE space_id=? AND source_entry_id=? AND source_revision_id=?
+            """, [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone()), .Text(rev.id.clone())])?
+        let count = integer(rows[0][0])?
+        if count == 0 {
+            insert_asset_references(mut tx, entry.key, rev.id, assets)?
+        } else if count != assets.len().to_i64() {
+            fail .InvalidDraft
+        }
+    }
     if managed {
         if !visible_chain(mut tx, entry.key, true, true)? { fail .UnpublishedParent }
         check_publication_references(mut tx, registry, entry, rev, schema)?

@@ -85,7 +85,7 @@ test "entry_ref and rich_text entry_link schema registration, canonical JSON rou
     let linked_json = sanguine.schema.linked_article_v1().to_json()
     assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"multiple":false}"#)
     assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"max_items":5,"min_items":0,"multiple":true}"#)
-    assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"blocks":["paragraph","heading","bullet_list","ordered_list","list_item"],"entry_links":true,"links":true,"marks":["emphasis","strong"],"max_chars":50000,"max_depth":8}"#)
+    assert linked_json.contains(r#""constraints":{"allowed_types":["article","linked_article"],"blocks":["paragraph","heading","bullet_list","ordered_list","list_item","image"],"entry_links":true,"links":true,"marks":["emphasis","strong"],"max_chars":50000,"max_depth":8}"#)
 
     // Round-trip through Registry.from_json and Schema.from_json.
     let reloaded = sanguine.schema.Registry.from_json(json_a)?

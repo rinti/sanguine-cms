@@ -1,0 +1,155 @@
+namespace sanguine.schema
+
+@derive(Eq, Show)
+pub struct AssetConstraints {
+    pub allowed_mime_types: Vec<str>,
+    pub required_alt: bool = false,
+    pub presets: Vec<str> = [],
+}
+
+pub struct AssetReference {
+    pub asset_id: str,
+    pub field_path: str,
+    pub constraints: AssetConstraints,
+    pub alt_override: Option<str>,
+    pub preset: Option<str>,
+}
+
+priv fn image_constraints() -> AssetConstraints {
+    AssetConstraints { allowed_mime_types: ["image/png", "image/jpeg", "image/webp"] }
+}
+
+priv fn validate_asset_constraints(c: AssetConstraints, path: str) fails { RegisterError } {
+    let seen: Set<str> = Set.new()
+    if c.allowed_mime_types.is_empty() {
+        fail .InvalidBounds { path: path.clone(), reason: "asset needs allowed MIME types" }
+    }
+    for mime in c.allowed_mime_types {
+        if !sanguine.media.allowed_mime(mime) || !seen.insert(mime.clone()) {
+            fail .InvalidBounds { path: path.clone(), reason: "unsupported or duplicate MIME type" }
+        }
+    }
+    for name in c.presets {
+        if sanguine.media.find_preset(name).is_none() || !seen.insert(name.clone()) {
+            fail .InvalidBounds { path: path.clone(), reason: "unknown or duplicate asset preset" }
+        }
+    }
+}
+
+priv fn write_asset_constraints(mut w: std.json.Writer, c: AssetConstraints) {
+    w.key("allowed_mime_types")
+    w.begin_array()
+    for mime in c.allowed_mime_types { w.str(mime) }
+    w.end_array()
+    if !c.presets.is_empty() {
+        w.key("presets")
+        w.begin_array()
+        for name in c.presets { w.str(name) }
+        w.end_array()
+    }
+    if c.required_alt { w.field_bool("required_alt", true) }
+}
+
+priv fn asset_string(value: std.json.Value, key: str) -> Option<str> {
+    if lookup_object_field(value, key) is .Some(std.json.Value.Str { value: s }) { return .Some(s) }
+    .None
+}
+
+priv fn asset_reference(value: std.json.Value, path: str, c: AssetConstraints) -> AssetReference {
+    let id = match value {
+        .Str { value: s } => s.clone(),
+        _ => asset_string(value, "asset_id") ?? "",
+    }
+    AssetReference {
+        asset_id: id, field_path: path.clone(), constraints: c.clone(),
+        alt_override: asset_string(value, "alt_override"), preset: asset_string(value, "preset"),
+    }
+}
+
+priv fn validate_asset_value(value: std.json.Value, path: str, c: AssetConstraints, image: bool)
+    fails { ValidationError } {
+    if image || !(value is .Str { .. }) {
+        let obj = object_map(value, path)?
+        let allowed: Vec<str> = ["asset_id", "alt_override", "preset"]
+        if image { allowed.push("type") }
+        reject_extra_keys(obj, allowed, path)?
+        let _ = req_str(obj, "asset_id", path)?
+        if obj.contains("alt_override") {
+            let alt = req_str(obj, "alt_override", path)?
+            if alt.len() > 2000 {
+                fail single_error("too_long", pointer_push(path, "alt_override"), "alt override exceeds 2000 bytes")
+            }
+        }
+        if obj.contains("preset") {
+            let name = req_str(obj, "preset", path)?
+            if sanguine.media.find_preset(name).is_none() || (!c.presets.is_empty() && !c.presets.contains(name)) {
+                fail single_error("invalid_preset", pointer_push(path, "preset"), "unknown or disallowed preset")
+            }
+        }
+    }
+    let ref = asset_reference(value, path, c)
+    if !valid_entry_id(ref.asset_id) {
+        fail single_error("invalid_asset_ref", path, "asset unavailable")
+    }
+}
+
+priv fn validate_asset_link(value: std.json.Value, path: str, c: AssetConstraints, image: bool,
+    mut issues: Vec<ValidationIssue>) {
+    validate_asset_value(value, path, c, image) catch {
+        ValidationError { code, path: at, message, .. } => {
+            issues.push(ValidationIssue { code, path: at, message })
+        },
+    }
+}
+
+pub fn Schema.extract_links(schema: Schema, raw: str) -> (Vec<ExtractedReference>, Vec<AssetReference>)
+    fails { ValidationError } {
+    let assets: Vec<AssetReference> = []
+    let refs: Vec<ExtractedReference> = []
+    collect_record_refs(schema.fields, parse_json_strict(raw)?, "", 0, mut refs, mut assets)
+    (refs, assets)
+}
+
+pub fn Schema.extract_assets(schema: Schema, raw: str) -> Vec<AssetReference> fails { ValidationError } {
+    let (_, assets) = schema.extract_links(raw)?
+    assets
+}
+
+/// Only these columns may cross the delivery and preview boundaries.
+pub struct AssetMetadata {
+    pub mime_type: str,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub alt_text: str,
+    pub attribution: str,
+    pub source_version: i64,
+    pub preview: bool,
+}
+
+priv fn write_asset(mut w: std.json.Writer, ref: AssetReference, asset: AssetMetadata, image: bool) {
+    w.begin_object()
+    if image { w.field_str("type", "image") }
+    w.field_str("asset_id", ref.asset_id)
+    w.field_str("mime_type", asset.mime_type)
+    match asset.width { .Some(n) => w.field_i64("width", n), .None => w.field_null("width") }
+    match asset.height { .Some(n) => w.field_i64("height", n), .None => w.field_null("height") }
+    w.field_str("alt_text", ref.alt_override ?? asset.alt_text)
+    w.field_str("attribution", asset.attribution)
+    w.field_i64("source_version", asset.source_version)
+    if ref.preset is .Some(name) { w.field_str("preset", name) }
+    w.key("variants")
+    w.begin_array()
+    if sanguine.media.is_image_mime(asset.mime_type) {
+        let prefix = if asset.preview { "/v1/manage" } else { "/v1/delivery" }
+        for p in sanguine.media.variant_presets() {
+            if !ref.constraints.presets.is_empty() && !ref.constraints.presets.contains(p.name) { continue }
+            w.begin_object()
+            w.field_str("preset", p.name)
+            w.field_str("mime_type", sanguine.media.format_mime(p.format))
+            w.field_str("url", "$prefix/assets/${ref.asset_id}/variants/${p.name}")
+            w.end_object()
+        }
+    }
+    w.end_array()
+    w.end_object()
+}

@@ -212,6 +212,7 @@ export class SanguineHttpClient {
         ok: true,
         status: response.status,
         ...(requestId !== undefined ? { requestId } : {}),
+        ...metadata,
         data: payload as T,
       };
     }

@@ -1,0 +1,59 @@
+namespace sanguine.media
+
+@derive(std.Json)
+pub struct AssetUsage {
+    pub source_entry_id: str,
+    pub source_revision_id: str,
+    pub asset_id: str,
+    pub field_path: str,
+    pub in_draft: bool,
+    pub in_published: bool,
+    pub active: bool,
+}
+
+@derive(std.Json)
+pub struct AssetUsagePage {
+    pub items: Vec<AssetUsage>,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+pub fn asset_usage(mut db: sanguine.storage.Connection, actor: sanguine.identity.Identity,
+    id: str, scope: str, limit: i64, offset: i64) -> AssetUsagePage
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    bounds(limit, offset)?
+    if scope != "active" && scope != "historical" && scope != "all" { fail .Invalid }
+    let _ = get_asset(mut db, actor, id)?
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id=g.space_id AND p.id=g.principal_id AND p.disabled=0
+            JOIN policy_nodes n ON n.space_id=g.space_id AND n.kind='entry'
+            WHERE g.space_id=?1 AND g.principal_id=?2 AND (
+                (g.kind='space' AND g.target=?1 AND g.action IN ('admin','view_draft')) OR
+                (g.kind='entry' AND g.target=n.id AND g.action='view_draft'))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id=?1 AND n.kind='entry' AND n.parent_id=a.id
+        )
+        SELECT u.source_entry_id,u.source_revision_id,u.field_path,u.in_draft,u.in_published
+        FROM asset_usage u JOIN allowed a ON a.id=u.source_entry_id
+        WHERE u.space_id=?1 AND u.asset_id=?3
+          AND (?4='all' OR (?4='active')=(u.in_draft OR u.in_published))
+        ORDER BY (u.in_draft OR u.in_published) DESC,u.source_entry_id,u.source_revision_id,u.field_path
+        LIMIT ?5 OFFSET ?6
+        """, [.Text(actor.space_id.clone()), .Text(actor.principal_id.clone()), .Text(id.clone()),
+            .Text(scope.clone()), .Integer(limit + 1), .Integer(offset)])?
+    let items: Vec<AssetUsage> = []
+    for row in rows {
+        if items.len() == limit.to_u64() { break }
+        let in_draft = integer(row[3])? != 0
+        let in_published = integer(row[4])? != 0
+        items.push(AssetUsage {
+            source_entry_id: text(row[0])?, source_revision_id: text(row[1])?, asset_id: id.clone(),
+            field_path: text(row[2])?, in_draft, in_published, active: in_draft || in_published,
+        })
+    }
+    AssetUsagePage { items, limit, offset, has_more: rows.len() > limit.to_u64() }
+}

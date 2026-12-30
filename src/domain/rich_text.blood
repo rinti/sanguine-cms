@@ -9,7 +9,7 @@ priv enum BlockContext {
 /// Known `rich_text` block feature names accepted at schema registration.
 pub fn is_known_rich_text_block(name: str) -> bool {
     name == "paragraph" || name == "heading" || name == "bullet_list" ||
-        name == "ordered_list" || name == "list_item"
+        name == "ordered_list" || name == "list_item" || name == "image"
 }
 
 /// Known `rich_text` inline mark feature names accepted at schema registration.
@@ -818,6 +818,10 @@ priv fn validate_rich_text_block(constraints: RichTextConstraints, node: std.jso
         },
     }
 
+    if node_type == "image" {
+        validate_asset_link(node, node_path, image_constraints(), true, mut issues)
+        return
+    }
     let allowed: Vec<str> = if node_type == "heading" {
         ["type", "level", "children"]
     } else {

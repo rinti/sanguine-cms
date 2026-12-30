@@ -1,0 +1,118 @@
+namespace sanguine.entries
+
+/// Load the distinct targets once per revision or delivery frontier. An issuer
+/// restricts even released assets to their current folder grants in previews.
+priv fn asset_batch(mut db: sanguine.storage.Connection, space: str, ids: Vec<str>,
+    delivery: bool, issuer: Option<str>) -> Map<str, sanguine.schema.AssetMetadata>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let result: Map<str, sanguine.schema.AssetMetadata> = Map.new()
+    if ids.is_empty() { return result }
+    let principal = match issuer { .Some(id) => sanguine.storage.Value.Text(id.clone()), .None => sanguine.storage.Value.Null }
+    let rows = db.query("""
+        WITH RECURSIVE allowed(id) AS (
+            SELECT n.id FROM principal_grants g
+            JOIN principals p ON p.space_id=g.space_id AND p.id=g.principal_id AND p.disabled=0
+            JOIN policy_nodes n ON n.space_id=g.space_id AND n.kind='folder'
+            WHERE g.space_id=?1 AND g.principal_id=?4 AND (
+                (g.kind='space' AND g.target=?1 AND g.action IN ('admin','media')) OR
+                (g.kind='folder' AND g.target=n.id AND g.action='media'))
+            UNION
+            SELECT n.id FROM allowed a JOIN policy_nodes n
+              ON n.space_id=?1 AND n.kind='folder' AND n.parent_id=a.id
+        )
+        SELECT id,mime_type,width,height,alt_text,attribution,version FROM assets
+        WHERE space_id=?1 AND id IN (SELECT value FROM json_each(?2))
+          AND archived_at IS NULL AND (?3=0 OR public_release=1)
+          AND (?4 IS NULL OR folder_id IN (SELECT id FROM allowed))
+        """, [.Text(space.clone()), .Text(std.json.encode(ids)), .Integer(if delivery { 1 } else { 0 }), move principal])?
+    for row in rows {
+        result.insert(text(row[0])?, sanguine.schema.AssetMetadata {
+            mime_type: text(row[1])?, width: opt_integer(row[2])?, height: opt_integer(row[3])?,
+            alt_text: text(row[4])?, attribution: text(row[5])?, source_version: integer(row[6])?,
+            preview: issuer.is_some(),
+        })
+    }
+    result
+}
+
+priv fn check_asset_links(mut tx: sanguine.storage.Connection, schema: sanguine.schema.Schema,
+    space: str, content: str, actor: Option<sanguine.identity.Identity>) -> Vec<sanguine.schema.AssetReference>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let refs = schema.extract_assets(content)?
+    if refs.is_empty() { return refs }
+    let ids: Vec<str> = []
+    for ref in refs { ids.push(ref.asset_id.clone()) }
+    let issuer: Option<str> = .None
+    if actor is .Some(id) {
+        if id.space_id != space || id.scope != "manage" { fail .InvalidValue }
+        issuer = .Some(id.principal_id.clone())
+    }
+    let found = asset_batch(mut tx, space, ids, false, issuer)?
+    let issues: Vec<sanguine.schema.ValidationIssue> = []
+    for ref in refs {
+        let .Some(asset) = found.get_view(ref.asset_id) else {
+            issues.push(sanguine.schema.ValidationIssue {
+                code: "invalid_asset_ref", path: ref.field_path.clone(), message: "asset unavailable",
+            })
+            continue
+        }
+        if !ref.constraints.allowed_mime_types.contains(asset.mime_type) ||
+            (ref.preset.is_some() && !sanguine.media.is_image_mime(asset.mime_type)) {
+            issues.push(sanguine.schema.ValidationIssue {
+                code: "disallowed_mime_type", path: ref.field_path.clone(), message: "asset format is not allowed",
+            })
+        }
+        if ref.constraints.required_alt && (ref.alt_override ?? asset.alt_text).trim().is_empty() {
+            issues.push(sanguine.schema.ValidationIssue {
+                code: "required_alt", path: ref.field_path.clone(), message: "alternative text is required",
+            })
+        }
+    }
+    finalize_ref_issues(issues)?
+    refs
+}
+
+/// Validate in the writer's transaction. Any failure rolls back the revision
+/// and all edges. Preview candidates call only check_asset_links.
+priv fn index_assets(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    key: Key, revision: str, type_key: str, draft: Draft, actor: Option<sanguine.identity.Identity>)
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let .Some(schema) = registry.get(type_key, draft.schema_version) else { fail .InvalidValue }
+    let refs = check_asset_links(mut tx, schema, key.space_id, draft.content, actor)?
+    insert_asset_references(mut tx, key, revision, refs)?
+}
+
+priv fn insert_asset_references(mut tx: sanguine.storage.Connection, key: Key, revision: str,
+    refs: Vec<sanguine.schema.AssetReference>) needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    for ref in refs {
+        let _ = tx.execute("""
+            INSERT INTO asset_references(space_id,source_entry_id,source_revision_id,asset_id,field_path)
+            VALUES (?,?,?,?,?)
+            """, [.Text(key.space_id.clone()), .Text(key.id.clone()), .Text(revision.clone()),
+                .Text(ref.asset_id.clone()), .Text(ref.field_path.clone())])?
+    }
+}
+
+/// The index narrows candidates, but only a surviving reference in a current
+/// public projection grants access. This also excludes hidden ancestors,
+/// private fields, invalid publications and Parts removed by link redaction.
+pub fn published_asset_used(mut db: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space: str, id: str) -> bool needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = db.query("""
+        SELECT DISTINCT source_entry_id FROM asset_usage
+        WHERE space_id=? AND asset_id=? AND in_published
+        """, [.Text(space.clone()), .Text(id.clone())])?
+    for row in rows {
+        let key = Key { space_id: space.clone(), id: text(row[0])? }
+        let item = read_published(mut db, registry, key) catch {
+            Error.Missing | sanguine.schema.ValidationError { .. } => continue,
+            _ => fail .InvalidValue,
+        }
+        let .Some(schema) = registry.get(item.type_key, item.schema_version) else { continue }
+        let refs = schema.extract_assets(item.content) catch { sanguine.schema.ValidationError { .. } => continue }
+        for ref in refs {
+            if ref.asset_id == id { return true }
+        }
+    }
+    false
+}
