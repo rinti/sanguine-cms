@@ -681,7 +681,7 @@ test "migration 21 binds temporary preview snapshots 1-to-1 to preview grants wi
                 """, [])?
         }?
         let upgraded = apply(mut db, migrations())?
-        assert upgraded.version == 21 && upgraded.latest == 21
+        assert upgraded.version == 22 && upgraded.latest == 22
 
         // Valid 1-to-1 snapshot insert succeeds.
         assert db.execute("""

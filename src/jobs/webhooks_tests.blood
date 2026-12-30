@@ -1,0 +1,35 @@
+namespace sanguine.jobs
+
+test "webhook leases fence abandoned attempts and allow one replay of a final crash" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, WebhookHttp } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let space = seed(mut db)?
+        subscribe(mut db, space, Destination {
+            id: "test", url: "http://127.0.0.1:8080/", secret_env: "SANGUINE_WEBHOOK_TEST",
+        }, true)?
+        let _ = db.execute("""
+            INSERT INTO webhook_events(space_id,event_id,payload)
+            SELECT space_id,event_id,'{}' FROM outbox
+            """, [])?
+        assert acquire_webhook(mut db, space, false, 0)?.is_none()
+        let .Some(first) = acquire_webhook(mut db, space, true, 0)? else { fail Error.Invalid }
+        assert acquire_webhook(mut db, space, true, 29999)?.is_none()
+        for attempt in 2..=3 {
+            std.sys.Clock.TestControl.advance(std.time.millis(30000))
+            let .Some(next) = acquire_webhook(mut db, space, true, sanguine.storage.now_ms())? else { fail Error.Invalid }
+            assert next.event == first.event && next.lease != first.lease
+            assert next.attempt == attempt.to_i64()
+            assert webhook_failures(mut db, space, 0)?.is_empty()
+        }
+        std.sys.Clock.TestControl.advance(std.time.millis(30000))
+        let failures = webhook_failures(mut db, space, 0)?
+        assert failures.len() == 1 && failures[0].diagnostic == "lease_expired"
+        assert replay_webhook(mut db, space, "test", first.event)?
+        assert !replay_webhook(mut db, space, "test", first.event)?
+        let .Some(replay) = acquire_webhook(mut db, space, true, 90000)? else { fail Error.Invalid }
+        assert replay.event == first.event && replay.attempt == 1
+        assert try { settle_webhook(mut db, space, first, 204, 90000)?; false } catch { Error.LostLease => true, _ => ? }
+        settle_webhook(mut db, space, replay, 204, 90000)?
+    }
+}

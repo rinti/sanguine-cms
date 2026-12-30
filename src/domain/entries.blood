@@ -115,6 +115,7 @@ priv struct AuditMeta {
     priv action: str,
     priv actor: str,
     priv request_id: str,
+    priv affected: Vec<PublicLocation> = [],
 }
 
 priv fn record_revision(mut db: sanguine.storage.Connection, entry: Entry, meta: AuditMeta, destination: Option<str>)
@@ -129,7 +130,7 @@ priv fn record_revision(mut db: sanguine.storage.Connection, entry: Entry, meta:
         event.source_parent_id = source.clone()
         event.destination_parent_id = id.clone()
     }
-    db.record(entry.key.space_id, event)?
+    record_with_webhooks(mut db, entry.key.space_id, event, meta.affected)?
 }
 
 priv fn record(mut db: sanguine.storage.Connection, entry: Entry, action: str, actor: str, request_id: str,
@@ -648,7 +649,7 @@ pub fn withdraw(mut db: sanguine.storage.Connection, key: Key, expected: i64, re
         if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected { fail Error.Conflict }
         if entry.published_id != .Some(revision_id.clone()) { fail Error.Conflict }
-        withdraw_live(mut tx, entry, revision_id, actor, request_id)?
+        withdraw_live(mut tx, builtin_registry_for_search()?, entry, revision_id, actor, request_id)?
     }?
 }
 
@@ -661,15 +662,21 @@ pub fn set_restricted(mut db: sanguine.storage.Connection, key: Key, expected: i
         let entry = read(mut tx, key)?
         if entry.archived_at.is_some() { fail Error.Archived }
         if entry.version != expected { fail Error.Conflict }
+        let reg = builtin_registry_for_search()?
+        let affected: Vec<PublicLocation> = []
+        if restricted && !entry.restricted { affected = public_impact(mut tx, reg, key, true)? }
         update_restricted(mut tx, entry, restricted)?
         let updated = read(mut tx, key)?
         if restricted {
             delete_search_subtree(mut tx, key)?
         } else {
-            let reg = builtin_registry_for_search()?
             sync_search_subtree(mut tx, reg, updated)?
+            if entry.restricted { affected = public_impact(mut tx, reg, key, true)? }
         }
-        record(mut tx, updated, "entry.visibility_changed", actor, request_id, .None)?
+        record_revision(mut tx, updated, AuditMeta {
+            revision_id: updated.draft_id.clone(), action: "entry.visibility_changed",
+            actor: actor.clone(), request_id: request_id.clone(), affected,
+        }, .None)?
         updated
     }?
 }

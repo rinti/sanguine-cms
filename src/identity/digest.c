@@ -40,7 +40,7 @@ _Static_assert(sizeof(sanguine_sha256_ctx_t) <= SANGUINE_SHA256_STATE_BYTES,
 int sanguine_hmac_sha256(const unsigned char *key, size_t key_len,
                          const unsigned char *data, size_t length,
                          unsigned char *out, size_t capacity) {
-    if (key_len != 32 || capacity != 32) return 0;
+    if (key_len < 32 || key_len > 4096 || capacity != 32) return 0;
 #ifdef __APPLE__
     CCHmac(kCCHmacAlgSHA256, key, key_len, data, length, out);
     return 1;

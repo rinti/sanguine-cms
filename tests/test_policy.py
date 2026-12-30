@@ -52,7 +52,7 @@ class Policy(IdentityFixture):
                                                 json.dumps(data).encode(), headers)
         body = reply.json()
         self.assertEqual(reply.status, status, body)
-        self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        self.assertEqual(reply.headers["Cache-Control"], "no-store" if reply.status == 200 else "private, no-store")
         return body
 
     def edit(self, route, target, value, add=True, version=None, **options):

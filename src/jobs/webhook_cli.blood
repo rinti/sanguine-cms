@@ -1,0 +1,70 @@
+namespace sanguine
+
+@derive(cli.Command)
+priv enum WebhookCommand {
+    /// Enable a destination. Supply the environment variable name only.
+    Enable { space: str, id: str, url: str, secret_env: str, allow_loopback: bool = false },
+    /// Stop new deliveries and pause existing work.
+    Disable { space: str, id: str },
+    /// Process due deliveries. Select exactly one of --remote and --allow-loopback.
+    Run {
+        space: str, @cli.Command(default: "10") limit: u64,
+        remote: bool = false, allow_loopback: bool = false,
+        /// Fixed test clock for loopback only.
+        now_ms: Option<u64>,
+    },
+    /// Inspect up to 100 failed deliveries.
+    Failed { space: str, @cli.Command(default: "0") offset: u64 },
+    /// Requeue one terminal failure with the same event ID.
+    Replay { space: str, id: str, event: str },
+}
+
+priv fn webhook_action(mut db: storage.Connection, command: WebhookCommand) -> str
+    needs { storage.SQLite, jobs.WebhookHttp, identity.Digest, std.sys.Env, std.sys.Clock }
+    fails { storage.Error, jobs.Error } {
+    match command {
+        .Enable { space, id, url, secret_env, allow_loopback } => {
+            jobs.subscribe(mut db, space, jobs.Destination {
+                id: id.clone(), url: url.clone(), secret_env: secret_env.clone(),
+            }, allow_loopback)?
+            "enabled"
+        },
+        .Disable { space, id } => {
+            if db.execute("UPDATE webhook_destinations SET enabled=0 WHERE space_id=? AND id=?",
+                [.Text(space.clone()), .Text(id.clone())])? != 1 { fail .Invalid }
+            "disabled"
+        },
+        .Run { space, limit, remote, allow_loopback, now_ms } => {
+            if remote == allow_loopback { fail .Invalid }
+            std.json.encode(jobs.dispatch_webhooks(mut db, space, limit, allow_loopback, now_ms)?)
+        },
+        .Failed { space, offset } => std.json.encode(jobs.webhook_failures(mut db, space, offset)?),
+        .Replay { space, id, event } => std.json.encode(jobs.replay_webhook(mut db, space, id, event)?),
+    }
+}
+
+priv fn run_webhooks(path: str, command: WebhookCommand) -> u8
+    needs { storage.SQLite, jobs.WebhookHttp, identity.Digest, std.sys.Env, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let output = try {
+        let access: storage.Access = if command is .Failed { .. } { .ReadOnly } else { .ReadWrite }
+        let db = storage.Connection.open(path, access)?
+        defer storage.Connection.close(move db)
+        webhook_action(mut db, command)?
+    } catch {
+        jobs.Error.Invalid => {
+            std.sys.Stdio.eprintln("sanguine: check destination, secret variable name, transport mode and limit (1-100)")
+            return 2
+        },
+        jobs.Error.LostLease => {
+            std.sys.Stdio.eprintln("sanguine: webhook lease expired or no longer owned")
+            return 1
+        },
+        error => {
+            std.sys.Stdio.eprintln("sanguine: ${diagnostic(error)}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$output\n")?
+    0
+}

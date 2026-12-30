@@ -32,7 +32,9 @@ request per connection and a bounded accept queue. Keep it behind a trusted TLS 
 and this service uses cleartext loopback sockets.
 
 - Requests with an Origin header, including browser preflights, are denied.
-  Responses omit CORS grants and specify `Cache-Control: no-store`.
+  Responses omit CORS grants. Errors and previews use `private, no-store`.
+  [Published delivery](delivery.md#revalidate-cached-responses) supports
+  conditional reads with `public, no-cache`.
 - Request heads are limited to 8192 bytes and 32 fields. The decoded body
   limit defaults to 1 MiB. A declared excess fails before reading the rest.
   Chunked input is also capped at twice the configured body limit plus

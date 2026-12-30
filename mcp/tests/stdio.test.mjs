@@ -1355,6 +1355,31 @@ test("delivery tool and resource use only the service token and return the publi
     revision_id: draft.draft_revision_id, published_at_ms: output.published_at_ms });
   const resource = await client.request("resources/read", { uri: uri(id) });
   assert.deepEqual(JSON.parse(resource.result.contents[0].text), output);
+  const etag = resource.result._meta.etag;
+  assert.match(etag, /^"[0-9a-f]{64}"$/);
+  for (const [name, args, suffix] of [
+    ["get_published_entry", { id }, `entries/${id}`],
+    ["resolve_published_entry", { path: fixture.slug }, `resolve?path=${fixture.slug}`],
+    ["list_published_entries", {}, "entries"],
+    ["search_published_entries", { q: "atlas" }, "search?q=atlas"],
+  ]) {
+    const request = { name: `sanguine_${name}`, arguments: args };
+    const initial = (await client.request("tools/call", request)).result;
+    const tag = initial._meta.etag;
+    assert.equal(initial._meta.status, 200);
+    const cached = await client.request("tools/call", {
+      ...request, arguments: { ...args, if_none_match: `W/${tag}` },
+    });
+    assert.deepEqual(cached.result._meta, { etag: tag, status: 304 });
+    assert.deepEqual(JSON.parse(cached.result.content[0].text), { not_modified: true });
+    const checked = await client.request("resources/read", {
+      uri: `sanguine://delivery/${suffix}`, _meta: { if_none_match: tag },
+    });
+    assert.deepEqual(checked.result._meta, cached.result._meta);
+    assert.deepEqual(JSON.parse(checked.result.contents[0].text), { not_modified: true });
+  }
+  assert.equal((await client.callTool(tool, { id, if_none_match: "bad\r\nvalue" })).payload.error.code,
+    "invalid_arguments");
 
   const noToken = await connect("");
   assert.equal((await noToken.callTool(tool, { id })).payload.error.code, "missing_credential");
@@ -1381,6 +1406,7 @@ test("delivery tool and resource use only the service token and return the publi
     id, expected_version: edited.version, revision_id: draft.draft_revision_id,
   });
   await missing(id);
+  assert.equal((await client.callTool(tool, { id, if_none_match: etag })).payload.error.status, 404);
   await call("archive_entry", { id, expected_version: off.version });
   await missing(id);
 });

@@ -1,0 +1,96 @@
+namespace sanguine.entries
+
+@derive(std.Json)
+priv struct PublicLocation {
+    id: str,
+    path: Option<str>,
+}
+
+priv fn public_location(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, key: Key)
+    -> Option<PublicLocation> needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let entry = read_published(mut tx, registry, key) catch {
+        Error.Missing => return .None,
+        sanguine.schema.ValidationError { .. } => fail sanguine.storage.Error.InvalidValue,
+        _ => ?,
+    }
+    .Some(PublicLocation { id: entry.entry_id.clone(), path: entry.published_path.clone() })
+}
+
+// Snapshot on the visible side of the change, before a withdrawal or restriction
+// and after a publish or unrestriction. Only delivery-visible links count.
+priv fn public_impact(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, key: Key, subtree: bool)
+    -> Vec<PublicLocation> needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let space = key.space_id
+    if tx.query("SELECT 1 FROM webhook_destinations WHERE space_id=? AND enabled=1 LIMIT 1",
+        [.Text(space.clone())])?.is_empty() { return [] }
+    let affected: Vec<PublicLocation> = []
+    let frontier: Set<str> = Set.new()
+    let roots = tx.query("""
+        WITH RECURSIVE branch(id) AS (
+            SELECT ?2 UNION SELECT e.id FROM entries e JOIN branch b ON e.parent_id=b.id
+            WHERE ?3 AND e.space_id=?1 AND e.published_id IS NOT NULL AND e.restricted=0 AND e.archived_at IS NULL
+        ) SELECT id FROM branch ORDER BY id
+        """, [.Text(space.clone()), .Text(key.id.clone()), .Integer(if subtree { 1 } else { 0 })])?
+    for row in roots {
+        let target = Key { space_id: space.clone(), id: text(row[0])? }
+        if public_location(mut tx, registry, target)? is .Some(location) {
+            let _ = frontier.insert(target.id.clone())
+            affected.push(location)
+        }
+    }
+    let seen = frontier.clone()
+    // One extra hop covers redaction at the expansion boundary.
+    for _ in 0..=DELIVERY_MAX_DEPTH {
+        if frontier.len() == 0 { break }
+        let ids: Vec<str> = []
+        for id in frontier.items_view() { ids.push(id.clone()) }
+        let rows = tx.query("""
+            SELECT DISTINCT e.id FROM json_each(?2) j
+            JOIN entry_references r ON r.space_id=?1 AND r.target_entry_id=j.value
+            JOIN entries e ON e.space_id=?1 AND e.id=r.source_entry_id AND e.published_id=r.source_revision_id
+            ORDER BY e.id
+            """, [.Text(space.clone()), .Text(std.json.encode(ids))])?
+        let next: Set<str> = Set.new()
+        for row in rows {
+            let source = Key { space_id: space.clone(), id: text(row[0])? }
+            if seen.contains(source.id) { continue }
+            let item = read_published(mut tx, registry, source) catch {
+                Error.Missing => continue,
+                sanguine.schema.ValidationError { .. } => fail sanguine.storage.Error.InvalidValue,
+                _ => ?,
+            }
+            let refs = registry.extract_references(item.type_key, item.schema_version, item.content) catch { _ => fail .InvalidValue }
+            for ref in refs {
+                if frontier.contains(ref.target_entry_id) {
+                    let _ = seen.insert(source.id.clone())
+                    let _ = next.insert(source.id.clone())
+                    affected.push(PublicLocation { id: source.id.clone(), path: item.published_path.clone() })
+                    break
+                }
+            }
+        }
+        frontier = std.mem.take(mut next)
+    }
+    affected
+}
+
+priv fn record_with_webhooks(mut tx: sanguine.storage.Connection, space: str, event: sanguine.storage.Event,
+    affected: Vec<PublicLocation>) needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    if affected.is_empty() { return tx.record(space, event)? }
+    let action = match event.action {
+        "entry.publish" => "entry.published",
+        "entry.withdraw" => "entry.withdrawn",
+        "entry.visibility_changed" => "entry.visibility_changed",
+        _ => fail .InvalidValue,
+    }
+    let rows = tx.query("SELECT lower(hex(randomblob(16)))", [])?
+    let id = text(rows[0][0])?
+    tx.record(space, event, id)?
+    let count = tx.execute("""
+        INSERT INTO webhook_events(space_id,event_id,payload)
+        SELECT space_id,event_id,json_object('event_id',event_id,'space_id',space_id,
+            'action',?3,'occurred_at_ms',due_ms,'entries',json(?4))
+        FROM outbox WHERE space_id=?1 AND event_id=?2
+        """, [.Text(space.clone()), .Text(id), .Text(action), .Text(std.json.encode(affected))])?
+    if count != 1 { fail .Constraint }
+}

@@ -22,7 +22,7 @@ class DeliveryLinks(DeliveryCase):
     def get(self, url, status=200):
         reply = self.req("GET", url, who="delivery")
         self.assertEqual(reply.status, status, reply.body[:200])
-        self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        self.assertEqual(reply.headers["Cache-Control"], "public, no-cache" if reply.status == 200 else "private, no-store")
         return reply.json()
 
     def linked(self, slug, **fields):

@@ -417,6 +417,8 @@ export class McpServer {
       });
     } else if (kind === "query") {
       result = await this.#client.request({
+        ...(tool.auth === "delivery" && typeof validated.if_none_match === "string"
+          ? { ifNoneMatch: validated.if_none_match } : {}),
         method: tool.method,
         path: resolvedPath,
         auth: tool.auth,
@@ -451,6 +453,7 @@ export class McpServer {
     }
 
     return this.#ok(id, {
+      ...(result.etag ? { _meta: { etag: result.etag, status: result.status } } : {}),
       content: [
         {
           type: "text",
@@ -483,16 +486,20 @@ export class McpServer {
       return this.#err(id, ERR_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'");
     }
 
+    const validator = isPlainObject(params._meta) ? params._meta.if_none_match : undefined;
+    if (validator !== undefined && typeof validator !== "string") {
+      return this.#err(id, ERR_INVALID_PARAMS, "Expected a string if_none_match");
+    }
     // Forward only the query to a fixed delivery endpoint. The API decodes
     // it once and rejects duplicates and unrecognized parameters.
     const browse = /^sanguine:\/\/delivery\/(entries|resolve|search)(\?[^#\s]*)?$/.exec(uri);
     if (browse) {
-      return this.#readApiResource(id, uri, `/v1/delivery/${browse[1]}${browse[2] ?? ""}`, "delivery");
+      return this.#readApiResource(id, uri, `/v1/delivery/${browse[1]}${browse[2] ?? ""}`, "delivery", validator);
     }
     // Match only the advertised templates, excluding dot segments and encoded separators.
     const published = /^sanguine:\/\/delivery\/entries\/([A-Za-z0-9_-]{1,128})(\?[^#\s]*)?$/.exec(uri);
     if (published) {
-      return this.#readApiResource(id, uri, `/v1/delivery/entries/${published[1]}${published[2] ?? ""}`, "delivery");
+      return this.#readApiResource(id, uri, `/v1/delivery/entries/${published[1]}${published[2] ?? ""}`, "delivery", validator);
     }
     const entryResource = /^sanguine:\/\/entries\/([A-Za-z0-9_-]{1,128})\/(lease|schedules|discussions|reviews|preview-destinations)$/.exec(uri);
     if (entryResource) {
@@ -565,12 +572,16 @@ export class McpServer {
     uri: string,
     path: string,
     auth: AuthRequirement,
+    ifNoneMatch?: string,
   ): Promise<JsonRpcResponse> {
-    const result = await this.#client.request({ method: "GET", path, auth });
+    const result = await this.#client.request({
+      method: "GET", path, auth, ...(ifNoneMatch !== undefined ? { ifNoneMatch } : {}),
+    });
     if (!result.ok) {
       return this.#err(id, ERR_SERVER, result.error.message, { error: result.error });
     }
     return this.#ok(id, {
+      ...(result.etag ? { _meta: { etag: result.etag, status: result.status } } : {}),
       contents: [
         {
           uri,

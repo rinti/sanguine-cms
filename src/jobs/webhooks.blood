@@ -1,0 +1,168 @@
+namespace sanguine.jobs
+
+pub shareable extern service WebhookHttp {
+    fn valid(url: std.ffi.CStr, local: i32) -> i32 = "sanguine_hook_valid"
+    fn post(url: std.ffi.CStr, local: i32, signature: std.ffi.CStr, body: [u8]) -> i32 = "sanguine_hook_post"
+}
+
+priv fn valid_secret_name(name: str) -> bool {
+    if !name.starts_with("SANGUINE_WEBHOOK_") || name.len() <= 17 || name.len() > 128 { return false }
+    for c in name.chars() {
+        if !(c == 95 || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) { return false }
+    }
+    true
+}
+
+pub struct Destination {
+    pub id: str,
+    pub url: str,
+    pub secret_env: str,
+}
+
+pub fn subscribe(mut db: sanguine.storage.Connection, space: str, target: Destination, local: bool)
+    needs { sanguine.storage.SQLite, WebhookHttp } fails { Error, sanguine.storage.Error } {
+    if !sanguine.schema.valid_key(target.id) || !valid_secret_name(target.secret_env) { fail .Invalid }
+    provide { std.mem.Arena } {
+        let address = std.ffi.CStr.from_str(target.url) catch { _ => fail .Invalid }
+        if WebhookHttp.valid(address, if local { 1 } else { 0 }) != 1 { fail .Invalid }
+    }
+    let count = db.execute("""
+        INSERT INTO webhook_destinations(space_id,id,url,secret_env) VALUES (?,?,?,?)
+        ON CONFLICT(space_id,id) DO UPDATE SET enabled=1,secret_env=excluded.secret_env
+        WHERE webhook_destinations.url=excluded.url
+        """, [.Text(space.clone()), .Text(target.id.clone()), .Text(target.url.clone()), .Text(target.secret_env.clone())])?
+    if count != 1 { fail .Invalid }
+}
+
+priv struct Dispatch {
+    destination: str,
+    event: str,
+    attempt: i64,
+    lease: str,
+    url: str,
+    secret_env: str,
+    payload: str,
+}
+
+priv fn acquire_webhook(mut db: sanguine.storage.Connection, space: str, local: bool, now: i64)
+    -> Option<Dispatch> needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let rows = tx.query("""
+            SELECT w.destination_id,w.event_id,w.attempts,lower(hex(randomblob(16))),d.url,d.secret_env,e.payload
+            FROM webhook_deliveries w JOIN webhook_destinations d
+              ON d.space_id=w.space_id AND d.id=w.destination_id
+            JOIN webhook_events e ON e.space_id=w.space_id AND e.event_id=w.event_id
+            WHERE w.space_id=?1 AND w.state IN ('ready','leased') AND w.next_attempt_at_ms<=?2
+              AND w.attempts<3 AND d.enabled=1 AND (d.url LIKE 'http://%')=?3
+            ORDER BY w.next_attempt_at_ms,w.event_id,w.destination_id LIMIT 1
+            """, [.Text(space.clone()), .Integer(now), .Integer(if local { 1 } else { 0 })])?
+        if rows.is_empty() { return Option.None }
+        let row = rows[0]
+        let item = Dispatch {
+            destination: text(row[0])?, event: text(row[1])?, attempt: integer(row[2])? + 1,
+            lease: text(row[3])?, url: text(row[4])?, secret_env: text(row[5])?, payload: text(row[6])?,
+        }
+        let changed = tx.execute("""
+            UPDATE webhook_deliveries SET state='leased', attempts=attempts+1,lease=?,next_attempt_at_ms=?,
+                diagnostic=NULL,http_status=NULL
+            WHERE space_id=? AND destination_id=? AND event_id=?
+            """, [.Text(item.lease.clone()), .Integer(now + LEASE_MS), .Text(space.clone()),
+                  .Text(item.destination.clone()), .Text(item.event.clone())])?
+        if changed != 1 { fail sanguine.storage.Error.Constraint }
+        Option.Some(item)
+    }?
+}
+
+// Return only a status or a controlled diagnostic. Neither the secret nor
+// any response body, headers or libcurl error text enters the job ledger.
+priv fn send_webhook(item: Dispatch, local: bool) -> i64
+    needs { WebhookHttp, std.sys.Env, sanguine.identity.Digest } {
+    if !valid_secret_name(item.secret_env) { return -2 }
+    let .Some(secret) = std.sys.Env.var(item.secret_env) else { return -2 }
+    if secret.len() < 32 { return -2 }
+    let mac = Vec.filled<u8>(32, 0)
+    let dst = mac.items.slice_mut(0, 32)
+    if sanguine.identity.Digest.hmac_sha256(secret, item.payload, mut dst) != 1 { return -2 }
+    provide { std.mem.Arena } {
+        let url = std.ffi.CStr.from_str(item.url) catch { std.Malformed { .. } => return -1 }
+        let signature = std.ffi.CStr.from_str(std.enc.hex_str(mac)) catch { std.Malformed { .. } => return -2 }
+        WebhookHttp.post(url, if local { 1 } else { 0 }, signature, item.payload).to_i64()
+    }
+}
+
+priv fn settle_webhook(mut db: sanguine.storage.Connection, space: str, item: Dispatch, status: i64, now: i64)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    let success = status >= 200 && status < 300
+    let redirect = status >= 300 && status < 400
+    let retry = !success && !redirect && status >= 0 && item.attempt < MAX_ATTEMPTS
+    let state = if success { "done" } else if retry { "ready" } else { "failed" }
+    let reason = if success { "" } else if redirect { "redirect_rejected" } else if status == -2 { "signing_unavailable" }
+        else if status == -1 { "invalid_destination" } else if status == 0 { "transport_error" } else { "http_error" }
+    let due = if retry { now + RETRY_MS * (1 << (item.attempt - 1).to_u64()).to_i64() } else { now }
+    let changed = db.execute("""
+        UPDATE webhook_deliveries SET state=?,lease=NULL,next_attempt_at_ms=?,diagnostic=nullif(?,''),
+            http_status=nullif(?,0)
+        WHERE space_id=? AND destination_id=? AND event_id=? AND state='leased' AND lease=? AND next_attempt_at_ms>?
+        """, [.Text(state), .Integer(due), .Text(reason), .Integer(std.num.max(0, status)), .Text(space.clone()),
+              .Text(item.destination.clone()), .Text(item.event.clone()), .Text(item.lease.clone()), .Integer(now)])?
+    if changed != 1 { fail .LostLease }
+}
+
+pub fn dispatch_webhooks(mut db: sanguine.storage.Connection, space: str, limit: u64, local: bool, clock: Option<u64>)
+    -> u64 needs { sanguine.storage.SQLite, WebhookHttp, std.sys.Env, sanguine.identity.Digest, std.sys.Clock }
+    fails { Error, sanguine.storage.Error } {
+    if db.in_transaction() || limit == 0 || limit > 100 { fail .Invalid }
+    if clock is .Some(ms) {
+        if !local || ms > (std.i64.MAX - LEASE_MS).to_u64() { fail .Invalid }
+    }
+    let count: u64 = 0
+    for _ in 0..limit {
+        let now = if clock is .Some(ms) { ms.to_i64() } else { sanguine.storage.now_ms() }
+        let .Some(item) = acquire_webhook(mut db, space, local, now)? else { break }
+        let status = send_webhook(item, local)
+        let finished = if clock.is_some() { now } else { sanguine.storage.now_ms() }
+        settle_webhook(mut db, space, item, status, finished)?
+        count += 1
+    }
+    count
+}
+
+@derive(std.Json)
+pub struct WebhookFailure {
+    pub destination_id: str,
+    pub event_id: str,
+    pub attempts: i64,
+    pub failed_at_ms: i64,
+    pub http_status: Option<i64>,
+    pub diagnostic: str,
+}
+
+pub fn webhook_failures(mut db: sanguine.storage.Connection, space: str, offset: u64) -> Vec<WebhookFailure>
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
+    if offset > std.i64.MAX.to_u64() { fail .Invalid }
+    let rows = db.query("""
+        SELECT destination_id,event_id,attempts,next_attempt_at_ms,http_status,coalesce(diagnostic,'lease_expired')
+        FROM webhook_deliveries WHERE space_id=? AND (state='failed' OR
+            (state='leased' AND attempts=3 AND next_attempt_at_ms<=?))
+        ORDER BY next_attempt_at_ms DESC,event_id,destination_id LIMIT 100 OFFSET ?
+        """, [.Text(space.clone()), .Integer(sanguine.storage.now_ms()), .Integer(offset.to_i64())])?
+    let failures: Vec<WebhookFailure> = []
+    for row in rows {
+        let status: Option<i64> = if row[4] is .Null { .None } else { .Some(integer(row[4])?) }
+        failures.push(WebhookFailure {
+            destination_id: text(row[0])?, event_id: text(row[1])?, attempts: integer(row[2])?,
+            failed_at_ms: integer(row[3])?, http_status: status, diagnostic: text(row[5])?,
+        })
+    }
+    failures
+}
+
+pub fn replay_webhook(mut db: sanguine.storage.Connection, space: str, id: str, event: str) -> bool
+    needs { sanguine.storage.SQLite, std.sys.Clock } fails { sanguine.storage.Error } {
+    db.execute("""
+        UPDATE webhook_deliveries SET state='ready',attempts=0,next_attempt_at_ms=?1,
+            lease=NULL,diagnostic=NULL,http_status=NULL
+        WHERE space_id=?2 AND destination_id=?3 AND event_id=?4 AND
+            (state='failed' OR (state='leased' AND attempts=3 AND next_attempt_at_ms<=?1))
+        """, [.Integer(sanguine.storage.now_ms()), .Text(space.clone()), .Text(id.clone()), .Text(event.clone())])? == 1
+}

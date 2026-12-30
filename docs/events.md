@@ -101,8 +101,9 @@ review reasons and discussion text.
 
 The local CLI requires database file access. Restrict it to trusted operators.
 The JSON server does not poll jobs. A handler claims only its own action in
-one Space, performs its work and reports the result. There is no automatic
-external delivery. The CLI reserves `schedule.create` jobs for
+one Space, performs its work and reports the result. Run the separate [webhook worker](delivery.md#send-public-webhooks)
+for signed public notifications. Its per-destination leases are independent
+of generic job completion. The CLI reserves `schedule.create` jobs for
 `jobs run-schedules`. Generic claim and finish reject them. Use a short nonsecret worker name of 1 to 128 bytes.
 
 Try this with Python 3 and a disposable Space. The example verifies the

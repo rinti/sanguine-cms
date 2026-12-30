@@ -1,0 +1,35 @@
+namespace sanguine.entries
+
+test "webhook visibility snapshots include public descendants but no drafts or hidden changes" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live, sanguine.jobs.WebhookHttp } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, root, admin, _, _) = setup_manage_space(mut db)?
+        let visible = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "public", title: "Public", content: "{}",
+        })?
+        let draft = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "draft", title: "Private", content: "{}",
+        })?
+        let live = change_publication(mut db, reg, admin, visible.id, .Publish, 1, visible.draft_revision_id)?
+        sanguine.jobs.subscribe(mut db, space, sanguine.jobs.Destination {
+            id: "site", url: "https://example.invalid/hooks", secret_env: "SANGUINE_WEBHOOK_SITE",
+        }, false)?
+        let key = Key { space_id: space.clone(), id: root.clone() }
+        let current = read(mut db, key)?
+        std.sys.Clock.TestControl.advance(std.time.millis(123))
+        let hidden = set_restricted(mut db, key, current.version, true)?
+        let still_hidden = set_restricted(mut db, key, hidden.version, true)?
+        let _ = change_publication(mut db, reg, admin, visible.id, .Withdraw, live.version, visible.draft_revision_id)?
+        let _ = set_restricted(mut db, key, still_hidden.version, false)?
+        let rows = db.query("SELECT payload FROM webhook_events", [])?
+        assert rows.len() == 1
+        let payload = text(rows[0][0])?
+        assert payload.contains("entry.visibility_changed")
+        assert payload.contains(visible.id) && payload.contains("/public")
+        assert !payload.contains(draft.id) && !payload.contains(root)
+        assert !payload.contains(admin.principal_id) && !payload.contains(visible.draft_revision_id)
+        assert payload.contains("\"occurred_at_ms\":123")
+    }
+}

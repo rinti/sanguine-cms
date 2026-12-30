@@ -17,7 +17,7 @@ class DeliverySearch(DeliveryCase):
     def get_search(self, url, status=200, who="delivery"):
         reply = self.req("GET", url, who=who)
         self.assertEqual(reply.status, status, reply.body)
-        self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        self.assertEqual(reply.headers["Cache-Control"], "public, no-cache" if reply.status == 200 else "private, no-store")
         if status == 400:
             self.assertEqual(reply.json(), {"error": {"code": "bad_request", "path": ""}})
         return reply.json()
@@ -504,7 +504,7 @@ class DeliverySearch(DeliveryCase):
         self.assertEqual(self.req("POST", route, who="delivery").status, 405)
         head = self.req("HEAD", route, who="delivery")
         self.assertEqual((head.status, head.body), (200, b""))
-        self.assertEqual(head.headers["Cache-Control"], "no-store")
+        self.assertEqual(head.headers["Cache-Control"], "public, no-cache")
 
 
 if __name__ == "__main__":

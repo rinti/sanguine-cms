@@ -43,7 +43,7 @@ pre-alpha.
 
 ## Published JSON
 
-A successful read returns `200 application/json` with `Cache-Control: no-store`.
+A full read returns `200 application/json` with `Cache-Control: public, no-cache`.
 The [complete example](delivery-example.json) shows a `linked_article` v2
 with two levels of Composition, deliberately unsorted Part IDs and a
 rich-text link. The example uses short IDs for readability. The HTTP and
@@ -74,9 +74,126 @@ published. Restrictions and archival apply at every level, including the
 root. A request already reading its snapshot can finish after a concurrent
 change. The next request sees the committed change.
 
+## Revalidate cached responses
+
+On all four routes, save the quoted `ETag` with the exact request URL,
+credential context and response body. Send it back in `If-None-Match` on
+the next GET or HEAD. The server generates a strong SHA-256 tag from the
+Space ID, its current `policy_version` and every byte of the selected JSON,
+including page cursors, search hits and the complete `included` map.
+
+- A matching tag returns `304 Not Modified` with no body. A weak tag
+  such as `W/"abc"` compares by its quoted value. A comma-separated
+  list matches if any tag matches. The wildcard `*` matches any current
+  successful representation, so use the saved tag to detect changes.
+- Both `200` and `304` send `ETag`, `Vary: Authorization` and
+  `Cache-Control: public, no-cache`. Revalidate before every reuse.
+  Keep credentials server-side. Never share a cache key across Spaces.
+- Every request rechecks authentication and current visibility before
+  comparison. A withdrawn or newly hidden detail or path returns `404`.
+  All errors and preview responses carry `Cache-Control: private, no-store`.
+- Republishing an expanded reusable Entry changes the parent's tag
+  immediately. A draft save leaves the tag alone. An unexpanded response
+  can retain its tag when only the target's content changes. Redaction,
+  a changed page or a policy version bump can change the tag even if
+  the primary Entry revision stays the same.
+
+## Send public webhooks
+
+Stop older writers and run `./sanguine migrate`. Migration 22 creates
+`webhook_destinations`, `webhook_events` and `webhook_deliveries` with
+no subscriptions or historical backfill. Only operators with local
+database access can configure or run webhooks. The HTTP server does
+not poll the queue. Use a separate worker process with access to the
+signing environment. Keep the database and backups private.
+
+Choose a nonsecret destination ID of 1–64 lowercase letters, digits,
+underscores or hyphens. Inject a distinct random signing secret per
+destination into the worker environment. The variable name must start
+with `SANGUINE_WEBHOOK_`, use uppercase ASCII letters, digits or underscores
+and be 18–128 characters long. Only the name is stored. The value is
+32–4096 UTF-8 bytes, used directly as the HMAC key. Never put secrets in
+arguments, URLs or browser configuration.
+
+For a Space in `$space` and a trusted receiver URL in `$url`, enable the
+subscription and periodically run a bounded batch from a scheduler.
+
+```sh
+./sanguine webhooks enable --space "$space" --id site --url "$url" --secret-env SANGUINE_WEBHOOK_SITE
+./sanguine webhooks run --space "$space" --remote --limit 10
+./sanguine webhooks failed --space "$space"
+```
+
+- Remote URLs require HTTPS and a public IPv4 address or qualified DNS
+  name. Use printable ASCII without spaces, credentials, query or fragment,
+  at most 2048 bytes. The native libcurl binding uses certificate and host
+  verification, disables proxies and redirects, and checks each resolved
+  IPv4 socket address before connecting. Private, loopback, link-local
+  and reserved ranges are blocked. IPv6 is disabled. Apply an outbound
+  firewall for any organization-specific internal networks. Connection
+  timeout is two seconds and the total request timeout is five seconds.
+- For local fixtures only, pass `--allow-loopback` to both `enable` and
+  `run`, omit `--remote`, and use `http://127.0.0.1:PORT/path`.
+  Only this mode accepts `run --now-ms` for a fixed test clock. Each
+  worker mode selects only its own destinations.
+- `./sanguine webhooks disable --space "$space" --id site` pauses queued
+  work and excludes new events. An already claimed request can finish.
+  Re-enable with the same URL to resume or change the secret variable.
+  Use a new ID for a different URL to keep historical deliveries separate.
+
+### Verify and consume notifications
+
+Each public change records one immutable payload for the enabled
+destinations in its [outbox transaction](events.md). The POST body has
+only these fields, shown with shortened IDs.
+
+```json
+{"event_id":"ev1","space_id":"site","action":"entry.published","occurred_at_ms":1000,"entries":[{"id":"tip","path":null},{"id":"guide","path":"/guide"}]}
+```
+
+Compute HMAC-SHA256 over the **raw request bytes** with the shared key.
+Compare the lowercase hex digest with the `sha256=` value of
+`X-Sanguine-Signature` using a constant-time library comparison before
+parsing. Accept the expected Space only. Durably deduplicate by
+`(space_id, event_id)` and return a 2xx after accepting the work.
+
+Actions are `entry.published`, `entry.withdrawn` and
+`entry.visibility_changed`. Scheduled transitions follow the same rules.
+Draft saves, hidden-only changes, no-op publications and rollbacks send
+nothing. Locations come from public projections at the change, including
+the former path on withdrawal, both paths on rename, visible descendants
+on branch restrictions and public dependents through three expansion
+levels plus one redaction hop. Reusable Entries have a null path.
+Raw database edits bypass the domain writers.
+
+Invalidate cached pages that depend on any listed ID or path. Refresh
+browse and search pages that might gain or lose hits. Notifications may
+repeat or arrive out of order. Always read current delivery data before
+rendering. An old notification cannot establish current visibility.
+
+### Recover failed deliveries
+
+Delivery is **at least once** within a three-attempt budget per destination.
+`run` prints the number attempted, including failures. Its limit is 1–100
+(default 10). Each claim commits a 30-second lease before network I/O.
+After a crash the next worker can reclaim it at expiry. HTTP failures
+and transport errors retry after five then ten seconds. Redirects, invalid
+configuration and signing failures stop immediately. No response body or
+signing material is saved in diagnostics.
+
+`failed` reports up to 100 terminal failures with event and destination
+IDs, attempts, failure time, HTTP status when available and a diagnostic.
+Use `--offset 100` for the next page. A final expired lease appears as
+`lease_expired`. After fixing the receiver or secret, use
+`./sanguine webhooks replay --space "$space" --id site --event "$event"`.
+This resets only a failed delivery and prints `true` once. Repeating it
+while queued, leased or successful prints `false`. A later run sends the
+same event ID and body. Usage errors exit 2. Database and lost lease
+errors exit 1. Retain the delivery records for inspection and replay.
+
 ## Expand references
 
-All three delivery endpoints accept an optional `?expand=<depth>` query
+Detail, browse and path resolution accept an optional `?expand=<depth>` query
 parameter (`0` to `3`, default `0`). Pass ASCII digits only. Negative,
 non-integer, repeated, or over-limit values return `400` with
 `{"error":{"code":"bad_request","path":""}}`.
@@ -449,6 +566,9 @@ with local_server() as server:
     assert live.status == 200
     reply = server.request("GET", path, headers=reader)
     assert reply.status == 200 and reply.json()["revision_id"] == draft["draft_revision_id"]
+    conditional = dict(reader, **{"If-None-Match": reply.headers["ETag"]})
+    cached = server.request("GET", path, headers=conditional)
+    assert cached.status == 304 and cached.body == b""
     assert "included" not in reply.json()
     assert server.request("HEAD", path, headers=reader).body == b""
     expanded = server.request("GET", path + "?expand=1", headers=reader)
@@ -468,5 +588,6 @@ PY
 Run `blood test`, `python3 -B tests/test_delivery.py`,
 `python3 -B tests/test_delivery_browse.py`,
 `python3 -B tests/test_delivery_links.py`,
-`python3 -B tests/test_search.py` and
+`python3 -B tests/test_search.py`,
+`python3 -B tests/test_webhooks.py` and
 `(cd mcp && npm test)` for the regression suite.

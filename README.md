@@ -18,6 +18,8 @@ on arm64 with Apple Clang 21.0.0.
 
 The native build uses system SQLite 3 with JSON support and requires `sqlite3.h`
 (included in the tested macOS SDK, or install `libsqlite3-dev` on Debian).
+The [webhook worker](docs/delivery.md#send-public-webhooks) links libcurl
+with HTTPS and asynchronous DNS support (macOS SDK or `libcurl4-openssl-dev` on Debian).
 The credential binding uses CommonCrypto on macOS and OpenSSL libcrypto
 on Linux (install `libssl-dev` on Debian). From the repository root, run `blood pkg fetch` once with network access to
 cache the HTTP and rate limiting packages pinned in `package.lock`. Keep that cache for
@@ -85,7 +87,7 @@ subshell.
 `migrate` creates a missing file and applies all pending migrations in one
 transaction. Repeating it on a current database leaves the history unchanged.
 `status` opens an existing file read-only. Both print the installed and latest
-versions, for example `schema=8 latest=8 state=current`. An empty file reports
+versions, for example `schema=22 latest=22 state=current`. An empty file reports
 `state=pending`. A missing file on `status`, an inconsistent history, a newer
 schema or a database error produces a diagnostic on stderr and exit code 1.
 

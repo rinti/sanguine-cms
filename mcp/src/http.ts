@@ -17,6 +17,7 @@ export type HttpResult<T = unknown> =
       readonly ok: true;
       readonly status: number;
       readonly requestId?: string;
+      readonly etag?: string;
       readonly data: T;
     }
   | {
@@ -36,6 +37,7 @@ export interface HttpRequestOptions {
   readonly path: string;
   readonly auth: AuthRequirement;
   readonly body?: unknown;
+  readonly ifNoneMatch?: string;
   readonly rawBody?: Uint8Array;
   readonly contentType?: string;
   readonly responseMode?: "json" | "binary";
@@ -106,6 +108,14 @@ export class SanguineHttpClient {
         };
       }
       headers.Authorization = `Bearer ${this.#config.deliveryToken}`;
+      if (options.ifNoneMatch !== undefined) {
+        if (options.ifNoneMatch.length > 1024 || !/^[ -~]+$/.test(options.ifNoneMatch)) {
+          return { ok: false, error: {
+            code: "invalid_arguments", path: "/if_none_match", message: "Expected a printable ASCII validator",
+          } };
+        }
+        headers["If-None-Match"] = options.ifNoneMatch;
+      }
     } else if (options.auth === "preview") {
       if (!this.#config.previewToken) {
         return {
@@ -170,6 +180,11 @@ export class SanguineHttpClient {
     const requestId = response.headers.get("x-request-id") ?? undefined;
     const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
 
+    const etag = options.auth === "delivery" ? response.headers.get("etag") : null;
+    const metadata = etag && /^"[0-9a-f]{64}"$/.test(etag) ? { etag } : {};
+    if (response.status === 304 && headers["If-None-Match"]) {
+      return { ok: true, status: 304, ...metadata, data: { not_modified: true } as T };
+    }
     if (response.ok && responseMode === "binary") {
       let bytes: Buffer;
       try {
@@ -246,6 +261,7 @@ export class SanguineHttpClient {
         ok: true,
         status: response.status,
         ...(requestId !== undefined ? { requestId } : {}),
+        ...metadata,
         data: parsed as T,
       };
     }

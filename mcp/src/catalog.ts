@@ -924,6 +924,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     inputSchema: {
       type: "object", required: [], additionalProperties: false,
       properties: {
+        if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         type: { type: "string", minLength: 1, maxLength: 64, description: "Exact schema key." },
         parent_id: { ...ENTRY_ID, description: "Return only direct children of this Entry." },
         expand: { type: "integer", minimum: 0, maximum: 3, description: "Reference expansion depth (0 to 3, default 0)." },
@@ -945,6 +946,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     inputSchema: {
       type: "object", required: ["path"], additionalProperties: false,
       properties: {
+        if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         path: { type: "string", minLength: 1, maxLength: 2048, description: "Unencoded path, up to 2048 UTF-8 bytes." },
         expand: { type: "integer", minimum: 0, maximum: 3, description: "Reference expansion depth (0 to 3, default 0)." },
       },
@@ -963,6 +965,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     inputSchema: {
       type: "object", required: ["q"], additionalProperties: false,
       properties: {
+        if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         q: { type: "string", minLength: 1, maxLength: 256, description: "Required non-whitespace plain-text search query (up to 256 UTF-8 bytes)." },
         type: { type: "string", minLength: 1, maxLength: 64, description: "Optional exact schema key filter." },
         limit: { type: "integer", minimum: 1, maximum: 50, description: "Page size from 1 to 50, default 20." },
@@ -986,6 +989,7 @@ export const TOOLS: readonly ToolDefinition[] = [
       required: ["id"],
       additionalProperties: false,
       properties: {
+        if_none_match: { type: "string", minLength: 1, maxLength: 1024, description: "Optional If-None-Match header. Reuse the quoted ETag from result._meta.etag." },
         id: { type: "string", minLength: 1, maxLength: 128 },
         expand: { type: "integer", minimum: 0, maximum: 3, description: "Reference expansion depth (0 to 3, default 0)." },
       },

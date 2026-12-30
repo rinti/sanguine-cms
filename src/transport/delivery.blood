@@ -114,10 +114,10 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
     let actor = authorize(path, req, failures)?
     let db = sanguine.storage.Connection.open(path, .ReadOnly) catch { _ => fail .Internal }
     defer sanguine.storage.Connection.close(move db)
-    let body = try {
+    let (body, version) = try {
         db.snapshot { mut tx =>
             if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
-            if req.route_id == DELIVERY_SEARCH {
+            let json = if req.route_id == DELIVERY_SEARCH {
                 let query = search_request(req.query())?
                 sanguine.entries.search_published(mut tx, registry, actor.space_id, query, cursor_key)?
             } else {
@@ -136,6 +136,7 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
                     },
                 }
             }
+            (json, sanguine.policy.policy_version(mut tx, actor.space_id)?)
         }?
     } catch {
         sanguine.entries.DeliveryLimit.Targets => return problem_detail(413, "expansion_limit", "/expand"),
@@ -145,5 +146,22 @@ priv fn delivery(path: str, registry: sanguine.schema.Registry, req: http.Reques
         Fault.NotFound | sanguine.entries.Error.Missing => fail .NotFound,
         _ => fail .Internal,
     }
-    http.Response.text(200, body).with_content_type("application/json")
+    // Compare only after authentication, projection and all visibility checks.
+    let digest = sanguine.identity.sha256_hex("${actor.space_id.len()}:${actor.space_id}:$version:$body") catch { _ => fail .Internal }
+    let tag = "\"$digest\""
+    let response = if if_none_match_matches(req.header("If-None-Match") ?? "", tag) {
+        http.Response { status: 304, content_type: "", headers: "", body: .Empty }
+    } else {
+        http.Response.text(200, body).with_content_type("application/json")
+    }
+    response.with_header("ETag", tag)
+        .with_header("Cache-Control", "public, no-cache")
+        .with_header("Vary", "Authorization")
+}
+
+test "delivery validators compare weakly and reject broken lists" {
+    assert if_none_match_matches("*", "\"ok\"")
+    assert if_none_match_matches("\"one,two\", W/\"ok\"", "\"ok\"")
+    assert !if_none_match_matches("W/\"other\"", "\"ok\"")
+    assert !if_none_match_matches("\"ok\"junk", "\"ok\"")
 }

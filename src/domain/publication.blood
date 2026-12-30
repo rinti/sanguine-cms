@@ -38,7 +38,7 @@ priv fn apply_publication(mut tx: sanguine.storage.Connection, registry: sanguin
         .Withdraw => {
             if entry.published_id != .Some(revision_id.clone()) { fail .Conflict }
             check_live_dependents(mut tx, registry, entry.key)?
-            withdraw_live(mut tx, entry, revision_id, principal, request_id)?
+            withdraw_live(mut tx, registry, entry, revision_id, principal, request_id)?
         },
     }
 }
@@ -81,13 +81,20 @@ priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.sch
     if entry.published_path.is_some() && entry.published_path != path && has_published_descendants(mut tx, entry.key)? {
         fail .PublishedBranch
     }
+    let renamed = entry.published_path.is_some() && entry.published_path != path
+    let previous: Option<PublicLocation> = if renamed { public_location(mut tx, registry, entry.key)? } else { .None }
     match path {
         .Some(url) => pin(mut tx, entry, url, instance)?,
         .None => pin_unroutable(mut tx, entry, instance)?,
     }
     let published = read(mut tx, entry.key)?
     sync_search_subtree(mut tx, registry, published)?
-    record(mut tx, entry, "entry.publish", actor, request_id, .None)?
+    let affected = public_impact(mut tx, registry, entry.key, entry.parent_id.is_some() && entry.published_id.is_none())?
+    if !affected.is_empty() && previous is .Some(old) { affected.push(old) }
+    record_revision(mut tx, entry, AuditMeta {
+        revision_id: rev.id.clone(), action: "entry.publish",
+        actor: actor.clone(), request_id: request_id.clone(), affected,
+    }, .None)?
     published
 }
 
@@ -130,10 +137,11 @@ priv fn check_publication_references(mut tx: sanguine.storage.Connection, regist
     }
 }
 
-priv fn withdraw_live(mut tx: sanguine.storage.Connection, entry: Entry, revision_id: str,
+priv fn withdraw_live(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, entry: Entry, revision_id: str,
     actor: str, request_id: str) -> Entry
     needs { sanguine.storage.SQLite, std.sys.Clock } fails { Error, sanguine.storage.Error } {
     if has_published_descendants(mut tx, entry.key)? { fail .PublishedBranch }
+    let affected = public_impact(mut tx, registry, entry.key, false)?
     clear_published(mut tx, entry, revision_id)?
     if entry.parent_id.is_some() {
         delete_search_subtree(mut tx, entry.key)?
@@ -142,7 +150,7 @@ priv fn withdraw_live(mut tx: sanguine.storage.Connection, entry: Entry, revisio
     }
     record_revision(mut tx, entry, AuditMeta {
         revision_id: revision_id.clone(),
-        action: "entry.withdraw",
+        action: "entry.withdraw", affected,
         actor: actor.clone(),
         request_id: request_id.clone(),
     }, .None)?

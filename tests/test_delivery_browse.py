@@ -16,7 +16,7 @@ class DeliveryBrowse(DeliveryCase):
     def get(self, url, status=200, who="delivery"):
         reply = self.req("GET", url, who=who)
         self.assertEqual(reply.status, status, reply.body)
-        self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        self.assertEqual(reply.headers["Cache-Control"], "public, no-cache" if reply.status == 200 else "private, no-store")
         if status == 404:
             self.assertEqual(reply.body, MISSING)
         if status == 400:

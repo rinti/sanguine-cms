@@ -26,7 +26,7 @@ class Transport(unittest.TestCase):
     def check(self, reply, status=200, code=None):
         self.assertEqual(reply.status, status)
         self.assertEqual(reply.headers.get_content_type(), "application/json")
-        self.assertEqual(reply.headers["Cache-Control"], "no-store")
+        self.assertEqual(reply.headers["Cache-Control"], "no-store" if reply.status == 200 else "private, no-store")
         self.assertEqual(reply.headers["Connection"], "close")
         self.assertFalse(any(k.lower().startswith("access-control-") for k in reply.headers))
         request_id = reply.headers["X-Request-ID"]

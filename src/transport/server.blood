@@ -107,7 +107,7 @@ priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.confi
     let response = reply.with_header("X-Request-ID", id)
         .with_header("X-Content-Type-Options", "nosniff")
     if response.header("Cache-Control").is_none() {
-        let cc = if is_preview { "private, no-store" } else { "no-store" }
+        let cc = if is_preview || status >= 400 { "private, no-store" } else { "no-store" }
         response = response.with_header("Cache-Control", cc)
     }
     let tx = std.bytes.Bytes.new()

@@ -168,7 +168,20 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 
 ### Browse, resolve, search and expand published Entries
 
-Use `SANGUINE_DELIVERY_TOKEN` for all four delivery tools. Call
+Use `SANGUINE_DELIVERY_TOKEN` for all four delivery tools. Their results
+and all four delivery resources expose the quoted validator in
+`result._meta.etag` and HTTP status in `result._meta.status`. For
+[conditional reads](delivery.md#revalidate-cached-responses), pass the
+saved string as the optional tool argument `if_none_match` or in
+`params._meta.if_none_match` on `resources/read` (1–1024 printable ASCII
+characters). MCP sends it as a header and keeps resource URIs unchanged.
+A match returns status 304 in metadata and `{"not_modified":true}` as
+the JSON text. A 200 keeps the full public JSON shape. The MCP server
+stores no cached responses. Access loss still returns an error.
+[Webhook administration](delivery.md#send-public-webhooks) remains local
+to the CLI.
+
+Call
 `sanguine_list_published_entries` with `{"type":"index","limit":2}`.
 The payload contains `items` and `next_cursor`. An empty result is
 `{"items":[],"next_cursor":null}`. Pass any non-null continuation as

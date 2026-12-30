@@ -29,7 +29,7 @@ test commands, and known deployment limitations.
 - **Cross-origin denial**: Any request carrying an `Origin` header returns `403 origin_denied` across all routes (including health, policy, streaming upload, downloads, and image variants), with no `Access-Control-*` headers emitted.
 - **Strict JSON and UTF-8**: JSON bodies require `Content-Type: application/json` (optional `charset=utf-8`), valid UTF-8 (`400 invalid_utf8`), and exactly one JSON document with no trailing tokens (`400 malformed_json`). Read routes reject non-empty bodies (`400 unexpected_body`).
 - **Accept-loop resilience**: Transient `accept()` errors (including client-side TCP `RST`s surfacing as `EINVAL` on macOS when applying `TCP_NODELAY`) do not terminate the listener loop; only a closed listener (`EBADF`) exits `listen()`.
-- **Defensive headers and minimal logging**: Every HTTP response sets `X-Content-Type-Options: nosniff`, `X-Request-ID` (UUIDv4), `Connection: close`, and `Cache-Control: no-store` (or `private, no-store` for media bytes). `stderr` logs only `request_id=<uuid> status=<code>` — never headers, query strings, paths, or bodies.
+- **Defensive headers and minimal logging**: Every HTTP response sets `X-Content-Type-Options: nosniff`, `X-Request-ID` (UUIDv4), `Connection: close`, and a cache policy. Errors, previews and media bytes use `private, no-store`. [Delivery](delivery.md#revalidate-cached-responses) uses `public, no-cache` with credential variation and revalidation. `stderr` logs only `request_id=<uuid> status=<code>` — never headers, query strings, paths, or bodies.
 
 ### Identity and credential handling
 

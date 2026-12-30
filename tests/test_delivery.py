@@ -41,7 +41,7 @@ class DeliveryCase(EntryApiCase):
         head = self.req("HEAD", DETAIL + eid, who="delivery")
         self.assertEqual((head.status, head.body), (reply.status, b""))
         for response in (reply, head):
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.headers["Cache-Control"], "public, no-cache" if response.status == 200 else "private, no-store")
             self.assertEqual(response.headers["Content-Type"], "application/json")
             self.assertEqual(response.headers["Content-Length"], str(len(reply.body)))
         return reply

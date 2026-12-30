@@ -5,6 +5,7 @@
   "paths": {
     "/v1/delivery/entries": {
       "parameters": [
+        {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
         {"in": "query", "name": "parent_id", "description": "Direct children only", "schema": {"type": "string", "pattern": "^[!-~]{1,128}$"}},
         {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets across the page.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}},
@@ -19,9 +20,10 @@
         "responses": {
           "200": {
             "description": "Visible page without a total count",
-            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryPage"}, "example": {"items": [], "next_cursor": null}}}
           },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
           "403": {"$ref": "#/components/responses/Error"},
@@ -36,11 +38,16 @@
         "operationId": "listPublishedEntriesHeaders",
         "summary": "Return the GET status and headers without a body",
         "security": [{"deliveryBearer": []}],
-        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+        "responses": {
+          "200": {"description": "Same validators as GET without a response body.", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}}},
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "default": {"description": "Same status and headers as GET without a response body."}
+        }
       }
     },
     "/v1/delivery/resolve": {
       "parameters": [
+        {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "query", "name": "path", "required": true, "example": "guide//", "description": "Decoded and normalized paths each allow 1 to 2048 UTF-8 bytes. Add a leading slash, collapse repeated slashes and remove trailing slashes except at root. For example, guide// resolves to /guide. Reject dot segments, controls, surrounding segment whitespace, backslash, percent, question mark and hash.", "schema": {"type": "string", "minLength": 1, "maxLength": 2048}},
         {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}}
       ],
@@ -52,15 +59,16 @@
         "responses": {
           "200": {
             "description": "Published JSON with public fields only and optional included map when expand > 0",
-            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryResponse"}, "example": {"id": "article", "space_id": "site", "type": "index", "schema_version": 1, "slug": "guide", "path": "/guide", "title": "Field guide", "published_at_ms": 1000, "revision_id": "first", "content": {}}}}
           },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
           "403": {"$ref": "#/components/responses/Error"},
           "404": {
             "description": "Missing, foreign, draft-only, withdrawn, archived or restricted Entry, including a hidden ancestor",
-            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "private, no-store"}}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}, "example": {"error": {"code": "not_found", "path": ""}}}}
           },
           "405": {"$ref": "#/components/responses/Error"},
@@ -74,11 +82,16 @@
         "operationId": "resolvePublishedEntryHeaders",
         "summary": "Return the GET status and headers without a body",
         "security": [{"deliveryBearer": []}],
-        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+        "responses": {
+          "200": {"description": "Same validators as GET without a response body.", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}}},
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "default": {"description": "Same status and headers as GET without a response body."}
+        }
       }
     },
     "/v1/delivery/search": {
       "parameters": [
+        {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "query", "name": "q", "required": true, "example": "field guide", "description": "Required bounded plain-text query (1 to 256 UTF-8 bytes, non-whitespace, no control characters). All punctuation, quotes, boolean operators, and SQLite FTS metacharacters (*, NEAR, OR, NOT, ^, :, -, \") are treated strictly as literal search text.", "schema": {"type": "string", "minLength": 1, "maxLength": 256}},
         {"in": "query", "name": "type", "description": "Exact schema key", "schema": {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}},
         {"in": "query", "name": "limit", "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}},
@@ -92,9 +105,10 @@
         "responses": {
           "200": {
             "description": "Visible search hits without a total count",
-            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicSearchPage"}, "example": {"items": [], "next_cursor": null}}}
           },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
           "403": {"$ref": "#/components/responses/Error"},
@@ -109,11 +123,16 @@
         "operationId": "searchPublishedEntriesHeaders",
         "summary": "Return the GET status and headers without a body",
         "security": [{"deliveryBearer": []}],
-        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+        "responses": {
+          "200": {"description": "Same validators as GET without a response body.", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}}},
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "default": {"description": "Same status and headers as GET without a response body."}
+        }
       }
     },
     "/v1/delivery/entries/{id}": {
       "parameters": [
+        {"in": "header", "name": "If-None-Match", "description": "Revalidate using a quoted ETag, a list of tags (weak comparison), or *. Authorization and visibility are checked first.", "schema": {"type": "string"}},
         {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
         {"in": "query", "name": "expand", "description": "Optional reference expansion depth (0 to 3, default 0). Values above 0 return an included map of up to 50 additional visible targets.", "schema": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0}}
       ],
@@ -125,15 +144,16 @@
         "responses": {
           "200": {
             "description": "Published JSON with public fields only and optional included map when expand > 0",
-            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "no-store"}}},
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PublicEntryResponse"}}}
           },
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
           "400": {"$ref": "#/components/responses/Error"},
           "401": {"$ref": "#/components/responses/Error"},
           "403": {"$ref": "#/components/responses/Error"},
           "404": {
             "description": "Missing, foreign, draft-only, withdrawn, archived or restricted Entry, including a hidden ancestor",
-            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+            "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "private, no-store"}}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Failure"}, "example": {"error": {"code": "not_found", "path": ""}}}}
           },
           "405": {"$ref": "#/components/responses/Error"},
@@ -147,7 +167,11 @@
         "operationId": "getPublishedEntryHeaders",
         "summary": "Check the published Entry with the same access and visibility rules as GET",
         "security": [{"deliveryBearer": []}],
-        "responses": {"default": {"description": "Same status and headers as GET without a response body."}}
+        "responses": {
+          "200": {"description": "Same validators as GET without a response body.", "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}}},
+          "304": {"$ref": "#/components/responses/DeliveryNotModified"},
+          "default": {"description": "Same status and headers as GET without a response body."}
+        }
       }
     },
     "/v1/manage/audit": {
@@ -1976,6 +2000,11 @@
         "description": "Generated by the server for this request",
         "schema": {"type": "string", "format": "uuid"}
       },
+      "DeliveryTag": {
+        "required": true,
+        "description": "Strong validator over the full public representation including expanded entries, Space ID and policy version.",
+        "schema": {"type": "string"}
+      },
       "ETag": {
         "required": true,
         "description": "Strong entity-tag incorporating schema versions and the caller's Space policy_version and effective actions",
@@ -1983,9 +2012,13 @@
       }
     },
     "responses": {
+      "DeliveryNotModified": {
+        "description": "Current public representation matches If-None-Match. No body.",
+        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "ETag": {"$ref": "#/components/headers/DeliveryTag"}, "Cache-Control": {"schema": {"const": "public, no-cache"}}, "Vary": {"schema": {"const": "Authorization"}}}
+      },
       "Error": {
         "description": "Transport failure. Unknown paths return 404. Unsupported methods on registered paths return 405 with Allow.",
-        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "private, no-store"}}},
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/Failure"},
@@ -1995,7 +2028,7 @@
       },
       "DeliveryLimit": {
         "description": "Expansion target limit (expansion_limit at /expand) or 1,048,576-byte serialized response limit (response_too_large) exceeded",
-        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}},
+        "headers": {"X-Request-ID": {"$ref": "#/components/headers/RequestId"}, "Cache-Control": {"schema": {"const": "private, no-store"}}},
         "content": {
           "application/json": {
             "schema": {"$ref": "#/components/schemas/Failure"},
