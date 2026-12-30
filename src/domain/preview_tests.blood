@@ -1,0 +1,256 @@
+namespace sanguine.entries
+
+priv fn preview_test_identity(space: str, principal: str, name: str, scope: str = "manage") -> sanguine.identity.Identity {
+    sanguine.identity.Identity {
+        space_id: space.clone(),
+        principal_id: principal.clone(),
+        kind: "user",
+        name: name.clone(),
+        credential_id: "cred-$principal",
+        scope: scope.clone(),
+        expires_ms: 999999999,
+    }
+}
+
+priv fn preview_test_grant_action(mut db: sanguine.storage.Connection, admin: sanguine.identity.Identity,
+    kind: str, target: str, principal_id: str, action: str, version: i64)
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { sanguine.policy.Error, sanguine.storage.Error } {
+    let _ = sanguine.policy.update(
+        mut db,
+        admin,
+        sanguine.policy.Scope { kind: kind.clone(), id: target.clone() },
+        version,
+        .Permission(sanguine.policy.Grant { subject: "principal", id: principal_id.clone(), action: action.clone() }, true),
+    )?
+}
+
+test "preview grants bind revision, audience, injected clock TTL, digest storage, and idempotent revocation" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let (other_space, other_root_id, other_admin, _, _) = setup_manage_space(mut db)?
+
+        let svc_id = sanguine.identity.provision(mut db, space, "service", "preview-web")?
+        let disabled_svc_id = sanguine.identity.provision(mut db, space, "service", "preview-disabled")?
+        sanguine.identity.disable(mut db, space, disabled_svc_id)?
+        let user_id = sanguine.identity.provision(mut db, space, "user", "NotAService")?
+        let viewer_id = sanguine.identity.provision(mut db, space, "user", "Viewer")?
+        let previewer_id = sanguine.identity.provision(mut db, space, "user", "Previewer")?
+        let preview_only_id = sanguine.identity.provision(mut db, space, "user", "PreviewOnly")?
+        let entry_admin_id = sanguine.identity.provision(mut db, space, "user", "EntryAdmin")?
+
+        let entry_a = create_typed(
+            mut db, reg, Key { space_id: space.clone(), id: root_id.clone() }, "en", "article",
+            Draft {
+                slug: "alpha", title: "Alpha", author_id: admin.principal_id.clone(), created_ms: 100, schema_version: 1,
+                content: r#"{"title":"Alpha","reading_minutes":3,"featured":false,"category":"news","author":{"name":"Admin"}}"#,
+            },
+        )?
+        let entry_b = create_typed(
+            mut db, reg, Key { space_id: space.clone(), id: root_id.clone() }, "en", "article",
+            Draft {
+                slug: "beta", title: "Beta", author_id: admin.principal_id.clone(), created_ms: 110, schema_version: 1,
+                content: r#"{"title":"Beta","reading_minutes":2,"featured":false,"category":"news","author":{"name":"Admin"}}"#,
+            },
+        )?
+        let other_entry = create_typed(
+            mut db, reg, Key { space_id: other_space.clone(), id: other_root_id.clone() }, "en", "article",
+            Draft {
+                slug: "foreign", title: "Foreign", author_id: other_admin.principal_id.clone(), created_ms: 120, schema_version: 1,
+                content: r#"{"title":"Foreign","reading_minutes":1,"featured":false,"category":"news","author":{"name":"Other"}}"#,
+            },
+        )?
+
+        let pv = sanguine.policy.policy_version(mut db, space)?
+        preview_test_grant_action(mut db, admin, "entry", entry_a.key.id, viewer_id, "view_draft", pv)?
+        preview_test_grant_action(mut db, admin, "entry", entry_a.key.id, previewer_id, "view_draft", pv + 1)?
+        preview_test_grant_action(mut db, admin, "entry", entry_a.key.id, previewer_id, "preview", pv + 2)?
+        preview_test_grant_action(mut db, admin, "entry", entry_a.key.id, preview_only_id, "preview", pv + 3)?
+        preview_test_grant_action(mut db, admin, "entry", entry_a.key.id, entry_admin_id, "admin", pv + 4)?
+
+        let viewer = preview_test_identity(space, viewer_id, "Viewer")
+        let previewer = preview_test_identity(space, previewer_id, "Previewer")
+        let preview_only = preview_test_identity(space, preview_only_id, "PreviewOnly")
+        let entry_admin = preview_test_identity(space, entry_admin_id, "EntryAdmin")
+
+        let audiences: Vec<sanguine.config.PreviewAudience> = [
+            sanguine.config.PreviewAudience {
+                audience: "web",
+                space_id: space.clone(),
+                principal_id: svc_id.clone(),
+                handoff_url: "https://preview.example.com/handoff",
+                origin: "https://preview.example.com",
+            },
+            sanguine.config.PreviewAudience {
+                audience: "disabled-svc",
+                space_id: space.clone(),
+                principal_id: disabled_svc_id.clone(),
+                handoff_url: "https://disabled.example.com/handoff",
+                origin: "https://disabled.example.com",
+            },
+            sanguine.config.PreviewAudience {
+                audience: "user-principal",
+                space_id: space.clone(),
+                principal_id: user_id.clone(),
+                handoff_url: "https://user.example.com/handoff",
+                origin: "https://user.example.com",
+            },
+            sanguine.config.PreviewAudience {
+                audience: "other-only",
+                space_id: other_space.clone(),
+                principal_id: other_admin.principal_id.clone(),
+                handoff_url: "https://other.example.com/handoff",
+                origin: "https://other.example.com",
+            },
+        ]
+
+        // Advance injected clock to t = 10_000 ms.
+        std.sys.Clock.TestControl.advance(std.time.millis(10000))
+
+        // Authorized issuance with preview + view_draft succeeds and computes exact expiry.
+        let issued = issue_preview_grant(
+            mut db, audiences, previewer, entry_a.key.id,
+            IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 120 },
+            "req-issue-1",
+        )?
+        assert !issued.grant_id.is_empty()
+        assert issued.secret.len() == 64 && std.enc.is_lower_hex(issued.secret)
+        assert issued.audience == "web"
+        assert issued.expires_at_ms == 130000
+
+        // Verify SQLite stores only SHA-256 digest and never the raw secret.
+        let expected_digest = sanguine.identity.sha256_hex(issued.secret)?
+        let rows = db.query("""
+            SELECT id, space_id, entry_id, revision_id, audience, secret_digest, issued_by, issued_at_ms, expires_at_ms, consumed_at_ms, revoked_at_ms
+            FROM preview_grants WHERE space_id = ?1 AND id = ?2
+            """, [.Text(space.clone()), .Text(issued.grant_id.clone())])?
+        assert rows.len() == 1
+        assert text(rows[0][3])? == entry_a.draft_id
+        assert text(rows[0][4])? == "web"
+        assert text(rows[0][5])? == expected_digest
+        assert text(rows[0][5])? != issued.secret
+        assert text(rows[0][6])? == previewer_id
+        assert integer(rows[0][7])? == 10000
+        assert integer(rows[0][8])? == 130000
+        assert rows[0][9] is .Null
+        assert rows[0][10] is .Null
+
+        // Audit event recorded without the secret or digest.
+        let audits = db.query("""
+            SELECT action, target_kind, target_id, revision_id, actor_id, scope_kind, scope_id, request_id
+            FROM audit_events WHERE space_id = ?1 AND action = 'preview.issue'
+            """, [.Text(space.clone())])?
+        assert audits.len() == 1
+        assert text(audits[0][1])? == "preview_grant"
+        assert text(audits[0][2])? == issued.grant_id
+        assert text(audits[0][3])? == entry_a.draft_id
+        assert text(audits[0][4])? == previewer_id
+        assert text(audits[0][5])? == "entry"
+        assert text(audits[0][6])? == entry_a.key.id
+        assert text(audits[0][7])? == "req-issue-1"
+
+        // TTL boundaries: 300s allowed, 301s and 0s rejected.
+        let max_ttl = issue_preview_grant(
+            mut db, audiences, admin, entry_a.key.id,
+            IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 300 },
+        )?
+        assert max_ttl.expires_at_ms == 310000
+        assert max_ttl.secret != issued.secret
+        assert (try {
+            let _ = issue_preview_grant(mut db, audiences, admin, entry_a.key.id,
+                IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 301 })?
+            false
+        } catch { PreviewError.InvalidTtl => true, _ => ? })
+        assert (try {
+            let _ = issue_preview_grant(mut db, audiences, admin, entry_a.key.id,
+                IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 0 })?
+            false
+        } catch { PreviewError.InvalidTtl => true, _ => ? })
+
+        // Unknown, cross-Space, disabled-service, and non-service audiences rejected.
+        for bad_aud in ["unknown", "other-only", "disabled-svc", "user-principal", "bad/aud"] {
+            assert (try {
+                let _ = issue_preview_grant(mut db, audiences, admin, entry_a.key.id,
+                    IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: bad_aud.clone(), ttl_seconds: 60 })?
+                false
+            } catch { PreviewError.InvalidAudience => true, _ => ? })
+        }
+
+        // Cross-Entry and cross-Space revision mismatches fail with Error.Missing.
+        for wrong_rev in [entry_b.draft_id.clone(), other_entry.draft_id.clone(), "missing-rev"] {
+            assert (try {
+                let _ = issue_preview_grant(mut db, audiences, admin, entry_a.key.id,
+                    IssuePreviewInput { revision_id: wrong_rev.clone(), audience: "web", ttl_seconds: 60 })?
+                false
+            } catch { Error.Missing => true, _ => ? })
+        }
+
+        // Authorization enforcement on issuance:
+        // - viewer (view_draft without preview) -> Error.Forbidden
+        assert (try {
+            let _ = issue_preview_grant(mut db, audiences, viewer, entry_a.key.id,
+                IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 60 })?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+        // - preview_only (preview without view_draft) -> Error.Missing (anti-enumeration)
+        assert (try {
+            let _ = issue_preview_grant(mut db, audiences, preview_only, entry_a.key.id,
+                IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 60 })?
+            false
+        } catch { Error.Missing => true, _ => ? })
+        // - outsider (other Space) -> Error.Missing
+        assert (try {
+            let _ = issue_preview_grant(mut db, audiences, other_admin, entry_a.key.id,
+                IssuePreviewInput { revision_id: entry_a.draft_id.clone(), audience: "web", ttl_seconds: 60 })?
+            false
+        } catch { Error.Missing => true, _ => ? })
+
+        // Cross-scope & unauthorized revocation denials:
+        // - viewer without preview/admin -> Error.Forbidden
+        assert (try {
+            let _ = revoke_preview_grant(mut db, viewer, entry_a.key.id, issued.grant_id)?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+        // - outsider -> Error.Missing
+        assert (try {
+            let _ = revoke_preview_grant(mut db, other_admin, entry_a.key.id, issued.grant_id)?
+            false
+        } catch { Error.Missing => true, _ => ? })
+        // - wrong Entry ID (cross-Entry grant revocation) -> Error.Missing
+        assert (try {
+            let _ = revoke_preview_grant(mut db, admin, entry_b.key.id, issued.grant_id)?
+            false
+        } catch { Error.Missing => true, _ => ? })
+
+        // Idempotent revocation at t = 25_000 ms, then repeated at t = 40_000 ms.
+        std.sys.Clock.TestControl.advance(std.time.millis(15000))
+        let revoked_first = revoke_preview_grant(mut db, entry_admin, entry_a.key.id, issued.grant_id, "req-rev-1")?
+        assert revoked_first.grant_id == issued.grant_id
+        assert revoked_first.entry_id == entry_a.key.id
+        assert revoked_first.revision_id == entry_a.draft_id
+        assert revoked_first.revoked_at_ms == 25000
+
+        std.sys.Clock.TestControl.advance(std.time.millis(15000))
+        let revoked_second = revoke_preview_grant(mut db, previewer, entry_a.key.id, issued.grant_id, "req-rev-2")?
+        assert revoked_second == revoked_first
+
+        // Only one preview.revoke audit event was recorded.
+        let rev_audits = db.query("""
+            SELECT target_id, actor_id, request_id FROM audit_events
+            WHERE space_id = ?1 AND action = 'preview.revoke'
+            """, [.Text(space.clone())])?
+        assert rev_audits.len() == 1
+        assert text(rev_audits[0][0])? == issued.grant_id
+        assert text(rev_audits[0][1])? == entry_admin_id
+        assert text(rev_audits[0][2])? == "req-rev-1"
+
+        // Entry-level preview without view_draft can still revoke on its scoped entry,
+        // and cannot revoke on another entry where it has no grant.
+        let rev_max = revoke_preview_grant(mut db, preview_only, entry_a.key.id, max_ttl.grant_id)?
+        assert rev_max.revoked_at_ms == 40000
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

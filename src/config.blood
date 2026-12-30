@@ -1,5 +1,14 @@
 namespace sanguine.config
 
+@derive(Eq, Show, std.Json)
+pub struct PreviewAudience {
+    pub audience: str,
+    pub space_id: str,
+    pub principal_id: str,
+    pub handoff_url: str,
+    pub origin: str,
+}
+
 pub struct Config {
     pub db_path: str,
     pub media_dir: str,
@@ -7,10 +16,167 @@ pub struct Config {
     pub max_body_bytes: u64,
     pub max_upload_bytes: u64,
     pub request_timeout_ms: u64,
+    pub preview_audiences: Vec<PreviewAudience> = [],
 }
 
 pub struct Invalid {
     pub message: str,
+}
+
+priv const MAX_PREVIEW_AUDIENCES: u64 = 64
+
+pub fn valid_preview_audience_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_scoped_id(value: str) -> bool {
+    if !sanguine.schema.valid_entry_id(value) || value == "." || value == ".." {
+        return false
+    }
+    !value.contains("/") && !value.contains("\\")
+}
+
+/// Validate a configured external frontend handoff URL and return its canonical origin (`scheme://host[:port]`).
+/// Forbids non-HTTP(S) schemes, userinfo, query strings, fragments, whitespace, and control characters.
+pub fn preview_handoff_origin(url: str) -> Option<str> {
+    if !sanguine.schema.valid_rich_text_href(url) { return .None }
+    if url.contains("?") || url.contains("#") { return .None }
+    let prefix_len: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return .None }
+    let auth_end: u64 = url.len()
+    for i in prefix_len..url.len() {
+        if url.byte(i) == 47 { // '/'
+            auth_end = i
+            break
+        }
+    }
+    if auth_end <= prefix_len { return .None }
+    .Some(std.text.ascii_lower_str(url[0..auth_end].clone()))
+}
+
+priv fn preview_origin_only(raw: str) -> Option<str> {
+    let origin = preview_handoff_origin(raw)?
+    let prefix_len: u64 = if raw.starts_with("https://") { 8 } else { 7 }
+    for i in prefix_len..raw.len() {
+        if raw.byte(i) == 47 { return .None }
+    }
+    .Some(origin)
+}
+
+pub fn parse_preview_audiences(raw: str) -> Vec<PreviewAudience> fails { Invalid } {
+    let cur = std.json.Cursor.new(raw)
+    let doc = cur.next_doc() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES must be a JSON array" } }
+    let .Some(arr) = doc else { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES must be a JSON array" } }
+    let kind = arr.kind() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES must be a JSON array" } }
+    if !(kind is .Array) {
+        fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES must be a JSON array" }
+    }
+    let result: Vec<PreviewAudience> = []
+    let seen: Set<str> = Set.new()
+    loop {
+        let next = arr.next_elem() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES contains malformed JSON" } }
+        let .Some(item) = next else { break }
+        if result.len() >= MAX_PREVIEW_AUDIENCES {
+            fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES exceeds maximum of $MAX_PREVIEW_AUDIENCES entries" }
+        }
+        let ik = item.kind() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES entries must be JSON objects" } }
+        if !(ik is .Object) {
+            fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES entries must be JSON objects" }
+        }
+        let audience: Option<str> = .None
+        let space_id: Option<str> = .None
+        let principal_id: Option<str> = .None
+        let handoff_url: Option<str> = .None
+        let explicit_origin: Option<str> = .None
+        loop {
+            let nf = item.next_field() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES contains malformed entry" } }
+            let .Some(field) = nf else { break }
+            let key = field.key_str() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES contains invalid key" } }
+            match key {
+                "audience" => {
+                    if audience.is_some() { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES has duplicate audience field" } }
+                    let s = field.value.as_str() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES audience must be a string" } }
+                    if !valid_preview_audience_name(s) {
+                        fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES audience must be 1..128 characters of [A-Za-z0-9._-]" }
+                    }
+                    audience = .Some(s)
+                },
+                "space_id" => {
+                    if space_id.is_some() { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES has duplicate space_id field" } }
+                    let s = field.value.as_str() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES space_id must be a string" } }
+                    if !valid_scoped_id(s) {
+                        fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES space_id must be a valid Space identifier" }
+                    }
+                    space_id = .Some(s)
+                },
+                "principal_id" => {
+                    if principal_id.is_some() { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES has duplicate principal_id field" } }
+                    let s = field.value.as_str() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES principal_id must be a string" } }
+                    if !valid_scoped_id(s) {
+                        fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES principal_id must be a valid service principal identifier" }
+                    }
+                    principal_id = .Some(s)
+                },
+                "handoff_url" => {
+                    if handoff_url.is_some() { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES has duplicate handoff_url field" } }
+                    let s = field.value.as_str() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES handoff_url must be a string" } }
+                    handoff_url = .Some(s)
+                },
+                "origin" => {
+                    if explicit_origin.is_some() { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES has duplicate origin field" } }
+                    let s = field.value.as_str() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES origin must be a string" } }
+                    explicit_origin = .Some(s)
+                },
+                _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES contains an unrecognized field" },
+            }
+        }
+        let .Some(aud) = audience else { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES entry requires audience" } }
+        let .Some(sid) = space_id else { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES entry requires space_id" } }
+        let .Some(pid) = principal_id else { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES entry requires principal_id" } }
+        let .Some(url) = handoff_url else { fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES entry requires handoff_url" } }
+        let .Some(origin) = preview_handoff_origin(url) else {
+            fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES handoff_url must be an http:// or https:// URL without credentials, query, or fragment" }
+        }
+        if explicit_origin is .Some(raw_origin) {
+            let .Some(parsed_origin) = preview_origin_only(raw_origin) else {
+                fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES origin must be an http:// or https:// origin without path, query, or fragment" }
+            }
+            if parsed_origin != origin {
+                fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES origin must match handoff_url origin" }
+            }
+        }
+        if !seen.insert("$sid\n$aud") {
+            fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES contains a duplicate audience in the same Space" }
+        }
+        result.push(PreviewAudience {
+            audience: aud,
+            space_id: sid,
+            principal_id: pid,
+            handoff_url: url,
+            origin,
+        })
+    }
+    let extra = cur.next_doc() catch { _ => fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES must contain exactly one JSON array" } }
+    if extra.is_some() {
+        fail Invalid { message: "SANGUINE_PREVIEW_AUDIENCES must contain exactly one JSON array" }
+    }
+    result
+}
+
+pub fn find_preview_audience(audiences: Vec<PreviewAudience>, space_id: str, audience: str) -> Option<PreviewAudience> {
+    for item in audiences {
+        if item.space_id == space_id && item.audience == audience {
+            return .Some(item.clone())
+        }
+    }
+    .None
 }
 
 priv fn setting(name: str, fallback: str) -> str needs { std.sys.Env } fails { Invalid } {
@@ -82,6 +248,9 @@ pub fn load() -> Config needs { std.sys.Env } fails { Invalid } {
         fail Invalid { message: "SANGUINE_LISTEN must use 127.0.0.1 or [::1] with a port in 1..65535" }
     }
 
+    let preview_raw = setting("SANGUINE_PREVIEW_AUDIENCES", "[]")?
+    let preview_audiences = parse_preview_audiences(preview_raw)?
+
     Config {
         db_path,
         media_dir,
@@ -89,5 +258,6 @@ pub fn load() -> Config needs { std.sys.Env } fails { Invalid } {
         max_body_bytes: limit("SANGUINE_MAX_BODY_BYTES", "1048576", 67108864)?,
         max_upload_bytes: limit("SANGUINE_MAX_UPLOAD_BYTES", "10485760", 104857600)?,
         request_timeout_ms: limit("SANGUINE_REQUEST_TIMEOUT_MS", "10000", 300000)?,
+        preview_audiences,
     }
 }

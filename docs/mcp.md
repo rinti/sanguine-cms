@@ -81,8 +81,10 @@ Issue a scoped `manage` token locally with `./sanguine identity issue` (see the
   (`redirect: "error"`) to avoid credential leakage.
 - **Secret redaction**: Configured tokens (`SANGUINE_API_TOKEN`,
   `SANGUINE_DELIVERY_TOKEN`, and their URL-encoded forms), `Authorization: Bearer`
-  headers and embedded URL credentials are redacted from `stdout`, `stderr` and
-  error payloads.
+  headers, embedded URL credentials, and inline request/response `secret`/`token`
+  values are redacted from `stderr` diagnostics and error payloads (while
+  `sanguine_issue_preview_grant` returns the newly issued one-time handoff
+  `secret` strictly in its `201` tool response).
 
 ## Tools
 
@@ -152,6 +154,8 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_list_entry_schedules` | `listEntrySchedules` | `GET /v1/manage/entries/{id}/schedules` | `true` | `false` | `true` | List schedule history with `view_draft`, `limit` and `offset`. |
 | `sanguine_create_entry_schedules` | `createEntrySchedules` | `POST /v1/manage/entries/{id}/schedules` | `false` | `true` | `false` | Schedule publication, expiry or both with `view_draft` and `publish`. |
 | `sanguine_cancel_entry_schedule` | `cancelEntrySchedule` | `DELETE /v1/manage/entries/{id}/schedules/{schedule_id}` | `false` | `true` | `true` | Cancel a pending schedule with `view_draft` and `publish`. |
+| `sanguine_issue_preview_grant` | `issuePreviewGrant` | `POST /v1/manage/entries/{id}/previews` | `false` | `false` | `false` | Issue a short-lived one-time [preview grant](preview.md) for a saved revision and configured `audience` (TTL 1–300s). |
+| `sanguine_revoke_preview_grant` | `revokePreviewGrant` | `DELETE /v1/manage/entries/{id}/previews/{grant_id}` | `false` | `true` | `true` | Idempotently revoke a Space- and Entry-scoped [preview grant](preview.md) with `preview` or `admin`. |
 | `sanguine_publish_entry` | `publishEntry` | `POST /v1/manage/entries/{id}/publish` | `false` | `true` | `false` | Publish the exact current draft with `id`, `expected_version` and `revision_id`. |
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |

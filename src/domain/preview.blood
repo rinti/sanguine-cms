@@ -1,0 +1,181 @@
+namespace sanguine.entries
+
+pub const MAX_PREVIEW_TTL_SECONDS: i64 = 300
+
+@derive(Eq, Show)
+pub struct IssuePreviewInput {
+    pub revision_id: str,
+    pub audience: str,
+    pub ttl_seconds: i64 = MAX_PREVIEW_TTL_SECONDS,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IssuedPreviewGrant {
+    pub grant_id: str,
+    pub secret: str,
+    pub audience: str,
+    pub expires_at_ms: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RevokedPreviewGrant {
+    pub grant_id: str,
+    pub entry_id: str,
+    pub revision_id: str,
+    pub audience: str,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PreviewError {
+    InvalidAudience,
+    InvalidTtl,
+    Platform,
+}
+
+/// Issue a short-lived, single-use preview grant bound to one Entry revision, Space, and
+/// configured external frontend audience. Persists only the SHA-256 digest of the generated
+/// secret and records a secret-free audit event in the same SQLite write transaction.
+pub fn issue_preview_grant(
+    mut db: sanguine.storage.Connection,
+    audiences: Vec<sanguine.config.PreviewAudience>,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    input: IssuePreviewInput,
+    request_id: str = "",
+) -> IssuedPreviewGrant
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
+    fails { Error, PreviewError, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.actions.contains("preview") { fail Error.Forbidden }
+        if input.ttl_seconds < 1 || input.ttl_seconds > MAX_PREVIEW_TTL_SECONDS {
+            fail PreviewError.InvalidTtl
+        }
+        if !sanguine.config.valid_preview_audience_name(input.audience) {
+            fail PreviewError.InvalidAudience
+        }
+        let .Some(configured) = sanguine.config.find_preview_audience(audiences, actor.space_id, input.audience) else {
+            fail PreviewError.InvalidAudience
+        }
+        let svc_rows = tx.query("""
+            SELECT 1 FROM principals
+            WHERE space_id = ?1 AND id = ?2 AND kind = 'service' AND disabled = 0
+            """, [.Text(actor.space_id.clone()), .Text(configured.principal_id.clone())])?
+        if svc_rows.is_empty() {
+            fail PreviewError.InvalidAudience
+        }
+        if !sanguine.schema.valid_entry_id(input.revision_id) { fail Error.Missing }
+        let rev = revision(mut tx, entry.key, input.revision_id)?
+        let raw_bytes = std.sys.Random.bytes(32) catch { _ => fail PreviewError.Platform }
+        let secret = std.enc.hex_str(raw_bytes)
+        let secret_digest = sanguine.identity.sha256_hex(secret) catch { _ => fail PreviewError.Platform }
+        let grant_id = new_id(mut tx)?
+        let now = sanguine.storage.now_ms()
+        let expires_at_ms = now + input.ttl_seconds * 1000
+        let count = tx.execute("""
+            INSERT INTO preview_grants(
+                id, space_id, entry_id, revision_id, audience, secret_digest,
+                issued_by, issued_at_ms, expires_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            """, [
+            .Text(grant_id.clone()), .Text(actor.space_id.clone()), .Text(entry.key.id.clone()),
+            .Text(rev.id.clone()), .Text(configured.audience.clone()), .Text(secret_digest),
+            .Text(actor.principal_id.clone()), .Integer(now), .Integer(expires_at_ms),
+        ])?
+        if count != 1 { fail sanguine.storage.Error.Constraint }
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "preview.issue",
+            target_kind: "preview_grant",
+            target_id: grant_id.clone(),
+            revision_id: rev.id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "entry",
+            scope_id: entry.key.id.clone(),
+        })?
+        IssuedPreviewGrant {
+            grant_id,
+            secret,
+            audience: configured.audience.clone(),
+            expires_at_ms,
+        }
+    }?
+}
+
+/// Idempotently revoke a Space- and Entry-scoped preview grant. Requires scoped `preview` or
+/// `admin` authority on `entry_id` and records a single secret-free audit event on transition.
+pub fn revoke_preview_grant(
+    mut db: sanguine.storage.Connection,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    grant_id: str,
+    request_id: str = "",
+) -> RevokedPreviewGrant
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { Error, sanguine.storage.Error } {
+    db.transaction { mut tx =>
+        if actor.scope != "manage" { fail Error.Forbidden }
+        if !sanguine.schema.valid_entry_id(entry_id) || !sanguine.schema.valid_entry_id(grant_id) {
+            fail Error.Missing
+        }
+        let key = Key { space_id: actor.space_id.clone(), id: entry_id.clone() }
+        let entry = read(mut tx, key)?
+        let caps = sanguine.policy.effective(
+            mut tx,
+            actor.space_id,
+            actor.principal_id,
+            sanguine.policy.Scope { kind: "entry", id: entry.key.id.clone() },
+        )?
+        if !caps.actions.contains("preview") && !caps.actions.contains("admin") {
+            if caps.actions.contains("view_draft") { fail Error.Forbidden }
+            fail Error.Missing
+        }
+        let rows = tx.query("""
+            SELECT revision_id, audience, expires_at_ms, revoked_at_ms
+            FROM preview_grants
+            WHERE space_id = ?1 AND entry_id = ?2 AND id = ?3
+            """, [.Text(actor.space_id.clone()), .Text(entry.key.id.clone()), .Text(grant_id.clone())])?
+        if rows.is_empty() { fail Error.Missing }
+        let row = rows[0]
+        let revision_id = text(row[0])?
+        let audience = text(row[1])?
+        let expires_at_ms = integer(row[2])?
+        if opt_integer(row[3])? is .Some(revoked_at_ms) {
+            return RevokedPreviewGrant {
+                grant_id: grant_id.clone(),
+                entry_id: entry.key.id.clone(),
+                revision_id,
+                audience,
+                expires_at_ms,
+                revoked_at_ms,
+            }
+        }
+        let now = sanguine.storage.now_ms()
+        let count = tx.execute("""
+            UPDATE preview_grants
+            SET revoked_at_ms = ?1
+            WHERE space_id = ?2 AND entry_id = ?3 AND id = ?4 AND revoked_at_ms IS NULL
+            """, [.Integer(now), .Text(actor.space_id.clone()), .Text(entry.key.id.clone()), .Text(grant_id.clone())])?
+        if count != 1 { fail sanguine.storage.Error.Constraint }
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "preview.revoke",
+            target_kind: "preview_grant",
+            target_id: grant_id.clone(),
+            revision_id: revision_id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "entry",
+            scope_id: entry.key.id.clone(),
+        })?
+        RevokedPreviewGrant {
+            grant_id: grant_id.clone(),
+            entry_id: entry.key.id.clone(),
+            revision_id,
+            audience,
+            expires_at_ms,
+            revoked_at_ms: now,
+        }
+    }?
+}

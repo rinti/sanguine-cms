@@ -1,5 +1,5 @@
 import type { Readable, Writable } from "node:stream";
-import { redactText } from "./redact.js";
+import { redactDiagnosticText } from "./redact.js";
 import type { McpServer } from "./server.js";
 
 export const DEFAULT_MAX_LINE_BYTES = 32 * 1024 * 1024;
@@ -17,7 +17,7 @@ export function createDiagnosticLogger(
   secrets: readonly string[],
 ): (message: string) => void {
   return (message: string) => {
-    const safe = redactText(message, secrets);
+    const safe = redactDiagnosticText(message, secrets);
     errorOutput.write(`[sanguine-mcp] ${safe}\n`);
   };
 }

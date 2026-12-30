@@ -556,3 +556,60 @@ test "search index upgrade adds Space-scoped tables and prunes hidden branches a
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "preview grants upgrade adds Space-scoped grant table with revision and principal invariants" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 18))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s1','root1'), ('s2','root2')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s1','root1',NULL,0,'','en','index',1,'r1'),
+                       ('s1','child1','root1',0,'child','en','article',1,'r1b'),
+                       ('s2','root2',NULL,0,'','en','index',1,'r2')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,title,author_id,created_ms,schema_version,content)
+                VALUES ('s1','root1','r1','index','','Root 1','u1',10,1,'{}'),
+                       ('s1','child1','r1b','article','child','Child 1','u1',15,1,'{}'),
+                       ('s2','root2','r2','index','','Root 2','u2',20,1,'{}')
+                """, [])?
+            let _ = tx.execute("INSERT INTO principals(space_id,id,kind,name,disabled) VALUES ('s1','u1','user','Editor',0), ('s2','u2','user','Other',0)", [])?
+        }?
+        let upgraded = apply(mut db, migrations())?
+        assert upgraded.version >= 19
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let _ = db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g1','s1','root1','r1','web',?1,'u1',1000,61000)
+            """, [.Text(digest.clone())])?
+        // Duplicate digest is rejected.
+        assert (try db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g2','s1','root1','r1','web',?1,'u1',1000,61000)
+            """, [.Text(digest.clone())])) is .Err(.Constraint)
+        // Cross-Entry revision mismatch is rejected by FK.
+        assert (try db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g3','s1','root1','r1b','web',hex(randomblob(32)),'u1',1000,61000)
+            """, [])) is .Err(.Constraint)
+        // Cross-Space issuer is rejected by FK.
+        assert (try db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g4','s1','root1','r1','web',hex(randomblob(32)),'u2',1000,61000)
+            """, [])) is .Err(.Constraint)
+        // Non-positive TTL (expires_at_ms <= issued_at_ms) is rejected by CHECK.
+        assert (try db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g5','s1','root1','r1','web',hex(randomblob(32)),'u1',1000,1000)
+            """, [])) is .Err(.Constraint)
+        // Short secret_digest is rejected by CHECK.
+        assert (try db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g6','s1','root1','r1','web','short','u1',1000,61000)
+            """, [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

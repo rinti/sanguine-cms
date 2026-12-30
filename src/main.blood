@@ -8,7 +8,7 @@ priv layer Services = { storage.SQLite, identity.Digest, media.NativeImage, std.
 @derive(cli.Command)
 @cli.Command(
     name: "sanguine",
-    after_help: "Environment: SANGUINE_DB_PATH, SANGUINE_MEDIA_DIR, SANGUINE_LISTEN, SANGUINE_MAX_BODY_BYTES, SANGUINE_MAX_UPLOAD_BYTES, SANGUINE_REQUEST_TIMEOUT_MS",
+    after_help: "Environment: SANGUINE_DB_PATH, SANGUINE_MEDIA_DIR, SANGUINE_LISTEN, SANGUINE_MAX_BODY_BYTES, SANGUINE_MAX_UPLOAD_BYTES, SANGUINE_REQUEST_TIMEOUT_MS, SANGUINE_PREVIEW_AUDIENCES",
 )
 priv enum Command {
     /// Validate and print database, listen and request settings.
@@ -88,7 +88,8 @@ priv fn execute(command: Command) -> u8
                 "SANGUINE_LISTEN=${cfg.listen.text()}",
                 "SANGUINE_MAX_BODY_BYTES=${cfg.max_body_bytes}",
                 "SANGUINE_MAX_UPLOAD_BYTES=${cfg.max_upload_bytes}",
-                "SANGUINE_REQUEST_TIMEOUT_MS=${cfg.request_timeout_ms}\n",
+                "SANGUINE_REQUEST_TIMEOUT_MS=${cfg.request_timeout_ms}",
+                "SANGUINE_PREVIEW_AUDIENCES=${std.json.encode(cfg.preview_audiences)}\n",
             ], "\n"))?
         },
     }

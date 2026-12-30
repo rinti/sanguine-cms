@@ -1,0 +1,79 @@
+namespace sanguine.transport
+
+priv const PREVIEW_ISSUE: u32 = 64
+priv const PREVIEW_REVOKE: u32 = 65
+
+priv fn preview_route(route: u32) -> bool {
+    route == PREVIEW_ISSUE || route == PREVIEW_REVOKE
+}
+
+priv fn decode_issue_preview(body: [u8]) -> sanguine.entries.IssuePreviewInput fails { EntryHttpError } {
+    if body.is_empty() { fail .Fault(.BadRequest, "") }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+    let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+    let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+    if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+
+    let revision_id: Option<str> = .None
+    let audience: Option<str> = .None
+    let ttl_seconds: Option<i64> = .None
+
+    loop {
+        let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+        match key {
+            "revision_id" => {
+                if revision_id.is_some() { fail .Fault(.BadRequest, "/revision_id") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/revision_id") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/revision_id") }
+                revision_id = .Some(s)
+            },
+            "audience" => {
+                if audience.is_some() { fail .Fault(.BadRequest, "/audience") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/audience") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/audience") }
+                audience = .Some(s)
+            },
+            "ttl_seconds" => {
+                if ttl_seconds.is_some() { fail .Fault(.BadRequest, "/ttl_seconds") }
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/ttl_seconds") }
+                ttl_seconds = .Some(v)
+            },
+            // Never echo unknown keys so accidental secret fields are not reflected in errors.
+            _ => fail .Fault(.BadRequest, ""),
+        }
+    }
+
+    let .Some(rev_id) = revision_id else { fail .Fault(.BadRequest, "/revision_id") }
+    let .Some(aud) = audience else { fail .Fault(.BadRequest, "/audience") }
+    sanguine.entries.IssuePreviewInput {
+        revision_id: rev_id,
+        audience: aud,
+        ttl_seconds: ttl_seconds ?? sanguine.entries.MAX_PREVIEW_TTL_SECONDS,
+    }
+}
+
+priv fn preview_request(
+    mut db: sanguine.storage.Connection,
+    preview_audiences: Vec<sanguine.config.PreviewAudience>,
+    actor: sanguine.identity.Identity,
+    req: http.Request,
+    request_id: str,
+) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.entries.PreviewError, sanguine.storage.Error } {
+    if !req.query().is_empty() { fail EntryHttpError.Fault(.BadRequest, "") }
+    let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+    if req.route_id == PREVIEW_ISSUE {
+        let input = decode_issue_preview(req.body_bytes())?
+        let issued = sanguine.entries.issue_preview_grant(
+            mut db, preview_audiences, actor, entry_id, input, request_id,
+        )?
+        return http.Response.json(201, issued).with_header("Cache-Control", "private, no-store")
+    }
+    let .Some(grant_id) = req.param(1) else { fail EntryHttpError.Fault(.NotFound, "") }
+    let revoked = sanguine.entries.revoke_preview_grant(mut db, actor, entry_id, grant_id, request_id)?
+    http.Response.json(200, revoked).with_header("Cache-Control", "private, no-store")
+}

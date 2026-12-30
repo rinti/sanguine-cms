@@ -4,7 +4,7 @@ test "health is registered only for reads" {
     let variants = sanguine.media.VariantFlight.new()
     defer sanguine.media.VariantFlight.release(move variants)
     let reg = default_registry()?
-    provide { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget(), variants, reg, []) } {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget(), variants, reg, [], []) } {
         assert http.call(.Get, "/v1/health").status == 200
         assert http.call(.Post, "/v1/health").status == 405
         assert http.call(.Get, "/health").status == 404
@@ -35,7 +35,7 @@ test "missing credentials exhaust the shared failure budget and recover with mon
     let variants = sanguine.media.VariantFlight.new()
     defer sanguine.media.VariantFlight.release(move variants)
     let reg = default_registry()?
-    provide { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget(), variants, reg, []) } {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test, Api("", "media", 1048576, "test", failure_budget(), variants, reg, [], []) } {
         for _ in 0..8 {
             assert http.call(.Get, "/v1/manage/me").status == 401
         }
@@ -114,5 +114,127 @@ test "delivery query parsing rejects ambiguous parameters and normalizes decoded
     }
     for raw in ["", "path=", "path=x&path=x", "path=x&extra=y", "path=%2e%2e/x", "path=%00", "path=%252e%252e"] {
         assert (try published_request(DELIVERY_RESOLVE, raw)) is .Err(.BadRequest)
+    }
+}
+
+test "preview grant endpoints enforce private no-store headers, strict bodies, and injected clock expiry" {
+    provide { std.sys.Host, sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage } {
+        provide { std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("preview-transport.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+        let reg = default_registry()?
+
+        let space_id = ""
+        let entry_id = ""
+        let rev_id = ""
+        let svc_id = ""
+        let admin_token = ""
+        {
+            let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            let root = sanguine.entries.create_space_typed(
+                mut db, reg, "en", "index",
+                sanguine.entries.Draft { slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}" },
+            )?
+            space_id = root.key.space_id.clone()
+            let admin_id = sanguine.identity.provision(mut db, space_id, "user", "Admin")?
+            sanguine.policy.first_admin(mut db, space_id, admin_id)?
+            svc_id = sanguine.identity.provision(mut db, space_id, "service", "frontend")?
+            admin_token = sanguine.identity.issue(mut db, space_id, admin_id, "manage", 3600)?.token
+            let entry = sanguine.entries.create_typed(
+                mut db, reg, root.key, "en", "article",
+                sanguine.entries.Draft {
+                    slug: "post", title: "Post", author_id: admin_id.clone(), created_ms: 0, schema_version: 1,
+                    content: r#"{"title":"Post","reading_minutes":2,"featured":false,"category":"news","author":{"name":"Admin"}}"#,
+                },
+            )?
+            entry_id = entry.key.id.clone()
+            rev_id = entry.draft_id.clone()
+        }
+
+        let audiences: Vec<sanguine.config.PreviewAudience> = [
+            sanguine.config.PreviewAudience {
+                audience: "web",
+                space_id: space_id.clone(),
+                principal_id: svc_id.clone(),
+                handoff_url: "https://preview.example.com/handoff",
+                origin: "https://preview.example.com",
+            },
+        ]
+        let variants = sanguine.media.VariantFlight.new()
+        defer sanguine.media.VariantFlight.release(move variants)
+        let auth = "Authorization: Bearer $admin_token\r\nContent-Type: application/json\r\n"
+        let auth_only = "Authorization: Bearer $admin_token\r\n"
+
+        provide { Api(db_path, "media", 1048576, "req-test", failure_budget(), variants, reg, [], audiences) } {
+            std.sys.Clock.TestControl.advance(std.time.millis(5000))
+
+            // Unauthenticated error still carries Cache-Control: private, no-store.
+            let unauth = http.call(.Post, "/v1/manage/entries/$entry_id/previews", "Content-Type: application/json\r\n", "{}")
+            assert unauth.status == 401
+            assert unauth.header("Cache-Control") == .Some("private, no-store")
+
+            // Issue preview grant at t = 5_000 ms with TTL = 90s -> expires_at_ms = 95_000.
+            let issue_body = "{\"revision_id\":\"$rev_id\",\"audience\":\"web\",\"ttl_seconds\":90}"
+            let issued_res = http.call(.Post, "/v1/manage/entries/$entry_id/previews", auth, issue_body)
+            assert issued_res.status == 201
+            assert issued_res.header("Cache-Control") == .Some("private, no-store")
+            let .Text(raw_issued) = issued_res.body else {
+                assert false
+                return
+            }
+            let issued = std.json.decode<sanguine.entries.IssuedPreviewGrant>(raw_issued)?
+            assert issued.audience == "web"
+            assert issued.expires_at_ms == 95000
+            assert issued.secret.len() == 64
+
+            // TTL > 300 rejected with 400 + private, no-store.
+            let over_ttl = http.call(.Post, "/v1/manage/entries/$entry_id/previews", auth,
+                "{\"revision_id\":\"$rev_id\",\"audience\":\"web\",\"ttl_seconds\":301}")
+            assert over_ttl.status == 400
+            assert over_ttl.header("Cache-Control") == .Some("private, no-store")
+
+            // Unknown key must not echo secret-like key names in error payload.
+            let leaky_key = "super_secret_probe_value"
+            let bad_key = http.call(.Post, "/v1/manage/entries/$entry_id/previews", auth,
+                "{\"revision_id\":\"$rev_id\",\"audience\":\"web\",\"$leaky_key\":\"val\"}")
+            assert bad_key.status == 400
+            assert bad_key.header("Cache-Control") == .Some("private, no-store")
+            let .Text(bad_key_body) = bad_key.body else {
+                assert false
+                return
+            }
+            assert !bad_key_body.contains(leaky_key)
+
+            // DELETE rejects non-empty body.
+            let del_body = http.call(.Delete, "/v1/manage/entries/$entry_id/previews/${issued.grant_id}", auth, "{}")
+            assert del_body.status == 400
+            assert del_body.header("Cache-Control") == .Some("private, no-store")
+
+            // Idempotent DELETE across injected clock advances.
+            std.sys.Clock.TestControl.advance(std.time.millis(12000))
+            let rev1 = http.call(.Delete, "/v1/manage/entries/$entry_id/previews/${issued.grant_id}", auth_only)
+            assert rev1.status == 200
+            assert rev1.header("Cache-Control") == .Some("private, no-store")
+            let .Text(raw_rev1) = rev1.body else {
+                assert false
+                return
+            }
+            let parsed1 = std.json.decode<sanguine.entries.RevokedPreviewGrant>(raw_rev1)?
+            assert parsed1.revoked_at_ms == 17000
+
+            std.sys.Clock.TestControl.advance(std.time.millis(8000))
+            let rev2 = http.call(.Delete, "/v1/manage/entries/$entry_id/previews/${issued.grant_id}", auth_only)
+            assert rev2.status == 200
+            assert rev2.header("Cache-Control") == .Some("private, no-store")
+            let .Text(raw_rev2) = rev2.body else {
+                assert false
+                return
+            }
+            assert raw_rev2 == raw_rev1
+        }
+        }
     }
 }

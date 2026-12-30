@@ -127,7 +127,8 @@ priv fn authorize(path: str, req: http.Request, failures: ratelimit.AtomicLimite
 
 priv fn management(req: http.Request, path: str, media_dir: str, max_upload_bytes: u64,
     failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight,
-    registry: sanguine.schema.Registry, request_id: str) -> http.Response
+    registry: sanguine.schema.Registry, preview_audiences: Vec<sanguine.config.PreviewAudience>,
+    request_id: str) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let actor = authorize(path, req, failures) catch {
         fault => return problem(fault),
@@ -150,8 +151,9 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
         REVIEW_STATUS | REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL |
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE |
+        PREVIEW_ISSUE | PREVIEW_REVOKE |
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
-            entries_api(path, registry, actor, req, request_id) catch { err => entries_problem(err) }
+            entries_api(path, registry, preview_audiences, actor, req, request_id) catch { err => entries_problem(err) }
         },
         SCHEMAS_LIST | SCHEMA_GET => {
             schemas_api(path, registry, actor, req) catch { fault => problem(fault) }
@@ -170,9 +172,26 @@ priv fn failure_budget() -> ratelimit.AtomicLimiter {
     })
 }
 
+priv fn is_preview_path(req: http.Request) -> bool {
+    let rx = req.rx.view_of()
+    let start = req.head.target.off.to_u64()
+    let path_end = start + req.head.path_len.to_u64()
+    if path_end > rx.len() { return false }
+    let path = std.text.from_utf8_slice(rx[start..path_end]) ?? ""
+    path.starts_with("/v1/manage/entries/") && (path.ends_with("/previews") || path.contains("/previews/"))
+}
+
+priv fn with_preview_cache_control(is_preview: bool, move response: http.Response) -> http.Response {
+    if is_preview && response.header("Cache-Control").is_none() {
+        return response.with_header("Cache-Control", "private, no-store")
+    }
+    response
+}
+
 priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str,
     failures: ratelimit.AtomicLimiter, variants: sanguine.media.VariantFlight,
-    registry: sanguine.schema.Registry, cursor_key: Vec<u8>): http.App
+    registry: sanguine.schema.Registry, cursor_key: Vec<u8>,
+    preview_audiences: Vec<sanguine.config.PreviewAudience>): http.App
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
         builder.add(.Get, "/v1/health", HEALTH)?
@@ -230,6 +249,8 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Post, "/v1/manage/entries/{id}/lease", LEASE_POST)?
         builder.add(.Delete, "/v1/manage/entries/{id}/lease", LEASE_DELETE)?
         builder.add(.Post, "/v1/manage/entries/{id}/lease/override", LEASE_OVERRIDE)?
+        builder.add(.Post, "/v1/manage/entries/{id}/previews", PREVIEW_ISSUE)?
+        builder.add(.Delete, "/v1/manage/entries/{id}/previews/{grant_id}", PREVIEW_REVOKE)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions", REVISION_LIST)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions/diff", REVISION_DIFF)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions/{rev_id}", REVISION_GET)?
@@ -241,34 +262,39 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
     }
 
     fn handle(mut req: http.Request) -> http.Response {
+        let is_preview = preview_route(req.route_id) || is_preview_path(req)
         if has_duplicate_header(req.rx.view_of(), req.head, "Content-Type") {
-            return problem(.BadRequest)
+            return with_preview_cache_control(is_preview, problem(.BadRequest))
         }
         if req.match_status == 405 {
-            return problem(.MethodNotAllowed).with_header("Allow", req.allow)
+            return with_preview_cache_control(is_preview, problem(.MethodNotAllowed).with_header("Allow", req.allow))
         }
-        if req.match_status == 404 { return problem(.NotFound) }
+        if req.match_status == 404 { return with_preview_cache_control(is_preview, problem(.NotFound)) }
         let body = req.body_bytes()
         if req.route_id != ASSETS_UPLOAD && body.len() > 0 {
-            if !json_type(req.header("Content-Type") ?? "") { return problem(.UnsupportedMedia) }
-            validate_json(body) catch { fault => return problem(fault) }
+            if !json_type(req.header("Content-Type") ?? "") {
+                return with_preview_cache_control(is_preview, problem(.UnsupportedMedia))
+            }
+            validate_json(body) catch { fault => return with_preview_cache_control(is_preview, problem(fault)) }
             if delivery_route(req.route_id) || req.route_id == HEALTH || req.route_id == AUDIT_LIST || req.route_id == ME || req.route_id == SPACES ||
                 req.route_id == FOLDERS_LIST || req.route_id == ASSETS_LIST ||
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
                 req.route_id == DISCUSSION_LIST || req.route_id == SCHEDULE_LIST || req.route_id == SCHEDULE_CANCEL ||
+                req.route_id == PREVIEW_REVOKE ||
                 req.route_id == REVIEW_STATUS || req.route_id == EDITORIAL_ACTIONS ||
                 req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
                 req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
                 req.route_id == REVISION_LIST || req.route_id == REVISION_GET || req.route_id == REVISION_DIFF ||
                 req.route_id == SCHEMAS_LIST || req.route_id == SCHEMA_GET {
-                return problem(.UnexpectedBody)
+                return with_preview_cache_control(is_preview, problem(.UnexpectedBody))
             }
         }
-        match req.route_id {
+        let reply = match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),
             DELIVERY_ENTRY | DELIVERY_LIST | DELIVERY_RESOLVE | DELIVERY_SEARCH => delivery(path, registry, req, failures, cursor_key) catch { fault => problem(fault) },
-            _ => management(req, path, media_dir, max_upload_bytes, failures, variants, registry, request_id),
+            _ => management(req, path, media_dir, max_upload_bytes, failures, variants, registry, preview_audiences, request_id),
         }
+        with_preview_cache_control(is_preview, move reply)
     }
 }

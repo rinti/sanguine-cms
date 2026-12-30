@@ -772,6 +772,34 @@ priv fn migrations() -> Vec<Migration> {
                 """,
             ],
         },
+        Migration {
+            version: 19,
+            name: "short-lived preview grants",
+            statements: [
+                """
+                CREATE TABLE preview_grants (
+                    id TEXT NOT NULL,
+                    space_id TEXT NOT NULL,
+                    entry_id TEXT NOT NULL,
+                    revision_id TEXT NOT NULL,
+                    audience TEXT NOT NULL CHECK (length(audience) BETWEEN 1 AND 128),
+                    secret_digest TEXT NOT NULL UNIQUE CHECK (length(secret_digest) = 64),
+                    issued_by TEXT NOT NULL,
+                    issued_at_ms INTEGER NOT NULL CHECK (issued_at_ms >= 0),
+                    expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > issued_at_ms),
+                    consumed_at_ms INTEGER CHECK (consumed_at_ms IS NULL OR consumed_at_ms >= 0),
+                    revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
+                    PRIMARY KEY (space_id, id),
+                    FOREIGN KEY (space_id, entry_id, revision_id)
+                        REFERENCES revisions(space_id, entry_id, id),
+                    FOREIGN KEY (space_id, issued_by)
+                        REFERENCES principals(space_id, id)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX preview_grants_entry ON preview_grants(space_id, entry_id, issued_at_ms, id)",
+                "CREATE INDEX preview_grants_expiry ON preview_grants(space_id, expires_at_ms)",
+            ],
+        },
     ]
 }
 

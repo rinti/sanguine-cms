@@ -1,6 +1,6 @@
 import type { AuthRequirement, HttpMethod } from "./catalog.js";
 import type { Config } from "./config.js";
-import { redactText } from "./redact.js";
+import { extractInlineSecrets, redactDiagnosticText } from "./redact.js";
 
 export interface HttpErrorPayload {
   readonly code: string;
@@ -119,6 +119,8 @@ export class SanguineHttpClient {
       requestBody = JSON.stringify(options.body);
     }
 
+    const requestSecrets = [...this.#config.secrets, ...extractInlineSecrets(options.body)];
+
     const url = `${this.#config.apiUrl}${options.path}`;
 
     let response: Response;
@@ -148,7 +150,7 @@ export class SanguineHttpClient {
         error: {
           code: "network_error",
           path: "",
-          message: redactText(rawMessage, this.#config.secrets),
+          message: redactDiagnosticText(rawMessage, requestSecrets),
         },
       };
     }
@@ -168,8 +170,8 @@ export class SanguineHttpClient {
             code: "network_error",
             path: "",
             status: response.status,
-            ...(requestId !== undefined ? { request_id: requestId } : {}),
-            message: redactText(rawMessage, this.#config.secrets),
+            ...(requestId !== undefined ? { request_id: redactDiagnosticText(requestId, requestSecrets) } : {}),
+            message: redactDiagnosticText(rawMessage, requestSecrets),
           },
         };
       }
@@ -198,8 +200,8 @@ export class SanguineHttpClient {
           code: "network_error",
           path: "",
           status: response.status,
-          ...(requestId !== undefined ? { request_id: requestId } : {}),
-          message: redactText(rawMessage, this.#config.secrets),
+          ...(requestId !== undefined ? { request_id: redactDiagnosticText(requestId, requestSecrets) } : {}),
+          message: redactDiagnosticText(rawMessage, requestSecrets),
         },
       };
     }
@@ -223,7 +225,7 @@ export class SanguineHttpClient {
             code: "invalid_response",
             path: "",
             status: response.status,
-            ...(requestId !== undefined ? { request_id: requestId } : {}),
+            ...(requestId !== undefined ? { request_id: redactDiagnosticText(requestId, requestSecrets) } : {}),
             message: `Expected valid JSON response from Sanguine API (HTTP ${response.status})`,
           },
         };
@@ -236,16 +238,17 @@ export class SanguineHttpClient {
       };
     }
 
+    const errorSecrets = [...requestSecrets, ...extractInlineSecrets(parsed)];
     const apiFailure = parsedOk ? extractApiFailure(parsed) : undefined;
-    const code = redactText(apiFailure?.code ?? `http_${response.status}`, this.#config.secrets);
-    const path = redactText(apiFailure?.path ?? "", this.#config.secrets);
+    const code = redactDiagnosticText(apiFailure?.code ?? `http_${response.status}`, errorSecrets);
+    const path = redactDiagnosticText(apiFailure?.path ?? "", errorSecrets);
     // Whitelist the display fields needed for recovery. Never forward a generation in an error.
     const lease = code === "lease_held" ? (parsed as { lease?: Record<string, unknown> }).lease : undefined;
-    const message = redactText(
+    const message = redactDiagnosticText(
       apiFailure !== undefined
         ? `Sanguine API returned HTTP ${response.status} (${apiFailure.code})`
         : `Sanguine API returned HTTP ${response.status}`,
-      this.#config.secrets,
+      errorSecrets,
     );
 
     return {
@@ -254,10 +257,10 @@ export class SanguineHttpClient {
         code,
         path,
         status: response.status,
-        ...(requestId !== undefined ? { request_id: redactText(requestId, this.#config.secrets) } : {}),
+        ...(requestId !== undefined ? { request_id: redactDiagnosticText(requestId, errorSecrets) } : {}),
         ...(retryAfter !== undefined ? { retry_after: retryAfter } : {}),
         ...(typeof lease?.holder_name === "string" && typeof lease.expires_at_ms === "number"
-          ? { lease: { holder_name: redactText(lease.holder_name, this.#config.secrets), expires_at_ms: lease.expires_at_ms } }
+          ? { lease: { holder_name: redactDiagnosticText(lease.holder_name, errorSecrets), expires_at_ms: lease.expires_at_ms } }
           : {}),
         message,
       },

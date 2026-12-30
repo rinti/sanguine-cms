@@ -363,3 +363,34 @@ test "search rebuild CLI is deterministic, idempotent, and rejects unknown Space
         assert outputs[0] == outputs[1]
     }
 }
+
+test "preview audience registry parses valid Space-scoped audiences and rejects unsafe values" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("SANGUINE_PREVIEW_AUDIENCES", r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://Preview.Example.com:8443/preview/handoff"},{"audience":"web","space_id":"s2","principal_id":"svc2","handoff_url":"http://127.0.0.1:4173/preview","origin":"http://127.0.0.1:4173"}]"#)
+        let cfg = config.load()?
+        assert cfg.preview_audiences.len() == 2
+        let first = config.find_preview_audience(cfg.preview_audiences, "s1", "web")
+        assert first is .Some(a) && a.principal_id == "svc1" && a.origin == "https://preview.example.com:8443"
+        let second = config.find_preview_audience(cfg.preview_audiences, "s2", "web")
+        assert second is .Some(b) && b.principal_id == "svc2" && b.handoff_url == "http://127.0.0.1:4173/preview"
+        assert config.find_preview_audience(cfg.preview_audiences, "s1", "missing").is_none()
+    }
+    provide { Services } {
+        reject("SANGUINE_PREVIEW_AUDIENCES", [
+            "",
+            "{}",
+            "[1]",
+            "[] []",
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1"}]"#,
+            r#"[{"audience":"bad/name","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"javascript:alert(1)"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://user:pass@example.com/p"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p?secret=1"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p#frag"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p","origin":"https://other.example.com"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p","origin":"https://example.com/p"}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p","extra":true}]"#,
+            r#"[{"audience":"web","space_id":"s1","principal_id":"svc1","handoff_url":"https://example.com/p"},{"audience":"web","space_id":"s1","principal_id":"svc2","handoff_url":"https://other.example.com/p"}]"#,
+        ])?
+    }
+}

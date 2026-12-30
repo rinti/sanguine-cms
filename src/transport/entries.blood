@@ -355,12 +355,13 @@ priv fn revision_query(req: http.Request) -> Map<str, str> fails { EntryHttpErro
 priv fn entries_request(
     mut db: sanguine.storage.Connection,
     registry: sanguine.schema.Registry,
+    preview_audiences: Vec<sanguine.config.PreviewAudience>,
     actor: sanguine.identity.Identity,
     req: http.Request,
     request_id: str,
 ) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
-    fails { EntryHttpError, sanguine.entries.Error, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
+    fails { EntryHttpError, sanguine.entries.Error, sanguine.entries.PreviewError, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error } {
     match req.route_id {
         AUDIT_LIST => {
             let query = parse_audit_query(req.query()) catch { fault => fail EntryHttpError.Fault(fault, "") }
@@ -406,6 +407,9 @@ priv fn entries_request(
         },
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE => {
             lease_request(mut db, actor, req, request_id)?
+        },
+        PREVIEW_ISSUE | PREVIEW_REVOKE => {
+            preview_request(mut db, preview_audiences, actor, req, request_id)?
         },
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
@@ -472,6 +476,7 @@ priv fn entries_problem(err: EntryHttpError) -> http.Response {
 priv fn entries_api(
     db_path: str,
     registry: sanguine.schema.Registry,
+    preview_audiences: Vec<sanguine.config.PreviewAudience>,
     actor: sanguine.identity.Identity,
     req: http.Request,
     request_id: str,
@@ -490,17 +495,20 @@ priv fn entries_api(
         if readonly {
             db.snapshot { mut tx =>
                 if !sanguine.identity.active(mut tx, actor)? { fail EntryHttpError.Fault(.Unauthorized, "") }
-                entries_request(mut tx, registry, actor, req, request_id)?
+                entries_request(mut tx, registry, preview_audiences, actor, req, request_id)?
             }?
         } else {
             db.transaction { mut tx =>
                 if !sanguine.identity.active(mut tx, actor)? { fail EntryHttpError.Fault(.Unauthorized, "") }
-                entries_request(mut tx, registry, actor, req, request_id)?
+                entries_request(mut tx, registry, preview_audiences, actor, req, request_id)?
             }?
         }
     } catch {
         EntryHttpError.Fault(fault, path) => fail .Fault(fault, path),
         EntryHttpError.Custom { status, code, path } => fail .Custom { status, code, path },
+        sanguine.entries.PreviewError.InvalidAudience => fail .Custom { status: 400, code: "unknown_audience", path: "/audience" },
+        sanguine.entries.PreviewError.InvalidTtl => fail .Custom { status: 400, code: "invalid_ttl", path: "/ttl_seconds" },
+        sanguine.entries.PreviewError.Platform => fail .Fault(.Internal, ""),
         sanguine.entries.Error.Missing => fail .Fault(.NotFound, ""),
         sanguine.entries.Error.Forbidden => fail .Fault(.Forbidden, ""),
         sanguine.entries.Error.InvalidQuery => fail .Fault(.BadRequest, ""),

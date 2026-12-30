@@ -1636,6 +1636,65 @@
         }
       }
     },
+    "/v1/manage/entries/{id}/previews": {
+      "post": {
+        "operationId": "issuePreviewGrant",
+        "summary": "Issue a short-lived one-time preview grant for one saved Entry revision",
+        "description": "Requires scoped view_draft and preview access on the Entry. Verifies revision_id belongs to the Entry in the authenticated Space, validates audience against configured SANGUINE_PREVIEW_AUDIENCES with an active service principal, and caps ttl_seconds at 300 seconds (default 300). Persists only the SHA-256 digest of the generated secret and records a secret-free preview.issue audit event. Always returns Cache-Control: private, no-store.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IssuePreviewGrant"}}}},
+        "responses": {
+          "201": {
+            "description": "Issued one-time preview grant and opaque handoff secret",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "Cache-Control": {"schema": {"const": "private, no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IssuedPreviewGrant"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "415": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
+    "/v1/manage/entries/{id}/previews/{grant_id}": {
+      "delete": {
+        "operationId": "revokePreviewGrant",
+        "summary": "Idempotently revoke a Space- and Entry-scoped preview grant",
+        "description": "Requires scoped preview or admin authority on the Entry. Revokes the matching grant once, recording a secret-free preview.revoke audit event, and returns the recorded revocation state unchanged on repeated calls. Always returns Cache-Control: private, no-store.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
+          {"in": "path", "name": "grant_id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked preview grant metadata (without secret)",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "Cache-Control": {"schema": {"const": "private, no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RevokedPreviewGrant"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/publish": {
       "post": {
         "operationId": "publishEntry",
@@ -2823,6 +2882,40 @@
           "schemas": {"type": "array", "items": {"$ref": "#/components/schemas/PermittedSchema"}}
         }
       },
+      "IssuePreviewGrant": {
+        "type": "object",
+        "required": ["revision_id", "audience"],
+        "additionalProperties": false,
+        "properties": {
+          "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "audience": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$"},
+          "ttl_seconds": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 300, "default": 300}
+        }
+      },
+      "IssuedPreviewGrant": {
+        "type": "object",
+        "required": ["grant_id", "secret", "audience", "expires_at_ms"],
+        "additionalProperties": false,
+        "properties": {
+          "grant_id": {"type": "string"},
+          "secret": {"type": "string", "description": "Opaque one-time 256-bit hex secret returned once at issuance; only its SHA-256 digest is stored."},
+          "audience": {"type": "string"},
+          "expires_at_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "RevokedPreviewGrant": {
+        "type": "object",
+        "required": ["grant_id", "entry_id", "revision_id", "audience", "expires_at_ms", "revoked_at_ms"],
+        "additionalProperties": false,
+        "properties": {
+          "grant_id": {"type": "string"},
+          "entry_id": {"type": "string"},
+          "revision_id": {"type": "string"},
+          "audience": {"type": "string"},
+          "expires_at_ms": {"type": "integer", "format": "int64"},
+          "revoked_at_ms": {"type": "integer", "format": "int64"}
+        }
+      },
       "Failure": {
         "type": "object",
         "required": ["error"],
@@ -2838,6 +2931,8 @@
                 "x-http-status": {
                   "bad_request": 400,
                   "invalid_position": 400,
+                  "invalid_ttl": 400,
+                  "unknown_audience": 400,
                   "invalid_utf8": 400,
                   "malformed_json": 400,
                   "unexpected_body": 400,

@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { ConfigError, isLoopbackHost, parseConfig } from "../dist/config.js";
 import { SanguineHttpClient } from "../dist/http.js";
-import { redactText, redactUnknown } from "../dist/redact.js";
+import { extractInlineSecrets, redactDiagnosticText, redactText, redactUnknown } from "../dist/redact.js";
 import { validateToolArguments } from "../dist/schema.js";
 import { McpServer } from "../dist/server.js";
 import { runStdioTransport } from "../dist/stdio.js";
@@ -340,7 +340,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 63\/63/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 65\/65/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 
@@ -565,4 +565,63 @@ test("stdio transport caps oversized lines and recovers for subsequent JSON-RPC 
   assert.match(lines[0].error.message, /too large|exceeds/i);
   assert.equal(lines[1].id, 2);
   assert.deepEqual(lines[1].result, {});
+});
+
+test("preview grant tools validate arguments strictly and redact request/response secrets from errors and diagnostics", async () => {
+  const inlineSecret = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+  assert.deepEqual(extractInlineSecrets({ secret: inlineSecret, nested: { token: "tok123" } }), [
+    inlineSecret,
+    "tok123",
+  ]);
+  const redacted = redactDiagnosticText(
+    `Failed body={"secret":"${inlineSecret}"} url=https://example.com?secret=${inlineSecret}&ok=1`,
+    [inlineSecret],
+  );
+  assert.ok(!redacted.includes(inlineSecret));
+  assert.match(redacted, /"secret":"\[REDACTED\]"/);
+  assert.match(redacted, /\?secret=\[REDACTED\]&ok=1/);
+
+  const logs = [];
+  const config = parseConfig({
+    SANGUINE_API_URL: "http://127.0.0.1:8080",
+    SANGUINE_API_TOKEN: "manage-token-value",
+  });
+  const fakeFetch = async () => {
+    throw new Error(`transport boom with secret=${inlineSecret} and {"secret":"othersecret"}`);
+  };
+  const client = new SanguineHttpClient(config, fakeFetch);
+  const server = new McpServer(config, client, (msg) => logs.push(msg));
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+
+  // TTL > 300 and TTL < 1 are rejected locally by JSON Schema validation.
+  for (const badTtl of [0, -1, 301, 12.5, "60"]) {
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "sanguine_issue_preview_grant",
+        arguments: { id: "entry1", revision_id: "rev1", audience: "web", ttl_seconds: badTtl },
+      },
+    });
+    assert.equal(res.result.isError, true);
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.equal(payload.error.code, "invalid_arguments");
+    assert.equal(payload.error.path, "/ttl_seconds");
+  }
+
+  // Network error redacts any inline secret patterns and configured tokens.
+  const errRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "sanguine_issue_preview_grant",
+      arguments: { id: "entry1", revision_id: "rev1", audience: "web", ttl_seconds: 60 },
+    },
+  });
+  assert.equal(errRes.result.isError, true);
+  assert.ok(!errRes.result.content[0].text.includes(inlineSecret));
+  assert.ok(!errRes.result.content[0].text.includes("othersecret"));
+  assert.ok(!errRes.result.content[0].text.includes("manage-token-value"));
 });

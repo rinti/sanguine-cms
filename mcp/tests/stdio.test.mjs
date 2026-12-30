@@ -24,7 +24,7 @@ async function allocatePort() {
   return port;
 }
 
-async function setupServer(t) {
+async function setupServer(t, { withPreviewAudience = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "sanguine-mcp-e2e-"));
   const port = await allocatePort();
   const listen = `${host}:${port}`;
@@ -47,6 +47,18 @@ async function setupServer(t) {
   const owner = manage("provision", "--kind", "user", "--name", "Owner");
   const editor = manage("provision", "--kind", "user", "--name", "Editor");
   manage("first-admin", "--principal", owner);
+  let previewService = null;
+  if (withPreviewAudience) {
+    previewService = manage("provision", "--kind", "service", "--name", "preview-web");
+    baseEnv.SANGUINE_PREVIEW_AUDIENCES = JSON.stringify([
+      {
+        audience: "web",
+        space_id: space,
+        principal_id: previewService,
+        handoff_url: "https://preview.example.com/handoff",
+      },
+    ]);
+  }
 
   const issue = (principal, scope = "manage", ttl = 300) => {
     const data = JSON.parse(
@@ -102,6 +114,7 @@ async function setupServer(t) {
     space,
     owner,
     editor,
+    previewService,
     manage,
     issue,
     secrets,
@@ -284,7 +297,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 63);
+  assert.equal(toolsList.result.tools.length, 65);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -1664,4 +1677,131 @@ test("delivery search ranks deterministically, treats metacharacters literally, 
   const r2 = JSON.parse(srv.cli("search", "rebuild", "--space", srv.space));
   assert.deepEqual(r1, r2);
   assert.deepEqual(await call("search_published_entries", { q: "compass" }), afterWithdraw);
+});
+
+test("stdio MCP server issues and idempotently revokes short-lived preview grants without leaking secrets", async (t) => {
+  const srv = await setupServer(t, { withPreviewAudience: true });
+  const adminToken = srv.issue(srv.owner, "manage").token;
+  const viewerToken = srv.issue(srv.editor, "manage").token;
+
+  const adminMcp = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: adminToken },
+    srv.secrets,
+  );
+  const viewerMcp = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_API_TOKEN: viewerToken },
+    srv.secrets,
+  );
+  t.after(async () => {
+    await adminMcp.close();
+    await viewerMcp.close();
+  });
+
+  await adminMcp.request("initialize", {});
+  await viewerMcp.request("initialize", {});
+
+  const call = async (client, name, args, errCode, errStatus) => {
+    const res = await client.request("tools/call", { name: `sanguine_${name}`, arguments: args });
+    assert.equal(res.error, undefined);
+    const data = JSON.parse(res.result.content[0].text);
+    if (errCode) {
+      assert.equal(res.result.isError, true);
+      assert.equal(data.error.code, errCode);
+      if (errStatus) assert.equal(data.error.status, errStatus);
+      return data.error;
+    }
+    assert.notEqual(res.result.isError, true);
+    return data;
+  };
+
+  const entryA = await call(adminMcp, "create_entry", {
+    type_key: "article",
+    title: "Preview Alpha",
+    slug: "preview-alpha",
+    content: {
+      title: "Preview Alpha",
+      reading_minutes: 3,
+      featured: false,
+      category: "guide",
+      author: { name: "Ada" },
+    },
+  });
+  const entryB = await call(adminMcp, "create_entry", {
+    type_key: "article",
+    title: "Preview Beta",
+    slug: "preview-beta",
+    content: {
+      title: "Preview Beta",
+      reading_minutes: 2,
+      featured: false,
+      category: "news",
+      author: { name: "Ada" },
+    },
+  });
+
+  // Grant viewer only view_draft on entryA (no preview).
+  await call(adminMcp, "edit_grant", {
+    scope: { kind: "entry", id: entryA.id },
+    version: 1,
+    add: true,
+    value: { subject: "principal", id: srv.editor, action: "view_draft" },
+  });
+
+  // Issue preview grant via MCP.
+  const grant = await call(adminMcp, "issue_preview_grant", {
+    id: entryA.id,
+    revision_id: entryA.draft_revision_id,
+    audience: "web",
+    ttl_seconds: 120,
+  });
+  assert.ok(grant.grant_id);
+  assert.equal(grant.audience, "web");
+  assert.match(grant.secret, /^[0-9a-f]{64}$/);
+  assert.ok(grant.expires_at_ms > Date.now());
+  // Watch the issued secret in server stderr logs (must never appear).
+  srv.secrets.push(grant.secret);
+
+  // Unknown audience, cross-Entry revision mismatch, unauthorized viewer, and over-cap TTL fail cleanly.
+  await call(
+    adminMcp,
+    "issue_preview_grant",
+    { id: entryA.id, revision_id: entryA.draft_revision_id, audience: "unknown", ttl_seconds: 60 },
+    "unknown_audience",
+    400,
+  );
+  await call(
+    adminMcp,
+    "issue_preview_grant",
+    { id: entryA.id, revision_id: entryB.draft_revision_id, audience: "web", ttl_seconds: 60 },
+    "not_found",
+    404,
+  );
+  await call(
+    viewerMcp,
+    "issue_preview_grant",
+    { id: entryA.id, revision_id: entryA.draft_revision_id, audience: "web", ttl_seconds: 60 },
+    "forbidden",
+    403,
+  );
+  await call(
+    adminMcp,
+    "issue_preview_grant",
+    { id: entryA.id, revision_id: entryA.draft_revision_id, audience: "web", ttl_seconds: 301 },
+    "invalid_arguments",
+  );
+
+  // Unauthorized viewer and cross-Entry revocation fail; authorized revocation is idempotent.
+  await call(viewerMcp, "revoke_preview_grant", { id: entryA.id, grant_id: grant.grant_id }, "forbidden", 403);
+  await call(adminMcp, "revoke_preview_grant", { id: entryB.id, grant_id: grant.grant_id }, "not_found", 404);
+  const rev1 = await call(adminMcp, "revoke_preview_grant", { id: entryA.id, grant_id: grant.grant_id });
+  assert.equal(rev1.grant_id, grant.grant_id);
+  assert.equal(rev1.entry_id, entryA.id);
+  assert.equal(rev1.revision_id, entryA.draft_revision_id);
+  assert.equal(rev1.audience, "web");
+  assert.ok(rev1.revoked_at_ms > 0);
+  const rev2 = await call(adminMcp, "revoke_preview_grant", { id: entryA.id, grant_id: grant.grant_id });
+  assert.deepEqual(rev2, rev1);
+
+  // MCP stderr must never contain the preview secret.
+  assert.ok(!adminMcp.rawStderr.join("").includes(grant.secret));
 });

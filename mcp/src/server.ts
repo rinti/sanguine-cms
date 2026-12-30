@@ -2,7 +2,12 @@ import { readFile } from "node:fs/promises";
 import { RESOURCES, ENTRY_TEMPLATES, TOOLS, type AuthRequirement, type ToolDefinition } from "./catalog.js";
 import type { Config } from "./config.js";
 import type { SanguineHttpClient } from "./http.js";
-import { redactText, redactUnknown } from "./redact.js";
+import {
+  extractInlineSecrets,
+  redactDiagnosticText,
+  redactDiagnosticUnknown,
+  redactUnknown,
+} from "./redact.js";
 import { validateToolArguments } from "./schema.js";
 
 export const SERVER_NAME = "sanguine-mcp";
@@ -122,15 +127,22 @@ export class McpServer {
     };
   }
 
-  #err(id: JsonRpcId, code: number, message: string, data?: unknown): JsonRpcResponse {
-    const safeMessage = redactText(message, this.#config.secrets);
+  #err(
+    id: JsonRpcId,
+    code: number,
+    message: string,
+    data?: unknown,
+    extraSecrets: readonly string[] = [],
+  ): JsonRpcResponse {
+    const allSecrets = extraSecrets.length > 0 ? [...this.#config.secrets, ...extraSecrets] : this.#config.secrets;
+    const safeMessage = redactDiagnosticText(message, allSecrets);
     return {
       jsonrpc: "2.0",
       id,
       error: {
         code,
         message: safeMessage,
-        ...(data !== undefined ? { data: redactUnknown(data, this.#config.secrets) } : {}),
+        ...(data !== undefined ? { data: redactDiagnosticUnknown(data, allSecrets) } : {}),
       },
     };
   }
@@ -215,9 +227,11 @@ export class McpServer {
           return this.#err(requestId, ERR_METHOD_NOT_FOUND, `Method not found: ${method}`);
       }
     } catch (error) {
+      const extraSecrets = extractInlineSecrets(params);
+      const allSecrets = extraSecrets.length > 0 ? [...this.#config.secrets, ...extraSecrets] : this.#config.secrets;
       const rawMessage = error instanceof Error ? error.message : "Internal server error";
-      this.#log(`Unhandled error in ${method}: ${rawMessage}`);
-      return this.#err(requestId, ERR_INTERNAL, "Internal error");
+      this.#log(`Unhandled error in ${method}: ${redactDiagnosticText(rawMessage, allSecrets)}`);
+      return this.#err(requestId, ERR_INTERNAL, "Internal error", undefined, extraSecrets);
     }
   }
 
@@ -280,8 +294,10 @@ export class McpServer {
       return this.#err(id, ERR_INVALID_PARAMS, "tools/call 'arguments' must be an object");
     }
 
+    const extraSecrets = extractInlineSecrets(rawArgs);
     const validation = validateToolArguments(rawArgs, tool.inputSchema);
     if (!validation.ok) {
+      const allSecrets = extraSecrets.length > 0 ? [...this.#config.secrets, ...extraSecrets] : this.#config.secrets;
       return this.#ok(id, {
         isError: true,
         content: [
@@ -291,8 +307,8 @@ export class McpServer {
               {
                 error: {
                   code: "invalid_arguments",
-                  path: validation.path,
-                  message: validation.message,
+                  path: redactDiagnosticText(validation.path, allSecrets),
+                  message: redactDiagnosticText(validation.message, allSecrets),
                 },
               },
               null,
