@@ -30,6 +30,7 @@ export const SUPPORTED_FIELD_KINDS = new Set([
   "composition",
   "rich_text",
   "entry_ref",
+  "asset",
 ])
 
 export function isSupportedFieldKind(kind: string): boolean {
@@ -506,6 +507,7 @@ function serializeRecord(
       field.kind === "text" ||
       field.kind === "boolean" ||
       field.kind === "enum" ||
+      field.kind === "asset" ||
       field.kind === "rich_text" ||
       field.kind === "entry_ref"
     ) {
@@ -744,6 +746,14 @@ export function matchPointerTarget(
 
 export function humanizeValidationMessage(code: string, field?: PermittedField, fallback?: string): string {
   switch (code) {
+    case "invalid_asset_ref":
+      return "Media unavailable. Replace it or check your folder access."
+    case "required_alt":
+      return "Provide alternative text for this image."
+    case "invalid_preset":
+      return "Choose an allowed image variant."
+    case "disallowed_mime_type":
+      return "Choose media of an allowed type."
     case "missing_required":
       return "This field is required."
     case "null_not_allowed":

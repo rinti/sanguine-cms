@@ -36,6 +36,12 @@ export interface CompositionConstraints {
   parts?: PartKindDescription[]
 }
 
+export interface AssetConstraints {
+  allowed_mime_types?: string[]
+  presets?: string[]
+  required_alt?: boolean
+}
+
 export interface RichTextConstraints {
   blocks?: string[]
   marks?: string[]

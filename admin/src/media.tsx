@@ -9,8 +9,10 @@ import type { Identity } from "./api"
 import { Heading } from "./components"
 import {
   formatBytes, isImageMime, MediaError, mimeBadge, type AssetPage,
-  type Folder, type MediaClient,
+  type Folder, buildBreadcrumbs,
 } from "./media-api"
+import { useMedia } from "./media-preview"
+import type { EntriesClient } from "./entries-api"
 import { MediaInspector } from "./media-inspector"
 import type { Policy } from "./policy"
 import "./media.css"
@@ -53,19 +55,6 @@ function buildFolderTree(folders: Folder[]): {
     }
   }
   return { roots, byId }
-}
-
-function buildBreadcrumbs(activeId: string | null, byId: Map<string, Folder>): Folder[] {
-  if (!activeId) return []
-  const chain: Folder[] = []
-  const seen = new Set<string>()
-  let cursor = byId.get(activeId)
-  while (cursor && !seen.has(cursor.id)) {
-    seen.add(cursor.id)
-    chain.push(cursor)
-    cursor = cursor.parent_id ? byId.get(cursor.parent_id) : undefined
-  }
-  return chain.reverse()
 }
 
 function FolderTreeBranch({ nodes, activeId, collapsed, toggleCollapse, onSelect, depth = 0 }: {
@@ -122,11 +111,12 @@ function FolderTreeBranch({ nodes, activeId, collapsed, toggleCollapse, onSelect
   </ul>
 }
 
-export function Media({ user, media, policy }: {
+export function Media({ user, entries, policy }: {
   user: Identity
-  media: MediaClient
+  entries: EntriesClient
   policy: Policy
 }) {
+  const media = useMedia()
   const [searchParams, setSearchParams] = useSearchParams()
   const requestedFolderId = searchParams.get("folder")
 
@@ -134,6 +124,7 @@ export function Media({ user, media, policy }: {
   const [foldersLoaded, setFoldersLoaded] = useState(false)
   const [foldersBusy, setFoldersBusy] = useState(true)
   const [foldersError, setFoldersError] = useState("")
+  const [canRelease, setCanRelease] = useState(false)
   const [canCreateRoot, setCanCreateRoot] = useState(false)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const [reloadTick, setReloadTick] = useState(0)
@@ -211,6 +202,7 @@ export function Media({ user, media, policy }: {
     ]).then(([folderList, spaceCaps]) => {
       if (controller.signal.aborted) return
       setFolders(folderList)
+      setCanRelease(spaceCaps.actions.includes("publish") || spaceCaps.actions.includes("admin"))
       setCanCreateRoot(spaceCaps.actions.includes("media") || spaceCaps.actions.includes("admin"))
       setFoldersLoaded(true)
       setFoldersBusy(false)
@@ -218,6 +210,7 @@ export function Media({ user, media, policy }: {
       if (controller.signal.aborted) return
       setFolders([])
       setCanCreateRoot(false)
+      setCanRelease(false)
       setFoldersError(err instanceof MediaError ? err.message : "Could not load media folders. Check your connection and refresh.")
       setFoldersLoaded(true)
       setFoldersBusy(false)
@@ -861,8 +854,10 @@ export function Media({ user, media, policy }: {
 
         {selectedAsset && (
           <MediaInspector
+            key={selectedAsset.id}
+            canRelease={canRelease}
             asset={selectedAsset}
-            media={media}
+            entries={entries}
             onClose={() => {
               const previousId = selectedAssetId
               setSelectedAssetId(null)

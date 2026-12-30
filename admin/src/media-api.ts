@@ -19,6 +19,19 @@ export interface Folder {
   updated_ms: number
 }
 
+export function buildBreadcrumbs(activeId: string | null, byId: Map<string, Folder>): Folder[] {
+  if (!activeId) return []
+  const chain: Folder[] = []
+  const seen = new Set<string>()
+  let cursor = byId.get(activeId)
+  while (cursor && !seen.has(cursor.id)) {
+    seen.add(cursor.id)
+    chain.push(cursor)
+    cursor = cursor.parent_id ? byId.get(cursor.parent_id) : undefined
+  }
+  return chain.reverse()
+}
+
 export interface FolderPage {
   items: Folder[]
   limit: number
@@ -36,6 +49,9 @@ export interface Asset {
   sha256: string
   width: number | null
   height: number | null
+  focal_x: number | null
+  focal_y: number | null
+  public_release: boolean
   alt_text: string
   attribution: string
   version: number
@@ -52,7 +68,39 @@ export interface AssetPage {
   has_more: boolean
 }
 
+export const PRESETS = ["thumb", "card", "hero"] as const
+export type Preset = typeof PRESETS[number]
+
+export interface AssetRef {
+  asset_id: string
+  alt_override?: string
+  preset?: Preset
+}
+
+export interface Variant {
+  preset: Preset
+  fit: "contain" | "cover" | "crop"
+  width: number
+  height: number
+}
+
+export interface AssetUsage {
+  source_entry_id: string
+  source_revision_id: string
+  field_path: string
+  in_draft: boolean
+  in_published: boolean
+}
+
+export interface UsagePage {
+  items: AssetUsage[]
+  has_more: boolean
+}
+
 export interface AssetUpdate {
+  public_release?: boolean
+  focal_x?: number
+  focal_y?: number
   version: number
   alt_text?: string
   attribution?: string
@@ -200,9 +248,18 @@ export function mediaClient(token: string, session: AbortSignal, unauthorized: (
     return requestJson<Asset>(`assets/${encodeURIComponent(id)}/archive`, signal, "POST", { version })
   }
 
-  async function fetchContent(id: string, expectedMime: SafeMime, signal: AbortSignal): Promise<Blob> {
+  function getUsage(id: string, offset: number, signal: AbortSignal) {
+    return requestJson<UsagePage>(`assets/${encodeURIComponent(id)}/usage?scope=active&limit=10&offset=${offset}`, signal)
+  }
+
+  function getVariants(id: string, signal: AbortSignal) {
+    return requestJson<{ variants: Variant[], source_version: number }>(`assets/${encodeURIComponent(id)}/variants`, signal)
+  }
+
+  async function fetchContent(id: string, expectedMime: SafeMime, signal: AbortSignal, preset?: Preset): Promise<Blob> {
+    const path = preset ? "variants/" + encodeURIComponent(preset) : "content"
     const combined = AbortSignal.any([session, signal, AbortSignal.timeout(30_000)])
-    const response = await fetch(`/v1/manage/assets/${encodeURIComponent(id)}/content`, {
+    const response = await fetch(`/v1/manage/assets/${encodeURIComponent(id)}/${path}`, {
       method: "GET",
       headers: { Authorization: "Bearer " + token },
       credentials: "omit",
@@ -229,8 +286,10 @@ export function mediaClient(token: string, session: AbortSignal, unauthorized: (
     const bytes = await response.arrayBuffer()
     combined.throwIfAborted()
     const headerMime = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase()
-    const mime = isSafeMime(headerMime) ? headerMime : expectedMime
-    return new Blob([bytes], { type: mime })
+    if (!isSafeMime(headerMime) || (preset ? !isImageMime(headerMime) : headerMime !== expectedMime)) {
+      throw new MediaError(415, "unexpected_type", "Unexpected media type.")
+    }
+    return new Blob([bytes], { type: headerMime })
   }
 
   function uploadAsset(params: {
@@ -346,6 +405,8 @@ export function mediaClient(token: string, session: AbortSignal, unauthorized: (
     getAsset,
     updateAsset,
     archiveAsset,
+    getUsage,
+    getVariants,
     fetchContent,
     uploadAsset,
   }

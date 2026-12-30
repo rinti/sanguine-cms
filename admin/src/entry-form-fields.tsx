@@ -1,3 +1,5 @@
+import { AssetEditor } from "./asset-picker"
+import type { AssetRef } from "./media-api"
 import { Lock, PackageCheck } from "lucide-react"
 import type { PathSegment } from "./composer-state"
 import { CompositionFieldEditor, useComposerContext } from "./composition-editor"
@@ -136,6 +138,26 @@ export function SchemaFieldsRenderer({
           onChangeValue={onChangeValue}
           onChangeInteger={onChangeInteger}
         />
+      }
+
+      if (field.kind === "asset") {
+        const ref = typeof value === "string" ? { asset_id: value } : value as AssetRef | undefined
+        return <div key={pointer} id={domId} data-field-pointer={pointer} tabIndex={-1}
+          role="group" aria-label={field.label} aria-invalid={!!errorMessage} aria-describedby={describedBy}
+          className={`form-field${errorMessage ? " form-field-invalid" : ""}`}>
+          <div className="form-field-header">
+            <span className="form-field-title">{field.label}</span>
+            {field.required && <span className="form-badge form-badge-required">Required</span>}
+            {!field.editable && <span className="form-badge form-badge-readonly">Read-only</span>}
+          </div>
+          {field.help && <p id={helpId!} className="form-field-help">{field.help}</p>}
+          {errorMessage && <p id={errorId!} role="alert" className="form-field-error">{errorMessage}</p>}
+          <AssetEditor value={ref} constraints={field.constraints}
+            onChange={readOnly ? undefined : (next, structural) =>
+              onChangeValue(childKeys, pointer, { present: true, value: next }, { structural })}
+            onRemove={readOnly || field.required ? undefined : () =>
+              onChangeValue(childKeys, pointer, { present: false }, { structural: true })} />
+        </div>
       }
 
       // Structured JSON Rich Text editor

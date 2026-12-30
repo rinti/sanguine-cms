@@ -1,7 +1,11 @@
+import { AssetUsage } from "./asset-usage"
+import { FocalEditor, savedPoint } from "./focal-editor"
+import type { EntriesClient } from "./entries-api"
+import { useMedia, usePrivatePreview } from "./media-preview"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { Archive, Download, FileText, LoaderCircle, RefreshCw, X } from "lucide-react"
 import {
-  formatBytes, isImageMime, MediaError, mimeBadge, type Asset, type MediaClient,
+  formatBytes, isImageMime, MediaError, mimeBadge, type Asset, type Preset,
 } from "./media-api"
 
 function ArchiveDialog({ filename, busy, onCancel, onConfirm }: {
@@ -50,13 +54,16 @@ function ArchiveDialog({ filename, busy, onCancel, onConfirm }: {
   </dialog>
 }
 
-export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }: {
+export function MediaInspector({ asset, entries, canRelease, onClose, onUpdated, onArchived }: {
   asset: Asset
-  media: MediaClient
+  entries: EntriesClient
+  canRelease: boolean
   onClose: () => void
   onUpdated: (updated: Asset) => void
   onArchived: (archivedId: string) => void
 }) {
+  const media = useMedia()
+  const [preset, setPreset] = useState<Preset>("thumb")
   const [altText, setAltText] = useState(asset.alt_text)
   const [attribution, setAttribution] = useState(asset.attribution)
   const [saving, setSaving] = useState(false)
@@ -68,9 +75,10 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
 
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const [previewLoading, setPreviewLoading] = useState(true)
-  const [previewError, setPreviewError] = useState("")
+  const preview = usePrivatePreview(asset)
+  const [point, setPoint] = useState(() => savedPoint(asset))
+  const [released, setReleased] = useState(asset.public_release)
+  const [usageRefresh, setUsageRefresh] = useState(0)
 
   const archiveTriggerRef = useRef<HTMLButtonElement>(null)
   const wasConfirmOpenRef = useRef(false)
@@ -83,60 +91,16 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
     wasConfirmOpenRef.current = confirmOpen
   }, [confirmOpen])
 
-  const prevAssetIdRef = useRef(asset.id)
-
-  // Sync form state whenever a different asset or a newer server version is loaded.
-  useEffect(() => {
-    const changedAsset = prevAssetIdRef.current !== asset.id
-    prevAssetIdRef.current = asset.id
+  function resetMetadata() {
     setAltText(asset.alt_text)
     setAttribution(asset.attribution)
+    setPoint(savedPoint(asset))
+    setReleased(asset.public_release)
     setConflict(false)
     setError("")
     setConfirmOpen(false)
-    if (changedAsset) setNotice("")
-  }, [asset.id, asset.version, asset.alt_text, asset.attribution])
-
-  // Fetch private image thumbnail or PDF document preview via authorized fetch -> Blob object URL.
-  useEffect(() => {
-    const controller = new AbortController()
-    let activeUrl: string | null = null
-
-    const revoke = () => {
-      if (activeUrl) {
-        URL.revokeObjectURL(activeUrl)
-        activeUrl = null
-      }
-    }
-
-    const onSessionAbort = () => {
-      controller.abort()
-      revoke()
-    }
-    media.signal.addEventListener("abort", onSessionAbort, { once: true })
-
-    setPreviewUrl(null)
-    setPreviewLoading(true)
-    setPreviewError("")
-
-    media.fetchContent(asset.id, asset.mime_type, controller.signal).then(blob => {
-      if (controller.signal.aborted || media.signal.aborted) return
-      activeUrl = URL.createObjectURL(blob)
-      setPreviewUrl(activeUrl)
-      setPreviewLoading(false)
-    }).catch(err => {
-      if (controller.signal.aborted || media.signal.aborted) return
-      setPreviewError(err instanceof MediaError ? err.message : "Could not load private preview.")
-      setPreviewLoading(false)
-    })
-
-    return () => {
-      media.signal.removeEventListener("abort", onSessionAbort)
-      controller.abort()
-      revoke()
-      setPreviewUrl(null)
-    }
-  }, [media, asset.id, asset.mime_type, asset.sha256])
+  }
+  useLayoutEffect(resetMetadata, [asset.id, asset.version])
 
   // Revoke any transient download object URLs on unmount or session end.
   useEffect(() => {
@@ -152,7 +116,9 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
     }
   }, [media])
 
-  const isDirty = altText !== asset.alt_text || attribution !== asset.attribution
+  const moved = isImageMime(asset.mime_type) && (point.x !== asset.focal_x || point.y !== asset.focal_y)
+  const releaseChanged = canRelease && released !== asset.public_release
+  const isDirty = moved || releaseChanged || altText !== asset.alt_text || attribution !== asset.attribution
 
   async function handleSave(event: React.FormEvent) {
     event.preventDefault()
@@ -165,6 +131,8 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
     try {
       const updated = await media.updateAsset(asset.id, {
         version: asset.version,
+        ...(moved && { focal_x: point.x, focal_y: point.y }),
+        ...(releaseChanged && { public_release: released }),
         alt_text: altText,
         attribution,
       }, controller.signal)
@@ -175,6 +143,8 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
       if (err instanceof MediaError && err.status === 409) {
         setConflict(true)
         setError("Version conflict: this asset was changed or archived elsewhere. Reload the latest version before saving.")
+      } else if (releaseChanged && err instanceof MediaError && err.status === 403) {
+        setError("Public release requires Publish on this Space. Refresh Media to check permissions.")
       } else {
         setError(err instanceof MediaError ? err.message : "Could not save metadata. Try again.")
       }
@@ -251,7 +221,8 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
       setConfirmOpen(false)
       if (err instanceof MediaError && err.status === 409) {
         setConflict(true)
-        setError("Version conflict: this asset was changed or already archived. Reload the latest version.")
+        setUsageRefresh(n => n + 1)
+        setError("Archive blocked (409). A draft or published Entry may still use this asset, even if hidden from you. Remove references and republish or withdraw. If the asset changed or was archived, reload the latest version.")
       } else {
         setError(err instanceof MediaError ? err.message : "Could not archive asset.")
       }
@@ -276,36 +247,6 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
       </button>
     </div>
 
-    <div className="media-preview-stage">
-      {previewLoading && <div className="media-preview-placeholder" role="status">
-        <LoaderCircle className="spin" /> Loading preview…
-      </div>}
-      {!previewLoading && previewError && <div className="media-preview-placeholder" role="alert">
-        {previewError}
-      </div>}
-      {!previewLoading && !previewError && previewUrl && (
-        isImageMime(asset.mime_type) ? (
-          <img
-            className="media-preview-image"
-            src={previewUrl}
-            alt={asset.alt_text || asset.filename}
-          />
-        ) : (
-          <object
-            className="media-preview-doc"
-            data={previewUrl}
-            type="application/pdf"
-            aria-label={`Document preview of ${asset.filename}`}
-          >
-            <div className="media-preview-doc-fallback">
-              <FileText />
-              <p>PDF document ready (<bdi>{asset.filename}</bdi>). Use Download to open locally.</p>
-            </div>
-          </object>
-        )
-      )}
-    </div>
-
     <div className="media-inspector-actions">
       <button type="button" className="media-secondary-btn" disabled={downloading} onClick={handleDownload}>
         {downloading ? <><LoaderCircle className="spin" />Downloading…</> : <><Download />Download</>}
@@ -321,6 +262,23 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
       </button>
     </div>
 
+    {!preview ? <p role="status">Loading preview…</p> :
+      preview.error ? <p role="alert">{preview.error}</p> :
+      preview.url && isImageMime(asset.mime_type) ?
+        <FocalEditor key={`crop-${asset.version}`} preset={preset} onPreset={setPreset} asset={asset} url={preview.url} point={point}
+          change={setPoint} disabled={saving || reloading} /> :
+        <div className="media-preview-stage">
+          <object className="media-preview-doc" data={preview.url} type="application/pdf"
+            aria-label={`Document preview of ${asset.filename}`}>
+            <div className="media-preview-doc-fallback">
+              <FileText />
+              <p>PDF document ready (<bdi>{asset.filename}</bdi>). Use Download to open locally.</p>
+            </div>
+          </object>
+        </div>}
+
+    <AssetUsage key={`usage-${usageRefresh}`} id={asset.id} entries={entries} />
+
     <form className="media-meta-form" onSubmit={handleSave}>
       <div className="media-meta-head">
         <h3>Metadata</h3>
@@ -331,6 +289,7 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
         Alt text
         <input
           type="text"
+          disabled={saving || reloading}
           name="alt_text"
           maxLength={2000}
           value={altText}
@@ -344,6 +303,7 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
         Attribution
         <input
           type="text"
+          disabled={saving || reloading}
           name="attribution"
           maxLength={1000}
           value={attribution}
@@ -352,6 +312,15 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
           autoComplete="off"
         />
       </label>
+
+      <div className="asset-release">
+        <strong>Public release · {asset.public_release ? "On" : "Off"}</strong>
+        <p id="release-help">When a visible published Entry uses this asset, release makes the original file, embedded metadata and variants publicly deliverable. Saving can change live access immediately.</p>
+        <label><input type="checkbox" checked={released} disabled={!canRelease || saving || reloading}
+          aria-describedby="release-help" onChange={event => setReleased(event.target.checked)} />
+          Allow public release</label>
+        {!canRelease && <p>Requires Publish on this Space.</p>}
+      </div>
 
       {error && <div role="alert" className="media-alert">
         <p>{error}</p>
@@ -375,10 +344,7 @@ export function MediaInspector({ asset, media, onClose, onUpdated, onArchived }:
           className="media-secondary-btn"
           disabled={saving}
           onClick={() => {
-            setAltText(asset.alt_text)
-            setAttribution(asset.attribution)
-            setConflict(false)
-            setError("")
+            resetMetadata()
             setNotice("")
           }}
         >

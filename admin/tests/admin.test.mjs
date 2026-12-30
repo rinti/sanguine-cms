@@ -196,7 +196,7 @@ test("static deep links, narrow layout, API isolation and logout during refresh"
     const api = await fetch(url, { headers: { Accept: "text/html" } })
     assert.equal(api.status, status)
     assert.match(api.headers.get("content-type"), /application\/json/)
-    assert.equal(api.headers.get("cache-control"), "no-store")
+    assert.equal(api.headers.get("cache-control"), "private, no-store")
   }
   await submit(page, issue(user, 60, "identity").token)
   await heading(page, "My identity")

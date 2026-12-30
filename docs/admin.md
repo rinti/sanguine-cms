@@ -279,15 +279,45 @@ Every `rich_text` field edits the versioned v1 JSON document (`{ version: 1,
 blocks: [...] }`) directly without emitting or storing HTML strings:
 
 - **Schema feature flags**: Block buttons (`paragraph`, `heading` H1–H6,
-  `bullet_list`, `ordered_list` with nested lists up to `max_depth`), inline
+  `image`, `bullet_list`, `ordered_list` with nested lists up to `max_depth`), inline
   mark toggles (**Bold** `strong`, **Italic** `emphasis`), **External link**
   (`http://`/`https://` `href` validation), and **Entry link** (`entry_link`
   calling the Space-scoped Entry picker filtered by `allowed_types`) render only
   when enabled in the field's schema constraints.
 - **Character limit and text-safe preview**: A live Unicode scalar character
-  counter tracks `max_chars`. The live structured preview renders exclusively
-  through React text nodes—literal `<script>` or `<img onerror=alert(1)>` text
-  stays plain text with zero HTML parsing or script execution.
+  counter tracks `max_chars`. The preview renders authorized image blocks
+  and treats typed text such as `<script>` or `<img onerror=alert(1)>` as
+  literal text without parsing HTML.
+
+### Select media in an Entry
+
+Try this in a **Rich Article** with an [accessible folder](#browse-and-upload-media).
+
+1. Choose **Select media** on **Cover image** or add an **Image** Part in
+   **Sections** and choose **Select media** there. In **Body**, **Add image**
+   opens the same dialog. The paragraph-only **Intro** has no image action.
+2. Choose a folder, search by filename, alt text or attribution, then Tab
+   to a result and press Enter. Escape cancels and returns focus. The picker
+   filters each page by `allowed_mime_types`. Use **Next** even if the current
+   page has no matches. Images accept PNG, JPEG and WebP. **Document** accepts
+   PDF. **Upload and select** saves a new private asset in the selected folder
+   immediately. Discarding the draft leaves that upload in the library.
+3. Edit **Alt text for this use** to store an `alt_override` in the draft.
+   **Use library alt text** removes the override and follows the shared
+   `alt_text` again. An explicit empty override clears the description.
+   Cover images require nonblank text. Overrides allow up to 2,000 UTF-8 bytes.
+   Choose **Image variant** to save an allowed preset, or leave **No preference**
+   to preview the first allowed variant without setting a preset.
+4. Save and publish. To change one occurrence, choose **Replace media**, check
+   the new file's description and preset, then **Save draft**. Replacement starts
+   with the new file's library text and no preset. The published revision keeps
+   the previous reference until you publish the new draft. Review the
+   [release setting](#adjust-crops-and-public-release) separately.
+
+The picker lists only folders with **Manage media**. If an asset becomes
+unavailable, check access, retry or replace the reference. The server validates
+folder access again on save and rejects inaccessible references with
+`422 invalid_asset_ref`. See [media reference rules](media.md#link-media-to-entries).
 
 ### Space-scoped Entry reference picker
 
@@ -485,12 +515,13 @@ Try the following as Alice in the disposable workspace.
    **Attribution** (the **Unsaved changes** badge tracks dirty edits) and
    choose **Save metadata**. Choose **Download** to retrieve the original bytes
    through an authorized request.
-4. Choose **Archive asset** to open the confirmation dialog. Pressing Escape or
-   choosing **Cancel** closes the dialog and returns focus to **Archive asset**.
+4. For an unused asset, choose **Archive asset** to open the confirmation
+   dialog. Pressing Escape or choosing **Cancel** closes the dialog and
+   returns focus to **Archive asset**.
    Choosing **Confirm archive** archives the asset and removes it from the
    active listing.
 
-Private image thumbnails, PDF document previews and downloads are fetched with
+Private thumbnails, image variants, PDF previews and downloads are fetched with
 the in-memory `Authorization: Bearer` header and rendered through `Blob` object
 URLs (`URL.createObjectURL`). Bearer tokens never appear in `<img src>`,
 `<a href>`, `<object data>`, query strings or browser storage. All created
@@ -511,6 +542,41 @@ The library enforces [folder media permissions](media.md#permissions-and-anti-en
   writes (`403`).
 - Concurrent metadata or archive edits guarded by expected `version` report a
   `409` version conflict with a **Reload latest version** action.
+
+### Adjust crops and public release
+
+In **Media**, open an image in **Asset details**. Drag the marker over the
+subject or focus **Adjust focal point** and use the arrow keys to move by
+one percentage point. Enter centers the marker. Choose **Preview variant**
+to inspect the direct `thumb` crop, the wide `card` crop or the uncropped
+`hero`. A small image or a crop near an edge may look unchanged. The live
+preview uses the original image in the browser. **Save metadata** writes
+normalized `focal_x` and `focal_y` (0–1) with the current asset version and
+loads the [server variant](media.md#named-presets). Encoding can change
+pixel colors slightly. **Discard changes** restores the saved settings.
+
+**Public release** shows the saved `public_release` flag. Changing **Allow
+public release** requires **Manage media** on the folder and **Publish** on
+the Space. Review the original and its embedded metadata first. Once a visible
+published Entry includes the asset in its public content, release allows
+[delivery of the original and variants](delivery.md#deliver-released-media).
+Saving a release change can enable or stop delivery immediately. Shared crop
+and metadata edits can also affect all live uses without republishing.
+
+### Check active usage before archive
+
+**Active usage** shows the Entries you can view, their field paths and whether
+each reference is in the draft, publication or both. Follow a title to edit the
+draft. Save any pending asset edits before leaving Media. Use **Refresh usage**
+after changes. The list comes from `GET /v1/manage/assets/{id}/usage?scope=active`
+and excludes historical revisions.
+
+**Confirm archive** returns `409` while any active reference remains, including
+one hidden by permissions. Replace or remove each draft reference and publish
+the updated draft or withdraw the old publication. Withdrawal leaves the draft
+intact. If the list is empty, check the asset version and ask an administrator
+to check for other uses. **Reload latest version** discards local metadata
+edits after a conflict.
 
 ## Manage access
 
@@ -569,8 +635,9 @@ Serve existing files there and fall back to `/admin/index.html` for
 admin page navigations. Route `/v1/` separately to Blood on the same origin,
 preserving Authorization, `GET`/`POST`/`PUT`/`PATCH`/`DELETE` methods, JSON
 request bodies including lease releases on `DELETE`, streaming binary upload
-bodies up to `SANGUINE_MAX_UPLOAD_BYTES`, JSON status codes and
-`Cache-Control: no-store`. Blood denies requests carrying an Origin header.
+bodies up to `SANGUINE_MAX_UPLOAD_BYTES`, JSON status codes and the server's
+cache directives. Preserve `Cache-Control: private, no-store` on errors and
+private file responses. Blood denies requests carrying an Origin header.
 Vite removes it only when the Host and Origin match its own `http://127.0.0.1`
 listener and port, and serves static admin responses with
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
@@ -590,6 +657,10 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
+The asset picker tests use the production build at both widths. They check
+keyboard selection in Parts and rich text, inline
+upload, contextual descriptions, draft replacement against published delivery,
+private variants, crop pixels, release permissions and archive conflicts.
 The preview cases run a disposable external frontend with server-side exchange,
 check replay denial and verify that publication and search are unchanged.
 The workflow cases exercise submission, self-approval denial, Part discussions,

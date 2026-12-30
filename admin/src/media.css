@@ -793,3 +793,82 @@
   .media-pagination-buttons button { flex: 1 1 auto }
   .media-details-list > div { grid-template-columns: 1fr; gap: .15rem }
 }
+
+.media-picker {
+  width: min(42rem, 94vw);
+  max-height: 90dvh;
+  padding: clamp(1rem, 4vw, 1.5rem);
+  overflow-wrap: anywhere;
+}
+.media-picker p { margin: .65rem 0 }
+.media-picker label, .asset-editor label { margin: .5rem 0 }
+.media-picker input, .media-picker select, .asset-editor select, .asset-editor input {
+  display: block;
+  margin-top: .25rem;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  font-weight: 450;
+  padding: .6rem;
+  background: white;
+  border: 1px solid #bbaeb0;
+  border-radius: .55rem;
+}
+.media-picker :is(input, select):focus-visible, .asset-editor input:focus-visible {
+  outline: 3px solid #2767ba;
+  outline-offset: 2px;
+}
+.picker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 10rem), 1fr));
+  gap: .75rem;
+  margin: 1rem 0;
+}
+.picker-grid button {
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: .75rem;
+  padding: .75rem;
+  min-width: 0;
+}
+.picker-grid button:hover { background: #fbf5f4 }
+.picker-grid .variant-image { height: 6rem }
+.asset-editor, .focal-editor, .asset-release, .asset-usage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .5rem;
+  font-size: .9rem;
+  overflow-wrap: anywhere;
+}
+.asset-editor .media-inspector-actions { align-items: center }
+.variant-image { display: block; max-width: 100%; max-height: 12rem; object-fit: contain; margin: auto }
+.focal-target {
+  position: relative;
+  padding: 0;
+  max-width: 100%;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+.focal-editor .media-preview-stage { grid-template-columns: minmax(0, 1fr) }
+.focal-target img { width: 100%; pointer-events: none }
+.focal-target:focus-visible { outline-offset: -3px }
+.focal-target span {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 1.25rem;
+  height: 1.25rem;
+  border: 3px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px #281e22, inset 0 0 0 2px #281e22;
+  pointer-events: none;
+}
+.focal-editor output { font-variant-numeric: tabular-nums; text-align: center }
+.asset-usage { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 1rem 0 0 }
+.asset-usage p, .focal-editor p, .asset-release p { margin: 0 }
+.asset-usage ul { list-style: none; padding: 0; margin: 0; max-height: 15rem; overflow: auto }
+.asset-usage li { border-top: 1px solid var(--border); padding: .5rem .3rem }
+.asset-usage a { margin: 0; padding: .25rem 0; text-decoration: underline }
+.asset-release { padding: .8rem; background: #fbf5f4; border-radius: .65rem }
+.asset-release label { display: flex; align-items: center; gap: .5rem }
+.media .asset-release input[type="checkbox"] { width: 1.2rem; height: 1.2rem; min-height: 0; margin: 0; accent-color: var(--red) }

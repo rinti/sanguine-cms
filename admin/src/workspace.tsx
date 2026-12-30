@@ -13,6 +13,7 @@ import type { EntriesClient } from "./entries-api"
 import { EntryFormPage } from "./entry-form"
 import { RevisionHistory } from "./revision-history"
 import { Media } from "./media"
+import { MediaContext } from "./media-preview"
 import type { MediaClient } from "./media-api"
 import type { Policy } from "./policy"
 import type { SchemasClient } from "./schemas-api"
@@ -152,7 +153,7 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
         {error && <div role="alert" className="entries-alert">Could not check Reviews and Audit access.
           <button disabled={checking} onClick={() => run(api.actions, setActions)}>Retry access</button>
         </div>}
-        <Routes>
+        <MediaContext value={media}><Routes>
           <Route path="reviews" element={reviews
             ? <Reviews key={sessionKey} api={api} principal={user.principal_id} /> : denied("Reviews", "Review")} />
           <Route path="audit" element={audit
@@ -174,13 +175,13 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
             <Route path=":id" element={null} />
           </Route>
           <Route path="media" element={user.scope === "manage"
-            ? <Media key={sessionKey} user={user} media={media} policy={policy} />
+            ? <Media key={sessionKey} user={user} entries={entries} policy={policy} />
             : <ManageCredentialRequired title="Media" detail="Sign out and use a personal manage credential to browse or upload media." />} />
           <Route path="access" element={user.scope === "manage"
             ? <Access user={user} policy={policy} />
             : <ManageCredentialRequired title="Access" detail="Sign out and use a personal manage credential to check permissions." />} />
           <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        </Routes></MediaContext>
       </main>
     </div>
   </div>

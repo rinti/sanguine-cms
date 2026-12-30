@@ -1,3 +1,4 @@
+import type { AssetRef } from "./media-api"
 import type { RichTextConstraints } from "./schemas-api"
 
 export type RichTextMark = "emphasis" | "strong"
@@ -49,6 +50,7 @@ export interface RichTextOrderedListBlock {
 }
 
 export type RichTextBlockNode =
+  | ({ type: "image" } & AssetRef)
   | RichTextParagraphBlock
   | RichTextHeadingBlock
   | RichTextBulletListBlock

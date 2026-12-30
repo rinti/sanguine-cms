@@ -1,3 +1,4 @@
+import { AssetEditor, imageTypes, SelectMedia } from "./asset-picker"
 import { Fragment, useEffect, useMemo, useState } from "react"
 import {
   ArrowDown,
@@ -88,6 +89,9 @@ function renderPreviewInlines(nodes: RichTextInlineNode[], prefix: string) {
 function renderPreviewBlocks(blocks: RichTextBlockNode[], prefix: string): React.ReactNode {
   return blocks.map((block, i) => {
     const key = `${prefix}-b-${i}`
+    if (block.type === "image") {
+      return <AssetEditor key={key} value={block} constraints={{ allowed_mime_types: imageTypes }} previewOnly />
+    }
     if (block.type === "paragraph") {
       return <p key={key}>{renderPreviewInlines(block.children, key)}</p>
     }
@@ -556,6 +560,7 @@ function BlocksListEditor({
         <div className="rt-block-header">
           <div className="rt-block-kind">
             <span className="form-badge form-badge-kind">
+              {block.type === "image" && "Image"}
               {block.type === "paragraph" && "Paragraph"}
               {block.type === "heading" && `Heading H${block.level}`}
               {block.type === "bullet_list" && "Bullet list"}
@@ -608,6 +613,12 @@ function BlocksListEditor({
         </div>
 
         {blockError && <p className="form-field-error" role="alert">{blockError}</p>}
+
+        {block.type === "image" && (
+          <AssetEditor value={block} constraints={{ allowed_mime_types: imageTypes }}
+            onChange={readOnly ? undefined : (ref, structural) =>
+              updateBlock(idx, { ...ref, type: "image" }, structural)} />
+        )}
 
         {(block.type === "paragraph" || block.type === "heading") && (
           <InlineSegmentsEditor
@@ -716,6 +727,10 @@ function BlocksListEditor({
 
     {!readOnly && (
       <div className="rt-add-block-bar">
+        {allowedBlocks.includes("image") && parentDepth + 1 <= maxDepth && (
+          <SelectMedia label="Add image" allowed={imageTypes}
+            onPick={ref => onChangeBlocks([...blocks, { type: "image", ...ref }], true)} />
+        )}
         {canAddParagraph && (
           <button
             type="button"
