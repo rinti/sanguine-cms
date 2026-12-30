@@ -148,6 +148,26 @@ class PreviewGrantsTest(unittest.TestCase):
         self.assertEqual(reply.headers.get("Cache-Control"), "private, no-store")
         self.assertEqual(reply.headers.get("X-Content-Type-Options"), "nosniff")
 
+    def test_discover_only_active_destinations_with_entry_preview_access(self):
+        entry = self.create_entry("discover")
+        path = f"/v1/manage/entries/{entry['id']}/preview-destinations"
+        self.grant("entry", entry["id"], self.viewer, "view_draft")
+        self.grant("entry", entry["id"], self.preview_only, "preview")
+        for who, status in [(None, 401), ("viewer", 403), ("identity_only", 403),
+                            ("preview_only", 404), ("outsider", 404)]:
+            response = self.req("GET", path, who=who)
+            self.assertEqual(response.status, status)
+            self.assert_no_store(response)
+        self.grant("entry", entry["id"], self.viewer, "preview")
+        response = self.req("GET", path, who="viewer")
+        self.assert_no_store(response)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.json(), [{"audience": "web", "handoff_url": "https://preview.example.com/handoff"}])
+        self.assertEqual(self.req("GET", path + "?extra=1").status, 400)
+        self.assertEqual(self.req("GET", path, {}).status, 400)
+        self.cli("identity", "disable", "--space", self.space, "--principal", self.web_service)
+        self.assertEqual(self.req("GET", path).json(), [])
+
     def test_issue_revoke_permissions_validation_and_zero_secret_leakage(self):
         entry_a = self.create_entry("alpha")
         entry_b = self.create_entry("beta")

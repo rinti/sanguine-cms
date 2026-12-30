@@ -408,7 +408,7 @@ priv fn entries_request(
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE => {
             lease_request(mut db, actor, req, request_id)?
         },
-        PREVIEW_ISSUE | PREVIEW_REVOKE => {
+        PREVIEW_DESTINATIONS | PREVIEW_ISSUE | PREVIEW_REVOKE => {
             preview_request(mut db, registry, preview_audiences, actor, req, request_id)?
         },
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
@@ -483,7 +483,7 @@ priv fn entries_api(
 ) -> http.Response
     needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
     fails { EntryHttpError } {
-    let readonly = req.route_id == AUDIT_LIST || req.route_id == DISCUSSION_LIST ||
+    let readonly = req.route_id == PREVIEW_DESTINATIONS || req.route_id == AUDIT_LIST || req.route_id == DISCUSSION_LIST ||
         req.route_id == SCHEDULE_LIST || req.route_id == REVIEW_STATUS ||
         req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
         req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||

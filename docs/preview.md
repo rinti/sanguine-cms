@@ -18,6 +18,7 @@ external frontend without exposing editor credentials or creating a revision:
 
 | Route | Auth & Permission | Result |
 | --- | --- | --- |
+| `GET /v1/manage/entries/{id}/preview-destinations` | `manage` with `view_draft` and `preview` on the Entry | `200` with active destinations in configuration order. |
 | `POST /v1/manage/entries/{id}/previews` | `manage` token with `view_draft` + `preview` (`revision_id`) or `edit_own`/`edit_any` + `preview` (`candidate`) on `{id}` | `201` with `grant_id`, one-time `secret`, `audience`, and `expires_at_ms`. |
 | `DELETE /v1/manage/entries/{id}/previews/{grant_id}` | `manage` token with scoped `preview` or `admin` on `{id}` | `200` with idempotent revocation metadata (`revoked_at_ms`) and immediate erasure of any bound candidate snapshot. |
 | `POST /v1/preview/exchange` | Service token (`--scope preview`) matching grant Space & audience | `200` with the bound unsaved snapshot (when present) or pinned revision in shared delivery JSON shape. |
@@ -100,6 +101,38 @@ SVC=$(./sanguine identity provision --space "$SPACE" --kind service --name previ
 Two different Spaces may each define an audience with the same name (`"web"`)
 bound to their own `principal_id` and `handoff_url`; grants are always resolved
 within the authenticated Space.
+
+## Browser handoff setup
+
+1. Configure each audience as above and restart the API. Use a separate
+   origin from the admin and an exact HTTP(S) endpoint that accepts POST
+   directly. Use HTTPS beyond local loopback. If the admin host sets a
+   Content Security Policy, allow those endpoints in `form-action`.
+2. On the external frontend, accept a form with content type
+   `application/x-www-form-urlencoded` and a single `secret` field. Reject
+   GET and unexpected fields. Do not redirect the POST,
+   log request bodies or copy the secret to a URL. Keep the service token
+   exclusively on this server. [Exchange the grant](#exchange-a-preview-grant)
+   once, render escaped content and set `Cache-Control: private, no-store`.
+   Show a generic unavailable page on a denied exchange, including reloads.
+3. In the [Entry editor](admin.md#preview-an-entry-on-a-frontend), choose
+   **Preview**. The admin reads `GET /v1/manage/entries/{id}/preview-destinations`
+   without a body or query. The response includes only audience names and
+   URLs for active services in the caller's Space. For the configuration
+   above the response is
+   `[{"audience":"web","handoff_url":"https://preview.example.com/api/preview"}]`.
+   An empty list is `[]`. Missing preview rights return `403` and
+   hidden or foreign Entries return `404`.
+
+The admin checks the selected audience against the grant and fetches the
+allowlist again before the initial handoff. The exact audience and URL
+must match the latest list, including for a blocked-tab retry. The browser
+submits a temporary POST form with `target="_blank"` and `rel="noopener"`.
+Only the secret goes in the body. The editor bearer stays on same-origin
+management requests. The admin retains grants in memory for retries and
+revocation until expiry (default 300 seconds) or editor teardown. A countdown
+shows time remaining, even if the frontend has already consumed the grant.
+No additional migration is needed for discovery.
 
 ## Issue a preview grant
 
@@ -455,6 +488,11 @@ with tempfile.TemporaryDirectory() as tmp:
             assert created.status == 201, created.body
             entry = created.json()
 
+            destinations = srv.request("GET", f"/v1/manage/entries/{entry['id']}/preview-destinations", b"", hdrs)
+            assert destinations.status == 200
+            assert destinations.json() == [{"audience": "web", "handoff_url": audiences[0]["handoff_url"]}]
+            endpoint = destinations.json()[0]["handoff_url"]
+
             grant_resp = srv.request("POST", f"/v1/manage/entries/{entry['id']}/previews", json.dumps({
                 "revision_id": entry["draft_revision_id"], "audience": "web", "ttl_seconds": 120,
             }).encode("utf-8"), hdrs)
@@ -463,7 +501,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
             # Browser posts the secret strictly in the form body (zero secrets in URL).
             handoff_req = urllib.request.Request(
-                f"http://127.0.0.1:{fe_port}/preview-handoff",
+                endpoint,
                 data=urllib.parse.urlencode({"secret": secret}).encode("utf-8"),
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
@@ -492,7 +530,7 @@ with tempfile.TemporaryDirectory() as tmp:
             }).encode("utf-8"), hdrs)
             assert cand_resp.status == 201, cand_resp.body
             cand_handoff = urllib.request.Request(
-                f"http://127.0.0.1:{fe_port}/preview-handoff",
+                endpoint,
                 data=urllib.parse.urlencode({"secret": cand_resp.json()["secret"]}).encode("utf-8"),
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",

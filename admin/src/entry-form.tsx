@@ -59,6 +59,7 @@ import {
   type FormSnapshot,
 } from "./form-state"
 import type { Policy, Powers } from "./policy"
+import { Preview } from "./preview"
 import { Publication } from "./publication"
 import {
   SchemasError,
@@ -1079,6 +1080,12 @@ export function EntryFormPage({
           <ArrowLeft /> Back to Content
         </Link>
       </div>
+      {mode === "edit" && entryDetail && currentSnapshot && caps && !loading && !loadError && (
+        <Preview key={entryDetail.id} entries={entries} entry={entryDetail}
+          permitted={caps.actions.includes("preview")} saving={submitting}
+          changes={isDirty && !conflict ? currentSnapshot : null}
+          onInvalid={mapServerError} onConflict={showConflict} />
+      )}
     </div>
 
     {leaseId && lease.lock && <EditLock lock={lease.lock} retry={lease.retry}

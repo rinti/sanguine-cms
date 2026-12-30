@@ -117,6 +117,26 @@ export interface SaveDraftPayload {
   schema_version?: number
 }
 
+export interface PreviewDestination {
+  audience: string
+  handoff_url: string
+}
+
+export interface PreviewGrant {
+  grant_id: string
+  secret: string
+  audience: string
+  expires_at_ms: number
+}
+
+type PreviewSource = { revision_id: string } | { candidate: {
+  base_revision_id: string
+  expected_version: number
+  title: string
+  slug: string
+  content: Record<string, unknown>
+} }
+
 export interface MoveEntryPayload {
   expected_version: number
   destination_parent_id: string
@@ -365,6 +385,13 @@ export function entriesClient(token: string, session: AbortSignal, unauthorized:
   return {
     signal: session,
     workflow: workflowClient(requestJson),
+    previewDestinations: (id: string, signal: AbortSignal) =>
+      requestJson<PreviewDestination[]>(`entries/${encodeURIComponent(id)}/preview-destinations`, signal),
+    issuePreview: (id: string, audience: string, source: PreviewSource, signal: AbortSignal) =>
+      requestJson<PreviewGrant>(`entries/${encodeURIComponent(id)}/previews`, signal, "POST", { audience, ...source }),
+    revokePreview: (id: string, grantId: string, signal: AbortSignal) =>
+      requestJson<{ revoked_at_ms: number }>(
+        `entries/${encodeURIComponent(id)}/previews/${encodeURIComponent(grantId)}`, signal, "DELETE"),
     listChildren,
     getEntry,
     getLease,

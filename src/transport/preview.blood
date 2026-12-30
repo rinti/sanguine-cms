@@ -3,9 +3,10 @@ namespace sanguine.transport
 priv const PREVIEW_ISSUE: u32 = 64
 priv const PREVIEW_REVOKE: u32 = 65
 priv const PREVIEW_EXCHANGE: u32 = 66
+priv const PREVIEW_DESTINATIONS: u32 = 67
 
 priv fn preview_route(route: u32) -> bool {
-    route == PREVIEW_ISSUE || route == PREVIEW_REVOKE || route == PREVIEW_EXCHANGE
+    route == PREVIEW_DESTINATIONS || route == PREVIEW_ISSUE || route == PREVIEW_REVOKE || route == PREVIEW_EXCHANGE
 }
 
 priv fn join_candidate_content_pointer(path: str) -> str {
@@ -158,6 +159,10 @@ priv fn preview_request(
     fails { EntryHttpError, sanguine.entries.Error, sanguine.entries.PreviewError, sanguine.storage.Error } {
     if !req.query().is_empty() { fail EntryHttpError.Fault(.BadRequest, "") }
     let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
+    if req.route_id == PREVIEW_DESTINATIONS {
+        let destinations = sanguine.entries.preview_destinations(mut db, preview_audiences, actor, entry_id)?
+        return http.Response.json(200, destinations)
+    }
     if req.route_id == PREVIEW_ISSUE {
         let issued = match decode_issue_preview(req.body_bytes())? {
             .Saved(input) => sanguine.entries.issue_preview_grant(

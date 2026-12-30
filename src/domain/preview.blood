@@ -185,6 +185,33 @@ priv fn resolve_configured_preview_audience(
     configured
 }
 
+@derive(std.Json)
+pub struct PreviewDestination {
+    pub audience: str,
+    pub handoff_url: str,
+}
+
+/// Expose only usable destinations in the authenticated Space, never service identities.
+pub fn preview_destinations(
+    mut db: sanguine.storage.Connection,
+    audiences: Vec<sanguine.config.PreviewAudience>,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+) -> Vec<PreviewDestination> needs { sanguine.storage.SQLite } fails { Error, PreviewError, sanguine.storage.Error } {
+    let (_, caps) = require_entry_permission_with_caps(mut db, actor, entry_id, "view_draft")?
+    if !caps.actions.contains("preview") { fail Error.Forbidden }
+    let destinations: Vec<PreviewDestination> = []
+    for item in audiences {
+        if item.space_id != actor.space_id { continue }
+        let active = resolve_configured_preview_audience(mut db, audiences, actor.space_id, item.audience) catch {
+            PreviewError.InvalidAudience => continue,
+            _ => ?,
+        }
+        destinations.push(PreviewDestination { audience: active.audience, handoff_url: active.handoff_url })
+    }
+    destinations
+}
+
 /// Issue a short-lived, single-use preview grant bound to one Entry revision, Space, and
 /// configured external frontend audience. Persists only the SHA-256 digest of the generated
 /// secret and records a secret-free audit event in the same SQLite write transaction.

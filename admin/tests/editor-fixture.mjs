@@ -11,7 +11,7 @@ import { createServer, preview } from "vite"
 const binary = resolve(process.env.SANGUINE_BINARY ?? "../sanguine")
 const host = "127.0.0.1"
 
-async function setup(t, { production = false } = {}) {
+async function setup(t, { production = false, previewAudiences } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "sanguine-forms-admin-"))
   const probe = createSocket().listen(0, host)
   await once(probe, "listening")
@@ -64,6 +64,7 @@ async function setup(t, { production = false } = {}) {
     return data
   }
 
+  env.SANGUINE_PREVIEW_AUDIENCES = JSON.stringify(previewAudiences?.({ cli, spaceA, issue }) ?? [])
   blood = spawn(binary, ["serve"], { env, cwd: dir })
   for (const stream of [blood.stdout, blood.stderr]) {
     stream.on("data", data => diagnostics.push(data.toString()))
@@ -91,8 +92,8 @@ async function setup(t, { production = false } = {}) {
   const page = await context.newPage()
   page.setDefaultTimeout(7000)
 
-  page.on("console", event => diagnostics.push(event.text()))
-  page.on("request", request => diagnostics.push(request.url()))
+  context.on("console", event => diagnostics.push(event.text()))
+  context.on("request", request => diagnostics.push(request.url()))
 
   const errors = []
   page.on("pageerror", err => errors.push(String(err)))
@@ -101,6 +102,7 @@ async function setup(t, { production = false } = {}) {
   return {
     page,
     dbPath,
+    secrets,
     origin,
     cli,
     spaceA,

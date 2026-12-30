@@ -1543,6 +1543,20 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: { ...MUTATING_POLICY_ANNOTATIONS, idempotentHint: true },
   },
   {
+    name: "sanguine_list_preview_destinations",
+    description: "List active preview audiences and exact POST handoff URLs in the current Space. Requires view_draft and preview on the Entry.",
+    operationId: "listPreviewDestinations",
+    method: "GET",
+    path: "/v1/manage/entries/{id}/preview-destinations",
+    auth: "manage",
+    pathParams: ["id"],
+    inputSchema: {
+      type: "object", required: ["id"], additionalProperties: false,
+      properties: { id: ENTRY_ID },
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
     name: "sanguine_issue_preview_grant",
     description: "Issue a short-lived one-time preview grant for either a saved Entry revision (revision_id) or an unsaved candidate edit (candidate) without creating a revision. Saved previews require view_draft + preview; candidate previews require edit_own/edit_any + preview, matching base_revision_id/expected_version, full schema/field-write validation, and a 262144-byte cap. TTL is capped at 300 seconds.",
     operationId: "issuePreviewGrant",
@@ -1788,6 +1802,7 @@ export const ENTRY_TEMPLATES = [
   { uriTemplate: "sanguine://entries/{id}/discussions", name: "Entry discussions", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/schedules", name: "Entry schedules", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/lease", name: "Entry edit lease", mimeType: "application/json" },
+  { uriTemplate: "sanguine://entries/{id}/preview-destinations", name: "Preview destinations", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions", name: "Entry revision history", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions/{rev_id}", name: "Entry revision detail", mimeType: "application/json" },
   { uriTemplate: "sanguine://entries/{id}/revisions/diff{?from,to}", name: "Entry revision comparison", mimeType: "application/json" },

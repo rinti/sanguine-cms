@@ -157,6 +157,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_list_entry_schedules` | `listEntrySchedules` | `GET /v1/manage/entries/{id}/schedules` | `true` | `false` | `true` | List schedule history with `view_draft`, `limit` and `offset`. |
 | `sanguine_create_entry_schedules` | `createEntrySchedules` | `POST /v1/manage/entries/{id}/schedules` | `false` | `true` | `false` | Schedule publication, expiry or both with `view_draft` and `publish`. |
 | `sanguine_cancel_entry_schedule` | `cancelEntrySchedule` | `DELETE /v1/manage/entries/{id}/schedules/{schedule_id}` | `false` | `true` | `true` | Cancel a pending schedule with `view_draft` and `publish`. |
+| `sanguine_list_preview_destinations` | `listPreviewDestinations` | `GET /v1/manage/entries/{id}/preview-destinations` | `true` | `false` | `true` | List active audience names and exact [handoff URLs](preview.md) with `view_draft` and `preview`. |
 | `sanguine_issue_preview_grant` | `issuePreviewGrant` | `POST /v1/manage/entries/{id}/previews` | `false` | `false` | `false` | Issue a short-lived one-time [preview grant](preview.md) for either a saved `revision_id` or an unsaved `candidate` edit and configured `audience` (TTL 1–300s). |
 | `sanguine_revoke_preview_grant` | `revokePreviewGrant` | `DELETE /v1/manage/entries/{id}/previews/{grant_id}` | `false` | `true` | `true` | Idempotently revoke a Space- and Entry-scoped [preview grant](preview.md) with `preview` or `admin` and delete any bound candidate snapshot. |
 | `sanguine_exchange_preview_grant` | `exchangePreviewGrant` | `POST /v1/preview/exchange` | `false` | `false` | `false` | Atomically consume a single-use [preview grant](preview.md) using `SANGUINE_PREVIEW_TOKEN` and return the bound unsaved snapshot or pinned saved revision in delivery JSON shape with optional public-only `expand` (0–3). |
@@ -333,6 +334,7 @@ The other templates use `SANGUINE_API_TOKEN` and the same access as their tools.
 - `sanguine://entries/{id}/discussions` returns the newest 20 threads with up to ten comments each.
 - `sanguine://entries/{id}/schedules` returns the first 50 schedules by run time. Page with `sanguine_list_entry_schedules`.
 - `sanguine://entries/{id}/lease` returns the current edit lease status.
+- `sanguine://entries/{id}/preview-destinations` returns the same Space-scoped allowlist as the list tool. No grant is issued.
 - `sanguine://entries/{id}/revisions` returns the first page. Use the list tool for pagination.
 - `sanguine://entries/{id}/revisions/{rev_id}` returns revision detail.
 - `sanguine://entries/{id}/revisions/diff{?from,to}` expands with `?from={rev_a}&to={rev_b}` in that order.

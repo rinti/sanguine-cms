@@ -203,10 +203,11 @@ test("visual Composition composer: nested two-column group, insert at index, key
   const firstHeadingId = await firstHeadingCard.getAttribute("data-part-id")
   assert.ok(firstHeadingId && /^[A-Za-z0-9_-]{1,64}$/.test(firstHeadingId), `valid part id expected, got ${firstHeadingId}`)
 
-  // The editor restores focus on the next animation frame after insertion.
-  await page.waitForFunction(id =>
+  // Structural edits restore focus on the next animation frame after React commits.
+  const waitForPartFocus = expected => page.waitForFunction(id =>
     document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id") === id,
-    firstHeadingId)
+    expected)
+  await waitForPartFocus(firstHeadingId)
   await firstHeadingCard.getByLabel("Text", { exact: true }).fill("Primary Heading")
 
   await rootBody.locator('> .composer-picker-primary button[data-part-kind-pick="paragraph"]').click()
@@ -268,21 +269,13 @@ test("visual Composition composer: nested two-column group, insert at index, key
   await moveDownBtn.focus()
   await moveDownBtn.press("Enter")
   assert.deepEqual(await topIds(), [insertedId, firstHeadingId, paraId, colsId])
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    firstHeadingId,
-    "focus must follow moved part after keyboard Move down",
-  )
+  await waitForPartFocus(firstHeadingId)
 
   const moveUpBtn = page.locator(`[data-composer-part][data-part-id="${firstHeadingId}"] > .composer-part-header [data-part-control="move-up"]`)
   await moveUpBtn.focus()
   await moveUpBtn.press("Enter")
   assert.deepEqual(await topIds(), [firstHeadingId, insertedId, paraId, colsId])
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    firstHeadingId,
-    "focus must stay on moved part even when Move up becomes disabled at index 0",
-  )
+  await waitForPartFocus(firstHeadingId)
 
   // 5. Accessible keyboard Move into group: move Paragraph into Two Columns -> Right Column preserving exact ID!
   await page.locator(`[data-composer-part][data-part-id="${paraId}"] > .composer-part-header [data-part-control="move-to"]`).click()
@@ -292,22 +285,14 @@ test("visual Composition composer: nested two-column group, insert at index, key
   const rightIdsAfterMove = await page.locator(`[data-composer-part][data-part-id="${colsId}"] [data-composer-container$="/value/right"] > .composer-parts-list > .composer-part-slot > [data-composer-part]`)
     .evaluateAll(els => els.map(el => el.getAttribute("data-part-id")))
   assert.deepEqual(rightIdsAfterMove, [rightParaId, paraId], "Move into group must preserve exact Part ID")
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    paraId,
-    "focus must follow Part moved into group",
-  )
+  await waitForPartFocus(paraId)
 
   // 6. Pointer drag-and-drop reorder at top level preserving exact IDs!
   const dragHandle0 = page.locator(`[data-composer-part][data-part-id="${firstHeadingId}"] > .composer-part-header [data-part-control="drag"]`)
   const targetCard1 = page.locator(`[data-composer-part][data-part-id="${insertedId}"]`)
   await pointerDrag(page, dragHandle0, targetCard1, { targetHalf: "bottom" })
   assert.deepEqual(await topIds(), [insertedId, firstHeadingId, colsId], "pointer drag reorder must update order preserving IDs")
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    firstHeadingId,
-    "focus must restore to dragged Part after pointer drop",
-  )
+  await waitForPartFocus(firstHeadingId)
 
   // 7. Duplicate Two Columns Part -> assert distinct fresh IDs at EVERY nested level!
   await page.locator(`[data-composer-part][data-part-id="${colsId}"] > .composer-part-header [data-part-control="duplicate"]`).click()
@@ -315,11 +300,7 @@ test("visual Composition composer: nested two-column group, insert at index, key
   assert.equal(topIdsAfterDup.length, 4)
   const dupColsId = topIdsAfterDup[3]
   assert.ok(dupColsId && dupColsId !== colsId, "duplicated part must have a distinct ID")
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    dupColsId,
-    "focus must land on newly duplicated Part",
-  )
+  await waitForPartFocus(dupColsId)
 
   const origNestedIds = new Set([colsId, leftHeadingId, galleryId, imageId, rightParaId, paraId])
   const dupNestedIds = await page.locator(`[data-composer-part][data-part-id="${dupColsId}"] [data-composer-part]`)
@@ -333,26 +314,15 @@ test("visual Composition composer: nested two-column group, insert at index, key
   // 8. Delete duplicated Two Columns -> Undo restores it -> Redo deletes it again -> Undo keeps it for save!
   await page.locator(`[data-composer-part][data-part-id="${dupColsId}"] > .composer-part-header [data-part-control="delete"]`).click()
   assert.deepEqual(await topIds(), [insertedId, firstHeadingId, colsId])
-  const focusedAfterDelete = await page.evaluate(() =>
-    document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id") ?? null,
-  )
-  assert.equal(focusedAfterDelete, colsId, "focus must restore to adjacent sibling Part after delete")
+  await waitForPartFocus(colsId)
 
   await button(page, "Undo").click()
   assert.deepEqual(await topIds(), [insertedId, firstHeadingId, colsId, dupColsId], "Undo must restore deleted Part")
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    dupColsId,
-    "focus must restore to restored Part on Undo",
-  )
+  await waitForPartFocus(dupColsId)
 
   await button(page, "Redo").click()
   assert.deepEqual(await topIds(), [insertedId, firstHeadingId, colsId], "Redo must re-apply delete")
-  assert.equal(
-    await page.evaluate(() => document.activeElement?.closest("[data-composer-part]")?.getAttribute("data-part-id")),
-    colsId,
-    "focus must restore cleanly on Redo",
-  )
+  await waitForPartFocus(colsId)
 
   // Undo once more so both original and duplicated Two Columns save to server for full ID persistence verification!
   await button(page, "Undo").click()

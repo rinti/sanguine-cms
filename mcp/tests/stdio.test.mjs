@@ -297,7 +297,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 66);
+  assert.equal(toolsList.result.tools.length, 67);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -592,7 +592,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   const diff = await client.callTool("sanguine_diff_entry_revisions", pair);
   assert.ok(diff.payload.modified.some((field) => field.path === "/content/title" && field.after === "Next"));
   const templates = await client.request("resources/templates/list");
-  assert.equal(templates.result.resourceTemplates.length, 11);
+  assert.equal(templates.result.resourceTemplates.length, 12);
   const base = `sanguine://entries/${rev.id}/revisions`;
   const resource = async (uri) => JSON.parse((await client.request("resources/read", { uri })).result.contents[0].text);
   assert.deepEqual(await resource(`${base}/${rev.rev_id}`), old.payload);
@@ -1746,6 +1746,14 @@ test("stdio MCP server issues and idempotently revokes short-lived preview grant
     add: true,
     value: { subject: "principal", id: srv.editor, action: "view_draft" },
   });
+
+  const destinations = await call(adminMcp, "list_preview_destinations", { id: entryA.id });
+  assert.deepEqual(destinations, [{ audience: "web", handoff_url: "https://preview.example.com/handoff" }]);
+  const resource = await adminMcp.request("resources/read", {
+    uri: `sanguine://entries/${entryA.id}/preview-destinations`,
+  });
+  assert.deepEqual(JSON.parse(resource.result.contents[0].text), destinations);
+  await call(viewerMcp, "list_preview_destinations", { id: entryA.id }, "forbidden", 403);
 
   // Issue preview grant via MCP.
   const grant = await call(adminMcp, "issue_preview_grant", {

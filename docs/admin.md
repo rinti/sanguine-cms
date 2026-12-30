@@ -316,6 +316,34 @@ delete, undo and redo.
 | `Alt+ArrowDown` | Focused Part header | Move Part down within its Composition (preserves Part ID) |
 | `Escape` | Active drag or Entry picker | Cancel drag reorder or close picker and restore focus |
 
+## Preview an Entry on a frontend
+
+Configure [preview destinations](preview.md#browser-handoff-setup) on the API
+server and a POST handler on each frontend. No Vite configuration or frontend
+service credential belongs in the admin. Save a new Entry once to get a draft
+revision, then open **Preview** in the editor header. With `view_draft` and
+`preview` on this Entry, select a **Frontend** and check its displayed URL.
+An empty list means no active service is configured for this Space.
+
+- **Preview saved draft** opens the exact draft revision loaded in this editor.
+  You can choose it even when the form has unsaved changes.
+- **Preview unsaved changes** appears for a modified draft. It sends a snapshot
+  of the current form, including the slug and nested content. It requires edit
+  access. Neither option saves, publishes or updates search.
+- Follow validation links to the affected fields. For a version conflict,
+  choose **Keep my edits on latest version**, review the result and preview
+  again. Reduce oversized snapshots to 256 KiB or less.
+
+Each request opens a separate tab and shows a countdown for the one-time
+grant. The editor cannot confirm that a tab opened or a grant was consumed.
+If the tab was blocked, allow pop-ups and choose **Open preview** for that
+grant. Reloading or reopening a consumed preview fails. Request a fresh
+preview for later edits or after expiry. **Cancel and revoke preview**
+invalidates the grant and removes any pending snapshot. It cannot close
+a page already rendered. Revoke before leaving the editor if needed,
+as navigation discards the in-memory controls. If the destination changed or
+could not be verified, use **Reload destinations** and check the URL again.
+
 ## Publish, compare and restore revisions
 
 Open **Edit draft**. The header shows the saved draft and published revision
@@ -562,6 +590,8 @@ PLAYWRIGHT_CHANNEL=chrome npm test
 
 The tests rebuild, launch their own loopback servers and temporary
 databases, and exercise desktop and 360px phone layouts in headless Chrome.
+The preview cases run a disposable external frontend with server-side exchange,
+check replay denial and verify that publication and search are unchanged.
 The workflow cases exercise submission, self-approval denial, Part discussions,
 change requests, approval, scheduled release and cancellation, worker outcomes,
 audit pagination and Space teardown.

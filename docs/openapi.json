@@ -1664,6 +1664,41 @@
         }
       }
     },
+    "/v1/manage/entries/{id}/preview-destinations": {
+      "get": {
+        "operationId": "listPreviewDestinations",
+        "summary": "List active preview audiences and exact POST handoff URLs for this Entry",
+        "description": "Requires manage scope with view_draft and preview on the Entry. Returns only destinations backed by active services in the authenticated Space. Rejects query parameters and request bodies.",
+        "security": [{"bearer": []}],
+        "parameters": [
+          {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Allowlisted destinations in configuration order, possibly empty",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "Cache-Control": {"schema": {"const": "private, no-store"}}
+            },
+            "content": {"application/json": {"schema": {
+              "type": "array", "maxItems": 64,
+              "items": {
+                "type": "object", "required": ["audience", "handoff_url"], "additionalProperties": false,
+                "properties": {
+                  "audience": {"type": "string", "minLength": 1, "maxLength": 128},
+                  "handoff_url": {"type": "string", "format": "uri", "pattern": "^https?://"}
+                }
+              }
+            }}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/previews": {
       "post": {
         "operationId": "issuePreviewGrant",

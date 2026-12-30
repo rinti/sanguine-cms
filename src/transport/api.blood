@@ -152,7 +152,7 @@ priv fn management(req: http.Request, path: str, media_dir: str, max_upload_byte
         REVIEW_POLICIES | REVIEW_CREATE | REVIEW_UPDATE | REVIEW_ASSIGN | REVIEW_UNASSIGN |
         REVIEW_STATUS | REVIEW_SUBMIT | REVIEW_QUEUE | REVIEW_APPROVE | REVIEW_CHANGES | REVIEW_CANCEL |
         LEASE_GET | LEASE_POST | LEASE_DELETE | LEASE_OVERRIDE |
-        PREVIEW_ISSUE | PREVIEW_REVOKE |
+        PREVIEW_DESTINATIONS | PREVIEW_ISSUE | PREVIEW_REVOKE |
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             entries_api(path, registry, preview_audiences, actor, req, request_id) catch { err => entries_problem(err) }
         },
@@ -179,7 +179,7 @@ priv fn is_preview_head(rx: [u8], head: http.RequestHead) -> bool {
     if path_end > rx.len() { return false }
     let path = std.text.from_utf8_slice(rx[start..path_end]) ?? ""
     path == "/v1/preview/exchange" || path.starts_with("/v1/preview/") ||
-        (path.starts_with("/v1/manage/entries/") && (path.ends_with("/previews") || path.contains("/previews/")))
+        (path.starts_with("/v1/manage/entries/") && (path.ends_with("/preview-destinations") || path.ends_with("/previews") || path.contains("/previews/")))
 }
 
 priv fn is_preview_path(req: http.Request) -> bool {
@@ -255,6 +255,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Post, "/v1/manage/entries/{id}/lease", LEASE_POST)?
         builder.add(.Delete, "/v1/manage/entries/{id}/lease", LEASE_DELETE)?
         builder.add(.Post, "/v1/manage/entries/{id}/lease/override", LEASE_OVERRIDE)?
+        builder.add(.Get, "/v1/manage/entries/{id}/preview-destinations", PREVIEW_DESTINATIONS)?
         builder.add(.Post, "/v1/manage/entries/{id}/previews", PREVIEW_ISSUE)?
         builder.add(.Delete, "/v1/manage/entries/{id}/previews/{grant_id}", PREVIEW_REVOKE)?
         builder.add(.Get, "/v1/manage/entries/{id}/revisions", REVISION_LIST)?
@@ -287,7 +288,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
                 req.route_id == ASSET_GET || req.route_id == ASSET_CONTENT ||
                 req.route_id == ASSET_VARIANTS || req.route_id == ASSET_VARIANT ||
                 req.route_id == DISCUSSION_LIST || req.route_id == SCHEDULE_LIST || req.route_id == SCHEDULE_CANCEL ||
-                req.route_id == PREVIEW_REVOKE ||
+                req.route_id == PREVIEW_DESTINATIONS || req.route_id == PREVIEW_REVOKE ||
                 req.route_id == REVIEW_STATUS || req.route_id == EDITORIAL_ACTIONS ||
                 req.route_id == REVIEW_QUEUE || req.route_id == REVIEW_POLICIES ||
                 req.route_id == ENTRIES_LIST || req.route_id == ENTRY_GET || req.route_id == LEASE_GET ||
