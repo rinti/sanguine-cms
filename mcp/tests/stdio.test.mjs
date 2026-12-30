@@ -2113,3 +2113,96 @@ test("locale tools and resources select published siblings and isolate search", 
   assert.deepEqual(await read(`sanguine://delivery/entries/${id}?locale=fr`), resolved);
   assert.equal((await read("sanguine://delivery/search?q=guide&locale=fr")).items[0].id, fr.id);
 });
+
+test("MCP delivery and preview tools enforce cross-Space isolation, ETag invalidation, and single-use preview exchange", async (t) => {
+  const srv = await setupServer(t, { withPreviewAudience: true });
+  const spaceB = srv.cli("identity", "create-space", "--locale", "en");
+  const ownerB = srv.cli("identity", "provision", "--space", spaceB, "--kind", "user", "--name", "OwnerB");
+  srv.cli("identity", "first-admin", "--space", spaceB, "--principal", ownerB);
+  const delSvcA = srv.manage("provision", "--kind", "service", "--name", "del-a");
+  const delSvcB = srv.cli("identity", "provision", "--space", spaceB, "--kind", "service", "--name", "del-b");
+
+  const tokOwnerA = srv.issue(srv.owner, "manage").token;
+  const tokDelA = srv.issue(delSvcA, "delivery").token;
+  const tokPrevA = srv.issue(srv.previewService, "preview").token;
+  const tokDelB = JSON.parse(srv.cli("identity", "issue", "--space", spaceB, "--principal", delSvcB, "--scope", "delivery", "--ttl", "300")).token;
+  srv.secrets.push(tokDelB);
+
+  const clientA = new StdioMcpClient({
+    ...process.env,
+    SANGUINE_API_URL: srv.apiUrl,
+    SANGUINE_API_TOKEN: tokOwnerA,
+    SANGUINE_DELIVERY_TOKEN: tokDelA,
+    SANGUINE_PREVIEW_TOKEN: tokPrevA,
+  }, srv.secrets);
+  const clientB = new StdioMcpClient({
+    ...process.env,
+    SANGUINE_API_URL: srv.apiUrl,
+    SANGUINE_DELIVERY_TOKEN: tokDelB,
+  }, srv.secrets);
+  t.after(async () => {
+    await clientA.close();
+    await clientB.close();
+  });
+  await clientA.initialize();
+  await clientB.initialize();
+
+  // Create draft + published entry in Space A.
+  const draft = (await clientA.callTool("sanguine_create_entry", {
+    type_key: "index", slug: "mcp-draft", title: "MCP Secret Draft", content: { title: "MCP Secret Draft" },
+  })).payload;
+  const pub0 = (await clientA.callTool("sanguine_create_entry", {
+    type_key: "index", slug: "mcp-live", title: "MCP Live", content: { title: "MCP Live" },
+  })).payload;
+  const pub = (await clientA.callTool("sanguine_publish_entry", {
+    id: pub0.id, expected_version: pub0.version, revision_id: pub0.draft_revision_id,
+  })).payload;
+
+  // Draft is invisible to Space A delivery (404 + omitted from search/browse/resolve).
+  const draftDel = await clientA.callTool("sanguine_get_published_entry", { id: draft.id });
+  assert.equal(draftDel.isError, true);
+  assert.equal(draftDel.payload.error.status, 404);
+  const searchDraft = await clientA.callTool("sanguine_search_published_entries", { q: "Secret" });
+  assert.deepEqual(searchDraft.payload.items, []);
+
+  // Capture Space A valid ETag, verify 304 for Space A, and verify 404 (never 304) for Space B!
+  const liveRaw = await clientA.request("tools/call", {
+    name: "sanguine_get_published_entry", arguments: { id: pub.id },
+  });
+  const liveEtag = liveRaw.result._meta.etag;
+  assert.ok(liveEtag);
+  const hit304 = await clientA.callTool("sanguine_get_published_entry", { id: pub.id, if_none_match: liveEtag });
+  assert.deepEqual(hit304.payload, { not_modified: true });
+
+  const crossSpace = await clientB.callTool("sanguine_get_published_entry", { id: pub.id, if_none_match: liveEtag });
+  assert.equal(crossSpace.isError, true);
+  assert.equal(crossSpace.payload.error.status, 404);
+  const crossSearch = await clientB.callTool("sanguine_search_published_entries", { q: "Live" });
+  assert.deepEqual(crossSearch.payload.items, []);
+
+  // Withdrawing Space A entry invalidates stale ETag -> 404 (never 304).
+  await clientA.callTool("sanguine_withdraw_entry", {
+    id: pub.id, expected_version: pub.version, revision_id: pub.published_revision_id,
+  });
+  const afterWithdraw = await clientA.callTool("sanguine_get_published_entry", { id: pub.id, if_none_match: liveEtag });
+  assert.equal(afterWithdraw.isError, true);
+  assert.equal(afterWithdraw.payload.error.status, 404);
+
+  // Single-use candidate preview exchange over MCP: first succeeds, replay returns 404, secret never leaks.
+  const grant = (await clientA.callTool("sanguine_issue_preview_grant", {
+    id: draft.id,
+    audience: "web",
+    candidate: {
+      base_revision_id: draft.draft_revision_id,
+      expected_version: draft.version,
+      title: "MCP Unsaved Preview",
+      content: { title: "MCP Unsaved Preview" },
+    },
+  })).payload;
+  const ex1 = await clientA.callTool("sanguine_exchange_preview_grant", { secret: grant.secret });
+  assert.equal(ex1.isError, false);
+  assert.equal(ex1.payload.title, "MCP Unsaved Preview");
+  const ex2 = await clientA.callTool("sanguine_exchange_preview_grant", { secret: grant.secret });
+  assert.equal(ex2.isError, true);
+  assert.equal(ex2.payload.error.status, 404);
+});

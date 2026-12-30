@@ -123,8 +123,16 @@ priv fn chmod_strict(path: str, mode: u32) needs { NativeFs } fails { Error } {
     }
 }
 
+priv fn strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
 priv fn valid_local_path(path: str, allow_trailing_slash: bool) -> bool {
-    if path.trim().is_empty() || path == ":memory:" || path.starts_with("file:") {
+    if path.trim().is_empty() || path == "." || path == ":memory:" || path.starts_with("file:") {
         return false
     }
     if !allow_trailing_slash && path.ends_with("/") {
@@ -138,7 +146,8 @@ priv fn valid_local_path(path: str, allow_trailing_slash: bool) -> bool {
             if piece == ".." { return false }
         }
     }
-    let trimmed = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    let trimmed = strip_trailing_slashes(path)
+    if trimmed == "." { return false }
     let .Some(name) = std.path.file_name_view(trimmed) else { return false }
     !name.trim().is_empty()
 }
@@ -571,11 +580,32 @@ pub fn backup(opts: BackupOptions) -> BackupReport
     let as_gzip = is_gzip_ext(out_path)
     check_backup_out_target(out_path, as_archive)?
 
-    let src_stat = std.sys.Fs.lstat(db_path) catch {
+    let clean_db = strip_trailing_slashes(db_path)
+    let src_stat = std.sys.Fs.lstat(clean_db) catch {
         _ => fail fail_err("missing_database", "source database does not exist: $db_path")
     }
     if !(src_stat.kind is .File) {
         fail fail_err("invalid_database", "source database must be a regular file (not a directory or symlink): $db_path")
+    }
+    let clean_media = strip_trailing_slashes(media_dir)
+    match try std.sys.Fs.lstat(clean_media) {
+        .Err(io) if io.kind is .NotFound => (),
+        .Err(_) => fail fail_err("invalid_media_dir", "cannot inspect source media directory: $media_dir"),
+        .Ok(mst) => {
+            if mst.kind is .Symlink || !(mst.kind is .Dir) {
+                fail fail_err("forbidden_symlink", "source media directory must be a real directory (not a symlink): $media_dir")
+            }
+            let blobs_dir = std.path.join(clean_media, "blobs")
+            match try std.sys.Fs.lstat(blobs_dir) {
+                .Err(io) if io.kind is .NotFound => (),
+                .Err(_) => fail fail_err("invalid_media_dir", "cannot inspect source media blobs directory: $blobs_dir"),
+                .Ok(bst) => {
+                    if bst.kind is .Symlink || !(bst.kind is .Dir) {
+                        fail fail_err("forbidden_symlink", "source media blobs directory must be a real directory (not a symlink): $blobs_dir")
+                    }
+                },
+            }
+        },
     }
 
     let stage_root = make_stage_dir("sanguine-backup")?
@@ -696,6 +726,9 @@ pub fn backup(opts: BackupOptions) -> BackupReport
         let mtime_sec: u64 = if created_at_ms > 0 { (created_at_ms / 1000).to_u64() } else { 0 }
         let tar_bytes = encode_tar(tar_entries, mtime_sec) catch {
             err => fail fail_err("archive_error", err.message)
+        }
+        if tar_bytes.len() > MAX_ARCHIVE_BYTES {
+            fail fail_err("archive_too_large", "uncompressed backup archive exceeds maximum supported size")
         }
         let archive_bytes = if as_gzip { std.compress.gzip.compress(tar_bytes) } else { move tar_bytes }
         let tmp_archive = std.path.join(out_parent, ".sanguine-backup-${new_id()?}.tmp")
@@ -936,7 +969,8 @@ priv fn stage_from_archive(from_file: str, stage_root: str) -> (Manifest, str, V
 
 priv fn stage_and_verify(from_path: str, stage_root: str) -> VerifiedBackup
     needs { std.sys.Fs, sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs } fails { Error } {
-    let st = std.sys.Fs.lstat(from_path) catch {
+    let clean_from = strip_trailing_slashes(from_path)
+    let st = std.sys.Fs.lstat(clean_from) catch {
         _ => fail fail_err("missing_backup", "backup source does not exist: $from_path")
     }
     if st.kind is .Symlink {
@@ -944,10 +978,10 @@ priv fn stage_and_verify(from_path: str, stage_root: str) -> VerifiedBackup
     }
     let (manifest, fmt, blob_keys) = match st.kind {
         .Dir => {
-            let (m, keys) = stage_from_directory(from_path, stage_root)?
+            let (m, keys) = stage_from_directory(clean_from, stage_root)?
             (m, "directory", keys)
         },
-        .File => stage_from_archive(from_path, stage_root)?,
+        .File => stage_from_archive(clean_from, stage_root)?,
         _ => fail fail_err("invalid_backup", "backup source must be a directory or archive file: $from_path"),
     }
 
@@ -955,7 +989,7 @@ priv fn stage_and_verify(from_path: str, stage_root: str) -> VerifiedBackup
     check_sqlite_header(stage_db)?
     let assets = read_sqlite_assets(stage_db)?
 
-    // Map manifest files for exact asset-to-blob cross-verification.
+    // Map manifest files for exact 1:1 asset-to-blob cross-verification.
     let verified_map: Map<str, ManifestFile> = Map.new()
     for f in manifest.files {
         verified_map.insert(f.path.clone(), ManifestFile {
@@ -964,6 +998,7 @@ priv fn stage_and_verify(from_path: str, stage_root: str) -> VerifiedBackup
             sha256: f.sha256.clone(),
         })
     }
+    let seen_asset_keys: Set<str> = Set.new()
     for asset in assets {
         let rel = "media/blobs/${asset.storage_key}"
         let .Some(mf) = verified_map.lookup(rel) else {
@@ -971,6 +1006,12 @@ priv fn stage_and_verify(from_path: str, stage_root: str) -> VerifiedBackup
         }
         if mf.byte_size != asset.byte_size || !sanguine.identity.equal_digest(mf.sha256, asset.sha256) {
             fail fail_err("corrupt_media", "media blob ${asset.storage_key} does not match database asset checksum or size")
+        }
+        let _ = seen_asset_keys.insert(asset.storage_key.clone())
+    }
+    for key in blob_keys {
+        if !seen_asset_keys.contains(key) {
+            fail fail_err("extra_blob", "backup contains unreferenced media blob not present in database: $key")
         }
     }
 
@@ -1016,12 +1057,13 @@ priv fn check_restore_targets(target_db: str, target_media_dir: str) needs { std
         fail fail_err("invalid_target", "--db and --media-dir must not overlap")
     }
 
-    // Refuse any existing SQLite WAL/SHM sidecars beside the target DB.
-    for suffix in ["-wal", "-shm"] {
+    // Refuse any existing SQLite WAL/SHM/rollback-journal sidecars beside the target DB.
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = "$target_db$suffix"
-        let sidecar_res = try std.sys.Fs.lstat(sidecar)
-        if sidecar_res is .Ok(_) {
-            fail fail_err("target_exists", "refusing to overwrite target database with existing SQLite sidecar: $sidecar")
+        match try std.sys.Fs.lstat(sidecar) {
+            .Err(io) if io.kind is .NotFound => (),
+            .Err(_) => fail fail_err("invalid_target", "cannot inspect SQLite sidecar path: $sidecar"),
+            .Ok(_) => fail fail_err("target_exists", "refusing to overwrite target database with existing SQLite sidecar: $sidecar"),
         }
     }
 
@@ -1072,7 +1114,32 @@ priv fn harden_restored_database(db_path: str) -> SafetySummary
     }
     defer sanguine.storage.Connection.close(move db)
 
+    // Overwrite deleted rows immediately and compact freelist pages after hardening so
+    // unsaved candidate snapshot plaintext cannot linger in the restored SQLite file.
+    let _ = db.query("PRAGMA secure_delete = ON", []) catch {
+        err => fail fail_err("hardening_failed", "cannot enable PRAGMA secure_delete ($err)")
+    }
+
     let summary = db.transaction { mut tx =>
+        let now = sanguine.storage.now_ms()
+        // Final-attempt leased jobs (attempts >= 3) captured in flight cannot be claimed
+        // again once resumed; conclude them as failed ('lease_expired') instead of wedging them.
+        let _ = tx.execute("""
+            UPDATE entry_schedules SET status='failed', reason='lease_expired', updated_ms=?1
+            WHERE status='pending' AND EXISTS (
+                SELECT 1 FROM outbox o
+                WHERE o.space_id=entry_schedules.space_id AND o.event_id=entry_schedules.id
+                  AND o.state='leased' AND o.attempts>=3
+            )
+            """, [.Integer(now)])?
+        let _ = tx.execute(
+            "UPDATE outbox SET state='failed', failure='lease_expired', due_ms=coalesce(lease_until_ms, due_ms), worker_id=NULL, lease_until_ms=NULL WHERE state='leased' AND attempts>=3",
+            [],
+        )?
+        let _ = tx.execute(
+            "UPDATE webhook_deliveries SET state='failed', lease=NULL, diagnostic='lease_expired' WHERE state='leased' AND attempts>=3",
+            [],
+        )?
         let paused_outbox = tx.execute(
             "UPDATE outbox SET state='paused', worker_id=NULL, lease_until_ms=NULL WHERE state IN ('ready','leased')",
             [],
@@ -1088,7 +1155,6 @@ priv fn harden_restored_database(db_path: str) -> SafetySummary
         let _ = tx.execute("DELETE FROM entry_leases", [])?
         let snap_rows = tx.query("SELECT count(*) FROM preview_snapshots", [])?
         let snap_count: i64 = if !snap_rows.is_empty() && snap_rows[0][0] is .Integer(n) { n } else { 0 }
-        let now = sanguine.storage.now_ms()
         let revoked_grants = tx.execute(
             "UPDATE preview_grants SET revoked_at_ms=?1 WHERE revoked_at_ms IS NULL AND consumed_at_ms IS NULL",
             [.Integer(now)],
@@ -1129,6 +1195,9 @@ priv fn harden_restored_database(db_path: str) -> SafetySummary
     } catch {
         Error { code, message } => fail Error { code, message },
         err => fail fail_err("hardening_failed", "post-restore database hardening failed ($err)"),
+    }
+    let _ = db.execute("VACUUM", []) catch {
+        err => fail fail_err("hardening_failed", "post-restore SQLite VACUUM failed ($err)")
     }
     chmod_strict(db_path, FILE_MODE)?
     summary
@@ -1191,19 +1260,25 @@ pub fn restore(from_path: str, target_db: str, target_media_dir: str) -> Restore
     sync_dir_quiet(tmp_uploads)
     sync_dir_quiet(tmp_media)
 
+    let media_existed = match try std.sys.Fs.lstat(target_media_dir) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+
     // Move media directory first, then database; rollback media if DB rename fails.
     std.sys.Fs.rename(tmp_media, target_media_dir) catch {
         _ => fail fail_err("io_error", "cannot atomically move restored media directory into $target_media_dir")
     }
-    chmod_strict(target_media_dir, DIR_MODE)?
     sync_dir_quiet(media_parent)
 
     let db_move = try std.sys.Fs.rename(tmp_db, target_db)
     if db_move is .Err(_) {
         std.sys.Fs.remove_tree(target_media_dir) ?? ()
+        if media_existed {
+            std.sys.Fs.create_dir(target_media_dir) ?? ()
+        }
         fail fail_err("io_error", "cannot atomically move restored database into $target_db")
     }
-    chmod_strict(target_db, FILE_MODE)?
     sync_dir_quiet(db_parent)
 
     RestoreReport {

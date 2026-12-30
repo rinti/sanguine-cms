@@ -733,3 +733,89 @@ test("locale query flags are boolean and locale writes require strict guards", (
   assert.equal(valid("updateLocales", { expected_version: 1, locales: [row] }), true);
   assert.equal(valid("updateLocales", { expected_version: 1, locales: [{ ...row, fallback_locale_code: 3 }] }), false);
 });
+
+test("MCP delivery tools and resources block path traversal, URI control bytes, bad If-None-Match, and redact delivery tokens", async () => {
+  let fetchCalls = 0;
+  const deliverySecret = "d".repeat(64);
+  const config = parseConfig({
+    SANGUINE_API_URL: "http://127.0.0.1:8080",
+    SANGUINE_DELIVERY_TOKEN: deliverySecret,
+  });
+  const client = new SanguineHttpClient(config, async () => {
+    fetchCalls += 1;
+    throw new Error(`network fail carrying ${deliverySecret} and Authorization: Bearer ${deliverySecret}`);
+  });
+  const server = new McpServer(config, client);
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+
+  // 1. Path traversal / control bytes rejected on delivery tools before any HTTP request.
+  for (const [toolName, extraArgs] of [
+    ["sanguine_get_published_entry", {}],
+    ["sanguine_get_published_asset", {}],
+    ["sanguine_get_published_asset_variant", { preset: "thumb" }],
+  ]) {
+    for (const badId of [".", "..", "a/b", "a\\b", "id\r\nX: 1", "id\x00"]) {
+      const res = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: toolName, arguments: { id: badId, ...extraArgs } },
+      });
+      assert.equal(res.result.isError, true, `Expected error on ${toolName} id=${JSON.stringify(badId)}`);
+      const payload = JSON.parse(res.result.content[0].text);
+      assert.equal(payload.error.code, "invalid_arguments");
+      assert.equal(payload.error.path, "/id");
+    }
+  }
+
+  // 2. Bad If-None-Match (CRLF, control chars, >1024 bytes) rejected before fetch on delivery tool and resource.
+  for (const badEtag of ['"abc"\r\nX-Injected: 1', '"abc"\x00', "a".repeat(1025)]) {
+    const toolRes = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "sanguine_get_published_entry", arguments: { id: "entry1", if_none_match: badEtag } },
+    });
+    assert.equal(toolRes.result.isError, true);
+    assert.equal(JSON.parse(toolRes.result.content[0].text).error.code, "invalid_arguments");
+
+    const resRead = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "resources/read",
+      params: { uri: "sanguine://delivery/entries/entry1", _meta: { if_none_match: badEtag } },
+    });
+    assert.ok(resRead.error);
+    assert.equal(resRead.error.data.error.code, "invalid_arguments");
+  }
+
+  // 3. Control chars and traversal segments rejected on resources/read URIs before fetch.
+  for (const badUri of [
+    "sanguine://delivery/entries/..",
+    "sanguine://delivery/entries/%2e%2e",
+    "sanguine://delivery/assets/..",
+    "sanguine://delivery/search?q=abc\x00def",
+    "sanguine://delivery/resolve?path=/ok\x1f",
+    "sanguine://delivery/entries?limit=5\x7f",
+  ]) {
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "resources/read",
+      params: { uri: badUri },
+    });
+    assert.ok(res.error, `Expected error for bad resource URI ${JSON.stringify(badUri)}`);
+  }
+  assert.equal(fetchCalls, 0);
+
+  // 4. Delivery token is redacted when HTTP transport throws.
+  const errCall = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "sanguine_get_published_entry", arguments: { id: "entry1" } },
+  });
+  assert.equal(errCall.result.isError, true);
+  assert.ok(!errCall.result.content[0].text.includes(deliverySecret));
+  assert.equal(fetchCalls, 1);
+});

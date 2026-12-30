@@ -211,3 +211,125 @@ test "search ranking, tie-breaking and HMAC keyset pagination are deterministic"
         }
     }
 }
+
+test "search index redacts dropped Composition Parts and respects disabled Space locales" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let secret = std.sys.Random.bytes(32)?
+
+        // 1. Publish a target article and a linked_article referencing it inside a ref_card Part.
+        let target = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "article", slug: "target-guide", title: "Target Guide",
+            content: r#"{"title":"Target Guide","reading_minutes":3,"featured":false,"category":"guide","author":{"name":"Staff"}}"#,
+        })?
+        let target_pub = change_publication(mut db, reg, admin, target.id, .Publish, target.version, target.draft_revision_id)?
+
+        let linked = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "linked_article", slug: "ref-holder", title: "Ref Holder",
+            content: """
+                {"title":"Ref Holder","sections":[{"id":"card1","kind":"ref_card","value":{"entry":"${target.id}","summary":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"cardonlysecretword"}]}]}}}]}
+                """,
+        })?
+        let _ = change_publication(mut db, reg, admin, linked.id, .Publish, linked.version, linked.draft_revision_id)?
+
+        // Visible target: ref_card summary IS searchable.
+        let hit = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "cardonlysecretword" } }, secret)?
+        assert hit.contains(linked.id)
+
+        // Restricting target drops ref_card from delivery AND must immediately drop it from search!
+        let restricted = set_restricted(mut db, Key { space_id: space.clone(), id: target.id.clone() }, target_pub.version, true)?
+        let after_restrict = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "cardonlysecretword" } }, secret)?
+        assert after_restrict == r#"{"items":[],"next_cursor":null}"#
+
+        // Rebuilding search index must also keep omitted ref_card text out of the index.
+        let _ = rebuild_search_index(mut db, reg, space)?
+        let after_rebuild = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "cardonlysecretword" } }, secret)?
+        assert after_rebuild == r#"{"items":[],"next_cursor":null}"#
+
+        // Unrestricting target restores ref_card searchability immediately.
+        let restored = set_restricted(mut db, Key { space_id: space.clone(), id: target.id.clone() }, restricted.version, false)?
+        let after_unrestrict = search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "cardonlysecretword" } }, secret)?
+        assert after_unrestrict.contains(linked.id)
+
+        // Withdrawing target while a live required ref_card references it is blocked by Error.Referenced.
+        assert (try {
+            let _ = change_publication(mut db, reg, admin, target.id, .Withdraw, restored.version, target_pub.draft_revision_id)?
+            false
+        } catch { Error.Referenced => true, _ => ? })
+
+        // Restricting an ancestor of target also immediately drops ref_card text from search.
+        let branch = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "index", slug: "branch-parent", title: "Branch Parent",
+            content: r#"{"title":"Branch Parent"}"#,
+        })?
+        let branch_pub = change_publication(mut db, reg, admin, branch.id, .Publish, branch.version, branch.draft_revision_id)?
+        let child_target = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            parent_id: .Some(branch.id.clone()), type_key: "article", slug: "child-guide", title: "Child Guide",
+            content: r#"{"title":"Child Guide","reading_minutes":2,"featured":false,"category":"guide","author":{"name":"Staff"}}"#,
+        })?
+        let _ = change_publication(mut db, reg, admin, child_target.id, .Publish, child_target.version, child_target.draft_revision_id)?
+        let holder2 = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "linked_article", slug: "ref-holder-2", title: "Ref Holder 2",
+            content: """
+                {"title":"Ref Holder 2","sections":[{"id":"card2","kind":"ref_card","value":{"entry":"${child_target.id}","summary":{"version":1,"blocks":[{"type":"paragraph","children":[{"type":"text","text":"ancestordroppedtoken"}]}]}}}]}
+                """,
+        })?
+        let _ = change_publication(mut db, reg, admin, holder2.id, .Publish, holder2.version, holder2.draft_revision_id)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "ancestordroppedtoken" } }, secret)?.contains(holder2.id)
+        let _ = set_restricted(mut db, Key { space_id: space.clone(), id: branch.id.clone() }, branch_pub.version, true)?
+        assert search_published(mut db, reg, space, SearchQuery { filters: SearchFilters { q: "ancestordroppedtoken" } }, secret)? == r#"{"items":[],"next_cursor":null}"#
+
+        // 2. Disabled Space locale must be excluded from public_search_docs and rebuild_search_index.
+        let dir = manage_locales(mut db, admin)?
+        let _ = replace_locales(mut db, admin, dir.version, [
+            SpaceLocale { locale_code: "en", label: "English", is_default: true, enabled: true, fallback_locale_code: .None },
+            SpaceLocale { locale_code: "fr", label: "French", is_default: false, enabled: true, fallback_locale_code: .Some("en") },
+        ], "req-loc-1")?
+        let fr_tr = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "linked_article", slug: "ref-holder-fr", locale: .Some("fr"), title: "Titre Francais",
+            content: r#"{"title":"Titre Francais","sections":[]}"#,
+        })?
+        let _ = change_publication(mut db, reg, admin, fr_tr.id, .Publish, fr_tr.version, fr_tr.draft_revision_id)?
+
+        let fr_before = db.query(
+            "SELECT count(*) FROM public_search_docs WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(fr_tr.id.clone())],
+        )?[0][0]
+        assert fr_before == sanguine.storage.Value.Integer(1)
+
+        // Disable 'fr': search doc must be pruned immediately and stay absent after rebuild.
+        let dir2 = manage_locales(mut db, admin)?
+        let _ = replace_locales(mut db, admin, dir2.version, [
+            SpaceLocale { locale_code: "en", label: "English", is_default: true, enabled: true, fallback_locale_code: .None },
+            SpaceLocale { locale_code: "fr", label: "French", is_default: false, enabled: false, fallback_locale_code: .Some("en") },
+        ], "req-loc-2")?
+        let fr_disabled = db.query(
+            "SELECT count(*) FROM public_search_docs WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(fr_tr.id.clone())],
+        )?[0][0]
+        assert fr_disabled == sanguine.storage.Value.Integer(0)
+
+        let rebuilt = rebuild_search_index(mut db, reg, space)?
+        assert rebuilt.indexed == 3
+        let fr_rebuilt = db.query(
+            "SELECT count(*) FROM public_search_docs WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(fr_tr.id.clone())],
+        )?[0][0]
+        assert fr_rebuilt == sanguine.storage.Value.Integer(0)
+
+        // Re-enabling 'fr' restores its search doc immediately.
+        let dir3 = manage_locales(mut db, admin)?
+        let _ = replace_locales(mut db, admin, dir3.version, [
+            SpaceLocale { locale_code: "en", label: "English", is_default: true, enabled: true, fallback_locale_code: .None },
+            SpaceLocale { locale_code: "fr", label: "French", is_default: false, enabled: true, fallback_locale_code: .Some("en") },
+        ], "req-loc-3")?
+        let fr_reenabled = db.query(
+            "SELECT count(*) FROM public_search_docs WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(fr_tr.id.clone())],
+        )?[0][0]
+        assert fr_reenabled == sanguine.storage.Value.Integer(1)
+    }
+}

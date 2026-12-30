@@ -33,3 +33,81 @@ test "webhook leases fence abandoned attempts and allow one replay of a final cr
         settle_webhook(mut db, space, replay, 204, 90000)?
     }
 }
+
+test "webhook destination validation rejects private, IPv6, trailing-dot, empty-port and malformed URLs" {
+    provide { sanguine.storage.SQLite, std.sys.Clock.Test, WebhookHttp } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let space = seed(mut db)?
+
+        for bad_remote in [
+            "http://example.com/hook",
+            "https://localhost/hook",
+            "https://localhost./hook",
+            "https://127.0.0.1/hook",
+            "https://127.0.0.1./hook",
+            "https://127.1/hook",
+            "https://0177.0.0.1/hook",
+            "https://2130706433/hook",
+            "https://0.0.0.0/hook",
+            "https://10.0.0.1/hook",
+            "https://10.0.0.1./hook",
+            "https://100.64.0.1/hook",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254./latest/meta-data/",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://198.18.0.1/hook",
+            "https://224.0.0.1/hook",
+            "https://255.255.255.255/hook",
+            "https://[::1]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:8.8.8.8]/hook",
+            "https://[fc00::1]/hook",
+            "https://[fe80::1]/hook",
+            "https://[::]/hook",
+            "https://./hook",
+            "https://../hook",
+            "https://.example.com/hook",
+            "https://a..b.example.com/hook",
+            "https://user:pass@example.com/hook",
+            "https://example.com/hook?q=1",
+            "https://example.com/hook#frag",
+            "https://example.com/hook\\path",
+            "https://example.com/hook\r\nX-Injected: 1",
+        ] {
+            assert (try {
+                subscribe(mut db, space, Destination {
+                    id: "bad_remote", url: bad_remote.clone(), secret_env: "SANGUINE_WEBHOOK_TEST",
+                }, false)?
+                false
+            } catch { Error.Invalid => true, _ => ? })
+        }
+
+        // Loopback mode must require an explicit numeric port 1..65535 on 127.0.0.1.
+        for bad_local in [
+            "http://127.0.0.1:/hook",
+            "http://127.0.0.1:0/hook",
+            "http://127.0.0.1:65536/hook",
+            "http://127.0.0.1/hook",
+            "http://127.0.0.2:8080/hook",
+            "http://[::1]:8080/hook",
+            "https://127.0.0.1:8080/hook",
+        ] {
+            assert (try {
+                subscribe(mut db, space, Destination {
+                    id: "bad_local", url: bad_local.clone(), secret_env: "SANGUINE_WEBHOOK_TEST",
+                }, true)?
+                false
+            } catch { Error.Invalid => true, _ => ? })
+        }
+
+        // Valid remote HTTPS and explicit-port loopback URLs succeed.
+        subscribe(mut db, space, Destination {
+            id: "ok_remote", url: "https://hooks.example.com:8443/sanguine", secret_env: "SANGUINE_WEBHOOK_TEST",
+        }, false)?
+        subscribe(mut db, space, Destination {
+            id: "ok_local", url: "http://127.0.0.1:9001/hook", secret_env: "SANGUINE_WEBHOOK_TEST",
+        }, true)?
+    }
+}

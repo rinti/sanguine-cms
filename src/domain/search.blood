@@ -297,6 +297,7 @@ priv fn is_search_visible(mut tx: sanguine.storage.Connection, key: Key) -> bool
     let rows = tx.query("""
         WITH RECURSIVE chain(id, parent_id) AS (
             SELECT e.id, e.parent_id FROM entries e
+            JOIN space_locales l ON l.space_id = ?1 AND l.locale_code = e.locale AND l.enabled = 1
             WHERE e.space_id = ?1 AND e.id = ?2
               AND e.archived_at IS NULL AND e.restricted = 0
               AND e.published_id IS NOT NULL AND e.published_ms IS NOT NULL
@@ -310,6 +311,18 @@ priv fn is_search_visible(mut tx: sanguine.storage.Connection, key: Key) -> bool
         LIMIT 1
         """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
     !rows.is_empty()
+}
+
+priv fn redact_search_content(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    move entry: ResolvedEntry) -> str
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error, sanguine.schema.ValidationError } {
+    let space_id = entry.space_id.clone()
+    let entry_id = entry.entry_id.clone()
+    let roots: Vec<ResolvedEntry> = [move entry]
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(entry_id)
+    let _ = redact_level(mut tx, registry, space_id, mut roots, visited, false)?
+    roots[0].content.clone()
 }
 
 priv fn sync_search_entry(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry, entry: Entry)
@@ -335,21 +348,29 @@ priv fn sync_search_entry(mut tx: sanguine.storage.Connection, registry: sanguin
         delete_search_entry(mut tx, entry.key)?
         return
     }
-    let ok = try {
+    let body_text = try {
         schema.validate_persisted_json(rev.snapshot.content)?
-        true
+        let redacted = redact_search_content(mut tx, registry, ResolvedEntry {
+            space_id: entry.key.space_id.clone(),
+            entry_id: entry.key.id.clone(),
+            locale: entry.locale.clone(),
+            type_key: entry.type_key.clone(),
+            published_path: if schema.reusable { .None } else { entry.published_path.clone() },
+            published_at_ms: entry.published_ms,
+            revision_id: rev.id.clone(),
+            slug: rev.snapshot.slug.clone(),
+            title: rev.snapshot.title.clone(),
+            schema_version: rev.snapshot.schema_version,
+            reusable: schema.reusable,
+            content: schema.redact_non_public_json(rev.snapshot.content)?,
+        })?
+        schema.extract_public_plain_text(redacted)?
     } catch {
-        sanguine.schema.ValidationError { .. } => false,
-    }
-    if !ok {
-        delete_search_entry(mut tx, entry.key)?
-        return
-    }
-    let body_text = schema.extract_public_plain_text(rev.snapshot.content) catch {
         sanguine.schema.ValidationError { .. } => {
             delete_search_entry(mut tx, entry.key)?
             return
         },
+        _ => ?,
     }
     index_search_document(mut tx, SearchDoc {
         space_id: entry.key.space_id.clone(),
@@ -359,6 +380,41 @@ priv fn sync_search_entry(mut tx: sanguine.storage.Connection, registry: sanguin
         title_text: rev.snapshot.title.clone(),
         body_text,
     })?
+}
+
+priv fn subtree_ids(mut tx: sanguine.storage.Connection, key: Key) -> Vec<str>
+    needs { sanguine.storage.SQLite } fails { sanguine.storage.Error } {
+    let rows = tx.query("""
+        WITH RECURSIVE branch(id) AS (
+            SELECT ?2
+            UNION
+            SELECT e.id FROM entries e JOIN branch b ON e.space_id = ?1 AND e.parent_id = b.id
+        )
+        SELECT id FROM branch ORDER BY id ASC
+        """, [.Text(key.space_id.clone()), .Text(key.id.clone())])?
+    let ids: Vec<str> = []
+    for row in rows { ids.push(text(row[0])?) }
+    ids
+}
+
+/// Re-index published entries whose live revision references any target in `target_ids`,
+/// ensuring Parts dropped or restored by reference redaction stay consistent in search.
+priv fn sync_search_referrers(mut tx: sanguine.storage.Connection, registry: sanguine.schema.Registry,
+    space_id: str, target_ids: Vec<str>)
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if target_ids.is_empty() { return }
+    let rows = tx.query("""
+        SELECT DISTINCT e.id
+        FROM json_each(?2) j
+        JOIN entry_references r ON r.space_id = ?1 AND r.target_entry_id = j.value
+        JOIN entries e ON e.space_id = ?1 AND e.id = r.source_entry_id AND e.published_id = r.source_revision_id
+        ORDER BY e.id ASC
+        """, [.Text(space_id.clone()), .Text(std.json.encode(target_ids))])?
+    for row in rows {
+        let id = text(row[0])?
+        let item = read(mut tx, Key { space_id: space_id.clone(), id })?
+        sync_search_entry(mut tx, registry, item)?
+    }
 }
 
 /// Synchronize `entry` and any visible published descendants inside the caller's write transaction.
@@ -395,6 +451,7 @@ priv fn sync_search_subtree(mut tx: sanguine.storage.Connection, registry: sangu
         )
         SELECT e.id FROM visible v
         JOIN entries e ON e.space_id = ?1 AND e.id = v.id
+        JOIN space_locales l ON l.space_id = ?1 AND l.locale_code = e.locale AND l.enabled = 1
         WHERE e.published_id IS NOT NULL AND e.published_ms IS NOT NULL
         ORDER BY e.id ASC
         """, [.Text(entry.key.space_id.clone()), .Text(entry.key.id.clone())])?
@@ -461,9 +518,10 @@ pub fn rebuild_search_index(mut db: sanguine.storage.Connection, registry: sangu
                 JOIN visible v ON e.space_id = ?1 AND e.parent_id = v.id
                 WHERE e.archived_at IS NULL AND e.restricted = 0 AND e.published_id IS NOT NULL
             )
-            SELECT e.id, e.type_key, e.published_path, r.id, r.title, r.schema_version, r.content
+            SELECT e.id, e.locale, e.type_key, e.published_path, e.published_ms, r.id, r.slug, r.title, r.schema_version, r.content
             FROM visible v
             JOIN entries e ON e.space_id = ?1 AND e.id = v.id
+            JOIN space_locales l ON l.space_id = ?1 AND l.locale_code = e.locale AND l.enabled = 1
             JOIN revisions r ON r.space_id = ?1 AND r.entry_id = e.id AND r.id = e.published_id AND r.type_key = e.type_key
             WHERE e.published_id IS NOT NULL AND e.published_ms IS NOT NULL
             ORDER BY e.id ASC
@@ -472,12 +530,15 @@ pub fn rebuild_search_index(mut db: sanguine.storage.Connection, registry: sangu
         let skipped: u64 = 0
         for row in rows {
             let entry_id = text(row[0])?
-            let type_key = text(row[1])?
-            let published_path = optional(row[2])?
-            let revision_id = text(row[3])?
-            let title_text = text(row[4])?
-            let schema_version = integer(row[5])?
-            let raw_content = text(row[6])?
+            let locale = text(row[1])?
+            let type_key = text(row[2])?
+            let published_path = optional(row[3])?
+            let published_ms = opt_integer(row[4])?
+            let revision_id = text(row[5])?
+            let slug = text(row[6])?
+            let title_text = text(row[7])?
+            let schema_version = integer(row[8])?
+            let raw_content = text(row[9])?
             let .Some(schema) = registry.get(type_key, schema_version) else {
                 skipped += 1
                 continue
@@ -488,9 +549,24 @@ pub fn rebuild_search_index(mut db: sanguine.storage.Connection, registry: sangu
             }
             let body_opt: Option<str> = try {
                 schema.validate_persisted_json(raw_content)?
-                .Some(schema.extract_public_plain_text(raw_content)?)
+                let redacted = redact_search_content(mut tx, registry, ResolvedEntry {
+                    space_id: space_id.clone(),
+                    entry_id: entry_id.clone(),
+                    locale: locale.clone(),
+                    type_key: type_key.clone(),
+                    published_path: if schema.reusable { .None } else { published_path.clone() },
+                    published_at_ms: published_ms,
+                    revision_id: revision_id.clone(),
+                    slug: slug.clone(),
+                    title: title_text.clone(),
+                    schema_version,
+                    reusable: schema.reusable,
+                    content: schema.redact_non_public_json(raw_content)?,
+                })?
+                .Some(schema.extract_public_plain_text(redacted)?)
             } catch {
                 sanguine.schema.ValidationError { .. } => .None,
+                _ => ?,
             }
             let .Some(body_text) = body_opt else {
                 skipped += 1

@@ -148,7 +148,7 @@ test("blocked tab fallback, cancellation, revocation and expiry", async t => {
   })
   await button(page, preview).click()
   await page.getByText(/If the tab was blocked/).waitFor()
-  assert.deepEqual(await page.evaluate(() => window.handoff), ["post", "noopener", "_blank"])
+  assert.deepEqual(await page.evaluate(() => window.handoff), ["post", "noopener noreferrer", "_blank"])
   assert.equal(posted.length, 0)
   await button(page, cancel).click()
   await page.getByText(/Preview revoked/).waitFor()

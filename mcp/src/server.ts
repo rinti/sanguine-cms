@@ -479,6 +479,9 @@ export class McpServer {
     if (typeof uri !== "string" || uri.length === 0) {
       return this.#err(id, ERR_INVALID_PARAMS, "resources/read requires a non-empty string 'uri'");
     }
+    if (CONTROL_CHARS.test(uri)) {
+      return this.#err(id, ERR_INVALID_PARAMS, "Resource URI must not contain ASCII control characters");
+    }
 
     const validator = isPlainObject(params._meta) ? params._meta.if_none_match : undefined;
     if (validator !== undefined && typeof validator !== "string") {

@@ -179,7 +179,7 @@ pub fn cancel_schedule(mut db: sanguine.storage.Connection, actor: sanguine.iden
         if item.status != "pending" { return item.clone() }
         if tx.execute("""
             UPDATE outbox SET state='done',worker_id=NULL,lease_until_ms=NULL,failure=NULL
-            WHERE space_id=? AND event_id=? AND state IN ('ready','leased')
+            WHERE space_id=? AND event_id=? AND state IN ('ready','leased','paused')
             """, [.Text(actor.space_id.clone()), .Text(id.clone())])? != 1 { fail sanguine.storage.Error.Constraint }
         conclude_schedule(mut tx, actor.space_id, item, actor.principal_id, ScheduleOutcome { status: "cancelled" }, request_id)?
     }?

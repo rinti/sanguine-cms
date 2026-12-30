@@ -138,9 +138,11 @@ test "concurrent read-only and read-write connections across worker tasks" {
                         for j in 0..10 {
                             let ro = Connection.open(path, .ReadOnly)?
                             defer Connection.close(move ro)
+                            let _ = ro.query("PRAGMA busy_timeout = 2000", [])?
                             let _ = ro.snapshot { mut tx => tx.query("SELECT count(*) FROM log", [])? }?
                             let rw = Connection.open(path, .ReadWrite)?
                             defer Connection.close(move rw)
+                            let _ = rw.query("PRAGMA busy_timeout = 2000", [])?
                             let _: i64 = rw.transaction { mut tx =>
                                 let _ = tx.execute("INSERT INTO log VALUES (?)", [.Integer(i.to_i64() * 100 + j.to_i64())])?
                                 0

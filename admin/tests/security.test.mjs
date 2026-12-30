@@ -321,3 +321,108 @@ test("session expiry and 401 revocation scrub Space-scoped URL query parameters 
   assert.ok(!page.url().includes(folderA.id))
   assert.deepEqual(await page.evaluate(() => window.__activeBlobUrls()), [])
 })
+
+test("admin renders newer entry/discussion/usage/preview fields text-safely, blocks unsafe preview handoffs, and tears down preview state on 401", async t => {
+  const { page, origin, cli, spaceA, adminA, issue } = await setup(t)
+  const credA = issue(spaceA, adminA, 300)
+
+  // Seed XSS payloads in Entry title, rich-text body, discussion comment, and AssetUsage title.
+  const xssTitle = "<img src=x onerror=\"window.__xss='entry_title'\">"
+  const xssBody = "<svg onload=\"window.__xss='rich_text'\">"
+  const xssComment = "<img src=x onerror=\"window.__xss='discussion'\">"
+
+  const folder = (await apiJson(origin, credA.token, "folders", {
+    method: "POST",
+    body: { name: "UsageFolder", parent_id: null },
+  })).data
+  const up = await fetch(origin + "/v1/manage/assets?" + new URLSearchParams({ folder_id: folder.id, filename: "used.png", alt_text: "Safe alt" }), {
+    method: "POST",
+    headers: { Authorization: "Bearer " + credA.token, "Content-Type": "image/png" },
+    body: makePng(8, 8),
+  })
+  assert.equal(up.status, 201)
+  const asset = await up.json()
+
+  const created = await apiJson(origin, credA.token, "entries", {
+    method: "POST",
+    body: {
+      type_key: "rich_article",
+      slug: "xss-entry",
+      title: xssTitle,
+      content: {
+        title: xssTitle,
+        body: {
+          version: 1,
+          blocks: [
+            { type: "paragraph", children: [{ type: "text", text: xssBody }] },
+            { type: "image", asset_id: asset.id },
+          ],
+        },
+      },
+    },
+  })
+  assert.equal(created.status, 201)
+  const entry = created.data
+
+  const disc = await apiJson(origin, credA.token, `entries/${entry.id}/discussions`, {
+    method: "POST",
+    body: { revision_id: entry.draft_revision_id, body: xssComment },
+  })
+  assert.equal(disc.status, 201)
+
+  await page.goto(`/admin/entries/${entry.id}/edit`)
+  await signIn(page, credA.token)
+  await page.getByLabel("Entry title", { exact: true }).waitFor()
+  assert.equal(await page.getByLabel("Entry title", { exact: true }).inputValue(), xssTitle)
+
+  // Verify Preview component rejects every unsafe handoff_url (data:, userinfo, query, fragment, bidi, percent-encoded CRLF, same-origin).
+  const badUrls = [
+    "data:text/html,<script>alert(1)</script>",
+    "https://user:pass@preview.example.com/handoff",
+    "https://@preview.example.com/handoff",
+    "https://preview.example.com/handoff?secret=1",
+    "https://preview.example.com/handoff#frag",
+    "https://preview.example.com/handoff\u202e",
+    "https://preview.example.com/handoff%0d%0a",
+    origin + "/admin/fake-preview",
+  ]
+  for (const badUrl of badUrls) {
+    await page.unroute("**/preview-destinations")
+    await page.route("**/preview-destinations", route =>
+      route.fulfill({ json: [{ audience: "<img src=x onerror=\"window.__xss='aud'\">", handoff_url: badUrl }] }),
+    )
+    const previewBtn = button(page, "Preview")
+    if ((await previewBtn.getAttribute("aria-expanded")) !== "true") {
+      await previewBtn.click()
+    }
+    await button(page, "Preview saved draft").click()
+    await page.getByText(/destination is invalid/).waitFor()
+    await previewBtn.click()
+  }
+
+  // Visit Media inspector -> Where used tab to verify AssetUsage renders xssTitle safely as text.
+  await page.getByRole("navigation", { name: "Workspace" }).getByRole("link", { name: "Media" }).click()
+  await heading(page, "Media")
+  await page.getByRole("list", { name: "Media assets" }).getByRole("button").first().click()
+  const inspector = page.getByRole("region", { name: "Asset details" })
+  await inspector.getByText(xssTitle, { exact: true }).waitFor()
+
+  // Confirm zero XSS execution across Entry editor, Preview destinations, and AssetUsage.
+  const xssCheck = await page.evaluate(() => ({
+    executed: window.__xss ?? null,
+    injectedImgs: document.querySelectorAll("img[src='x']").length,
+    injectedSvgs: document.querySelectorAll("svg[onload]").length,
+  }))
+  assert.deepEqual(xssCheck, { executed: null, injectedImgs: 0, injectedSvgs: 0 })
+
+  // Follow the Usage link back to entry edit (preserving in-memory session and loading image blob URL),
+  // make an unsaved edit, then revoke credential and verify 401 scrubs URL & revokes all Blob URLs.
+  await inspector.getByRole("link", { name: xssTitle, exact: true }).click()
+  await page.getByLabel("Entry title", { exact: true }).waitFor()
+  await page.getByLabel("Entry title", { exact: true }).fill("Edited before 401")
+  cli("identity", "revoke", "--space", spaceA, "--credential", credA.credential_id)
+  await button(page, "Save draft").click()
+  await heading(page, "Sign in")
+  assert.ok(!page.url().includes(entry.id), "Entry ID must be scrubbed from browser URL on 401 revocation")
+  assert.deepEqual(await page.evaluate(() => window.__activeBlobUrls()), [])
+})

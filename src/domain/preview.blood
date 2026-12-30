@@ -150,14 +150,30 @@ pub fn purge_expired_preview_snapshots(
     fails { sanguine.storage.Error } {
     let now = sanguine.storage.now_ms()
     let deleted = match space_id {
-        .Some(sid) => db.execute(
-            "DELETE FROM preview_snapshots WHERE space_id = ?1 AND expires_at_ms <= ?2",
-            [.Text(sid.clone()), .Integer(now)],
-        )?,
-        .None => db.execute(
-            "DELETE FROM preview_snapshots WHERE expires_at_ms <= ?1",
-            [.Integer(now)],
-        )?,
+        .Some(sid) => {
+            let n = db.execute(
+                "DELETE FROM preview_snapshots WHERE space_id = ?1 AND expires_at_ms <= ?2",
+                [.Text(sid.clone()), .Integer(now)],
+            )?
+            // Revoke expired unconsumed grants so a later backward wall-clock jump cannot
+            // cause a purged candidate grant to fall back to its saved base_revision_id.
+            let _ = db.execute(
+                "UPDATE preview_grants SET revoked_at_ms = ?1 WHERE space_id = ?2 AND expires_at_ms <= ?1 AND revoked_at_ms IS NULL AND consumed_at_ms IS NULL",
+                [.Integer(now), .Text(sid.clone())],
+            )?
+            n
+        },
+        .None => {
+            let n = db.execute(
+                "DELETE FROM preview_snapshots WHERE expires_at_ms <= ?1",
+                [.Integer(now)],
+            )?
+            let _ = db.execute(
+                "UPDATE preview_grants SET revoked_at_ms = ?1 WHERE expires_at_ms <= ?1 AND revoked_at_ms IS NULL AND consumed_at_ms IS NULL",
+                [.Integer(now)],
+            )?
+            n
+        },
     }
     PreviewCleanupSummary { purged_snapshots: deleted.to_i64() }
 }
@@ -602,7 +618,7 @@ pub fn exchange_preview_grant(
         }
 
         let entry_rows = tx.query("""
-            SELECT e.id, e.locale, e.type_key, e.published_id, e.published_path, e.published_ms,
+            SELECT e.id, e.locale, e.type_key, e.published_id, e.published_path, e.published_ms, e.archived_at,
                    r.id, r.slug, r.title, r.schema_version, r.content
             FROM entries e
             JOIN revisions r ON r.space_id = e.space_id AND r.entry_id = e.id
@@ -615,15 +631,19 @@ pub fn exchange_preview_grant(
         let published_id = optional(erow[3])?
         let published_path = optional(erow[4])?
         let published_ms = opt_integer(erow[5])?
-        let rev_id = text(erow[6])?
+        let archived_at = opt_integer(erow[6])?
+        if candidate_snap.is_some() && archived_at.is_some() {
+            fail PreviewError.GrantDenied
+        }
+        let rev_id = text(erow[7])?
 
         let (slug, title, schema_version, raw_content, is_published_rev): (str, str, i64, str, bool) = match candidate_snap {
             .Some(snap) => (snap.slug, snap.title, snap.schema_version, snap.content, false),
             .None => (
-                text(erow[7])?,
                 text(erow[8])?,
-                integer(erow[9])?,
-                text(erow[10])?,
+                text(erow[9])?,
+                integer(erow[10])?,
+                text(erow[11])?,
                 published_id == .Some(rev_id.clone()),
             ),
         }

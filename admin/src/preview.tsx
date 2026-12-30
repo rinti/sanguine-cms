@@ -8,7 +8,9 @@ import type { FormSnapshot } from "./form-state"
 type Handoff = PreviewGrant & { destination: PreviewDestination, label: string }
 
 function validDestination({ handoff_url: url }: PreviewDestination) {
-  if (!/^https?:\/\/[^/]+/.test(url) || /[\\?#\s\x00-\x1f\x7f]/.test(url)) return false
+  if (!/^https?:\/\/[^/]+/.test(url) ||
+      /[\\?#\s\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(url) ||
+      /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(url)) return false
   try {
     const parsed = new URL(url)
     return !parsed.username && !parsed.password && parsed.port !== "0" &&
@@ -29,7 +31,7 @@ function postPreview(grant: Handoff, allowed: PreviewDestination[]) {
   form.method = "POST"
   form.action = destination.handoff_url
   form.target = "_blank"
-  form.rel = "noopener"
+  form.rel = "noopener noreferrer"
   const input = document.createElement("input")
   input.type = "hidden"
   input.name = "secret"

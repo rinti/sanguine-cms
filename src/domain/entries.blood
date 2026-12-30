@@ -669,6 +669,7 @@ pub fn set_restricted(mut db: sanguine.storage.Connection, key: Key, expected: i
         if entry.version != expected { fail Error.Conflict }
         let reg = builtin_registry_for_search()?
         let affected: Vec<PublicLocation> = []
+        let branch_ids = subtree_ids(mut tx, key)?
         if restricted && !entry.restricted { affected = public_impact(mut tx, reg, key, true)? }
         update_restricted(mut tx, entry, restricted)?
         let updated = read(mut tx, key)?
@@ -678,6 +679,7 @@ pub fn set_restricted(mut db: sanguine.storage.Connection, key: Key, expected: i
             sync_search_subtree(mut tx, reg, updated)?
             if entry.restricted { affected = public_impact(mut tx, reg, key, true)? }
         }
+        sync_search_referrers(mut tx, reg, key.space_id, branch_ids)?
         record_revision(mut tx, updated, AuditMeta {
             revision_id: updated.draft_id.clone(), action: "entry.visibility_changed",
             actor: actor.clone(), request_id: request_id.clone(), affected,

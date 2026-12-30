@@ -323,3 +323,169 @@ test "verification failures leave target directories completely untouched" {
         assert !std.sys.Fs.exists(target_root)?
     }
 }
+
+test "restore rejects -journal sidecars, trailing-slash symlink --from, orphan manifest blobs, scrubs snapshot bytes, and prevents final-attempt zombie jobs" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sanguine-rec-sec")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src_db = dir.join("src.sqlite3")?
+        let src_media = dir.join("src-media")?
+        let (space, user_id, _tok, _storage_key, root_id) = setup_populated_install(src_db, src_media)?
+
+        // Seed a distinctive candidate snapshot payload, AND final-attempt (attempts=3)
+        // leased rows in both outbox (+ paired pending schedule) and webhook_deliveries.
+        let secret_marker = "CANDIDATE_UNIQUE_SCRUB_MARKER_9876543210"
+        let sched_id = "evt-sched-1"
+        let zombie_sched_id = "sched-zombie-leased-3"
+        let zombie_hook_event = "evt-zombie-hook-3"
+        {
+            let db = sanguine.storage.Connection.open(src_db, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move db)
+            db.transaction { mut tx =>
+                let rev_rows = tx.query("SELECT id FROM revisions WHERE space_id=?1 AND entry_id=?2 LIMIT 1",
+                    [.Text(space.clone()), .Text(root_id.clone())])?
+                let rev_id = match rev_rows[0][0] { .Text(s) => s, _ => "" }
+
+                // Replace preview_snapshots payload with a recognizable plaintext marker.
+                let _ = tx.execute(
+                    "UPDATE preview_snapshots SET snapshot_json = ?1 WHERE space_id = ?2",
+                    [.Text("{\"title\":\"$secret_marker\",\"slug\":\"\",\"schema_version\":1,\"content\":{\"title\":\"$secret_marker\"}}"), .Text(space.clone())],
+                )?
+
+                // Insert an in-flight final-attempt (state='leased', attempts=3) outbox + entry_schedule row (expire).
+                tx.record(space, sanguine.storage.Event {
+                    actor_id: user_id.clone(), action: "schedule.create", target_kind: "entry", target_id: root_id.clone(),
+                }, zombie_sched_id)?
+                let _ = tx.execute("""
+                    INSERT INTO entry_schedules(space_id,id,entry_id,action,target_revision_id,publication_instance_id,run_at_ms,status,created_by,created_ms,updated_ms)
+                    VALUES (?1,?2,?3,'expire',?4,'pub-inst-z',1000,'pending',?5,1000,1000)
+                    """, [.Text(space.clone()), .Text(zombie_sched_id.clone()), .Text(root_id.clone()), .Text(rev_id.clone()), .Text(user_id.clone())])?
+                let _ = tx.execute("""
+                    UPDATE outbox SET state='leased', attempts=3, due_ms=1000, worker_id='w1', lease_until_ms=9999999999999
+                    WHERE space_id=?1 AND event_id=?2
+                    """, [.Text(space.clone()), .Text(zombie_sched_id.clone())])?
+
+                // Insert an in-flight final-attempt (state='leased', attempts=3) webhook_deliveries row.
+                tx.record(space, sanguine.storage.Event {
+                    actor_id: user_id.clone(), action: "entry.publish", target_kind: "entry", target_id: root_id.clone(),
+                }, zombie_hook_event)?
+                let _ = tx.execute("""
+                    INSERT INTO webhook_events(space_id,event_id,payload)
+                    VALUES (?1,?2,'{"action":"entry.published"}')
+                    """, [.Text(space.clone()), .Text(zombie_hook_event.clone())])?
+                let _ = tx.execute("""
+                    UPDATE webhook_deliveries SET state='leased', attempts=3, lease='lease-z3', next_attempt_at_ms=9999999999999
+                    WHERE space_id=?1 AND event_id=?2
+                    """, [.Text(space.clone()), .Text(zombie_hook_event.clone())])?
+            }?
+        }
+
+        // 1. Backup rejects symlinked media_dir.
+        let media_link = dir.join("media-symlink")?
+        std.sys.Fs.symlink(src_media, media_link)?
+        let bad_bkp = dir.join("bad-bkp")?
+        assert (try backup(BackupOptions {
+            db_path: src_db.clone(), media_dir: media_link.clone(), out_path: bad_bkp.clone(), sanguine_version: "0.1.0",
+        })) is .Err(_)
+
+        let out_dir = dir.join("good-bkp")?
+        let _ = backup(BackupOptions {
+            db_path: src_db.clone(), media_dir: src_media.clone(), out_path: out_dir.clone(), sanguine_version: "0.1.0",
+        })?
+
+        // 2. Trailing-slash symlink --from MUST be rejected by verify and restore.
+        let bkp_link = dir.join("bkp-link")?
+        std.sys.Fs.symlink(out_dir, bkp_link)?
+        assert (try verify("$bkp_link/")) is .Err(_)
+        assert (try restore("$bkp_link/", dir.join("r1.sqlite3")?, dir.join("m1")?)) is .Err(_)
+
+        // 3. -journal sidecar next to target --db MUST block restore.
+        let j_db = dir.join("has-journal.sqlite3")?
+        std.sys.Fs.write("$j_db-journal", std.bytes.of_str("stale rollback journal"))?
+        assert (try restore(out_dir, j_db, dir.join("m-journal")?)) is .Err(_)
+
+        // 4. Extra orphan media blob listed in both manifest.json and backup dir MUST be rejected.
+        let orphan_bkp = dir.join("orphan-bkp")?
+        let _ = backup(BackupOptions {
+            db_path: src_db.clone(), media_dir: src_media.clone(), out_path: orphan_bkp.clone(), sanguine_version: "0.1.0",
+        })?
+        let orphan_key = "00000000-0000-4000-8000-0000000000aa"
+        let orphan_bytes = std.bytes.of_str("unreferenced blob payload")
+        std.sys.Fs.write(std.path.join(std.path.join(std.path.join(orphan_bkp, "media"), "blobs"), orphan_key), orphan_bytes)?
+        let orphan_manifest_p = std.path.join(orphan_bkp, "manifest.json")
+        let parsed = parse_manifest_strict(std.sys.Fs.read_text(orphan_manifest_p)?)?
+        let extra_files = parsed.files.clone()
+        extra_files.push(ManifestFile {
+            path: "media/blobs/$orphan_key",
+            byte_size: orphan_bytes.len(),
+            sha256: sha256_bytes(orphan_bytes)?,
+        })
+        std.sys.Fs.write(orphan_manifest_p, std.bytes.of_str(std.json.encode(Manifest {
+            format_version: parsed.format_version,
+            sanguine_version: parsed.sanguine_version,
+            schema_version: parsed.schema_version,
+            created_at_ms: parsed.created_at_ms,
+            files: extra_files,
+        })))?
+        assert (try verify(orphan_bkp)) is .Err(_)
+        assert (try restore(orphan_bkp, dir.join("r-orphan.sqlite3")?, dir.join("m-orphan")?)) is .Err(_)
+
+        // 5. Restore succeeds, physically scrubs deleted preview_snapshots bytes, allows cancelling
+        //    paused schedules, and marks final-attempt (attempts=3) leased rows failed instead of zombies.
+        let r_db_path = dir.join("restored-sec.sqlite3")?
+        let r_media_dir = dir.join("restored-sec-media")?
+        let _ = restore(out_dir, r_db_path, r_media_dir)?
+
+        // Raw restored SQLite file must NOT contain the deleted candidate snapshot marker bytes.
+        let raw_db_bytes = std.sys.Fs.read(r_db_path)?
+        let marker_bytes = std.bytes.of_str(secret_marker)
+        let found_marker = false
+        if raw_db_bytes.len() >= marker_bytes.len() {
+            for i in 0..=(raw_db_bytes.len() - marker_bytes.len()) {
+                let matched = true
+                for j in 0..marker_bytes.len() {
+                    if raw_db_bytes[i + j] != marker_bytes[j] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    found_marker = true
+                    break
+                }
+            }
+        }
+        assert !found_marker
+
+        let rdb = sanguine.storage.Connection.open(r_db_path, .ReadWrite)?
+        defer sanguine.storage.Connection.close(move rdb)
+
+        // Cancelling the paused pending schedule before jobs resume MUST succeed!
+        let admin_actor = sanguine.identity.Identity {
+            credential_id: "c", space_id: space.clone(), principal_id: user_id.clone(),
+            kind: "user", name: "Admin", scope: "manage", expires_ms: 9999999999999,
+        }
+        let cancelled = sanguine.entries.cancel_schedule(mut rdb, admin_actor, root_id, sched_id, "req-cancel")?
+        assert cancelled.status == "cancelled"
+
+        // Final-attempt leased webhook & schedule must NOT become zombies after resume:
+        // they must be visible in failures and replayable.
+        let _ = sanguine.jobs.resume(mut rdb, .Some(space.clone()))?
+        let _ = sanguine.jobs.resume_webhooks(mut rdb, .Some(space.clone()))?
+        let hook_fails = sanguine.jobs.webhook_failures(mut rdb, space, 0)?
+        assert hook_fails.len() == 1 && hook_fails[0].event_id == zombie_hook_event && hook_fails[0].diagnostic == "lease_expired"
+        assert sanguine.jobs.replay_webhook(mut rdb, space, "hook-1", zombie_hook_event)?
+
+        let outbox_fails = sanguine.jobs.failures(mut rdb, space, 0)?
+        assert outbox_fails.len() >= 1
+        let z_sched_status = rdb.query(
+            "SELECT status, reason FROM entry_schedules WHERE space_id=?1 AND id=?2",
+            [.Text(space.clone()), .Text(zombie_sched_id)],
+        )?
+        assert z_sched_status[0][0] == sanguine.storage.Value.Text("failed")
+        assert z_sched_status[0][1] == sanguine.storage.Value.Text("lease_expired")
+    }
+}

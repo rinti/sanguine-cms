@@ -82,6 +82,13 @@ pub fn replace_locales(mut db: sanguine.storage.Connection, actor: sanguine.iden
         let locales = changes.clone()
         validate_locales(mut locales)?
         let space = actor.space_id.clone()
+        let prev_enabled: Map<str, bool> = Map.new()
+        for item in before.locales { prev_enabled.insert(item.locale_code.clone(), item.enabled) }
+        let toggled: Vec<str> = []
+        for item in locales {
+            let was = prev_enabled.lookup(item.locale_code) ?? false
+            if was != item.enabled { toggled.push(item.locale_code.clone()) }
+        }
         let _ = tx.execute("DELETE FROM space_locales WHERE space_id=?", [.Text(space.clone())])?
         for item in locales {
             let _ = tx.execute("""
@@ -99,6 +106,22 @@ pub fn replace_locales(mut db: sanguine.storage.Connection, actor: sanguine.iden
             LIMIT 1
             """, [.Text(space.clone())])?.is_empty() { fail Error.InvalidQuery }
         let _ = tx.execute("UPDATE spaces SET locale_version=locale_version+1 WHERE id=?", [.Text(space.clone())])?
+        if !toggled.is_empty() {
+            let reg = builtin_registry_for_search()?
+            let rows = tx.query("""
+                SELECT e.id FROM entries e
+                WHERE e.space_id = ?1 AND e.locale IN (SELECT value FROM json_each(?2))
+                ORDER BY e.id ASC
+                """, [.Text(space.clone()), .Text(std.json.encode(toggled))])?
+            let changed_ids: Vec<str> = []
+            for row in rows {
+                let id = text(row[0])?
+                let item = read(mut tx, Key { space_id: space.clone(), id: id.clone() })?
+                sync_search_entry(mut tx, reg, item)?
+                changed_ids.push(id)
+            }
+            sync_search_referrers(mut tx, reg, space, changed_ids)?
+        }
         tx.record(space, sanguine.storage.Event {
             actor_id: actor.principal_id.clone(), action: "locales.update", target_kind: "space",
             target_id: space.clone(), request_id: request_id.clone(),

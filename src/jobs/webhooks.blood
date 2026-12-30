@@ -79,7 +79,7 @@ priv fn send_webhook(item: Dispatch, local: bool) -> i64
     needs { WebhookHttp, std.sys.Env, sanguine.identity.Digest } {
     if !valid_secret_name(item.secret_env) { return -2 }
     let .Some(secret) = std.sys.Env.var(item.secret_env) else { return -2 }
-    if secret.len() < 32 { return -2 }
+    if secret.len() < 32 || secret.len() > 4096 { return -2 }
     let mac = Vec.filled<u8>(32, 0)
     let dst = mac.items.slice_mut(0, 32)
     if sanguine.identity.Digest.hmac_sha256(secret, item.payload, mut dst) != 1 { return -2 }

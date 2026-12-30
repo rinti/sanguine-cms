@@ -178,7 +178,7 @@ export function Workspace({ user, policy, media, entries, schemas, busy, refresh
             ? <Media key={sessionKey} user={user} entries={entries} policy={policy} />
             : <ManageCredentialRequired title="Media" detail="Sign out and use a personal manage credential to browse or upload media." />} />
           <Route path="access" element={user.scope === "manage"
-            ? <Access user={user} policy={policy} />
+            ? <Access key={sessionKey} user={user} policy={policy} />
             : <ManageCredentialRequired title="Access" detail="Sign out and use a personal manage credential to check permissions." />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes></MediaContext>

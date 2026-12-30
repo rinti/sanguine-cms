@@ -102,6 +102,7 @@ priv fn publish_head(mut tx: sanguine.storage.Connection, registry: sanguine.sch
     }
     let published = read(mut tx, entry.key)?
     sync_search_subtree(mut tx, registry, published)?
+    sync_search_referrers(mut tx, registry, entry.key.space_id, [entry.key.id.clone()])?
     let affected = public_impact(mut tx, registry, entry.key, entry.parent_id.is_some() && entry.published_id.is_none())?
     if !affected.is_empty() && previous is .Some(old) { affected.push(old) }
     record_revision(mut tx, entry, AuditMeta {
@@ -161,6 +162,7 @@ priv fn withdraw_live(mut tx: sanguine.storage.Connection, registry: sanguine.sc
     } else {
         delete_search_entry(mut tx, entry.key)?
     }
+    sync_search_referrers(mut tx, registry, entry.key.space_id, [entry.key.id.clone()])?
     record_revision(mut tx, entry, AuditMeta {
         revision_id: revision_id.clone(),
         action: "entry.withdraw", affected,

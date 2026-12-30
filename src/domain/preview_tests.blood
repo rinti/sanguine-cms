@@ -776,3 +776,74 @@ test "unsaved candidate previews enforce edit+preview rights, stale base, full v
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "purged candidate grant never falls back to saved revision and archiving denies candidate exchange" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, _, admin, _, _) = setup_manage_space(mut db)?
+        let web_svc = sanguine.identity.provision(mut db, space, "service", "preview-web")?
+        let web_actor = preview_test_service_identity(space, web_svc, "preview-web")
+        let audiences: Vec<sanguine.config.PreviewAudience> = [
+            sanguine.config.PreviewAudience {
+                audience: "web",
+                space_id: space.clone(),
+                principal_id: web_svc.clone(),
+                handoff_url: "https://preview.example.com/handoff",
+                origin: "https://preview.example.com",
+            },
+        ]
+
+        let article = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "article", slug: "clock-edge", title: "Saved Base Title",
+            content: r#"{"title":"Saved Base Title","reading_minutes":3,"featured":false,"category":"guide","author":{"name":"Admin"}}"#,
+        })?
+
+        // 1. Issue a candidate grant, let it expire, purge snapshots, then simulate a backward wall-clock jump.
+        let g1 = issue_candidate_preview_grant(mut db, reg, audiences, admin, article.id,
+            IssueCandidatePreviewInput {
+                candidate: CandidatePreviewInput {
+                    base_revision_id: article.draft_revision_id.clone(),
+                    expected_version: article.version,
+                    title: "Unsaved Candidate",
+                    content: r#"{"title":"Unsaved Candidate","reading_minutes":4,"featured":false,"category":"guide","author":{"name":"Admin"}}"#,
+                },
+                audience: "web",
+                ttl_seconds: 10,
+            })?
+        std.sys.Clock.TestControl.advance(std.time.millis(10000))
+        let cleaned = purge_expired_preview_snapshots(mut db, .Some(space.clone()))?
+        assert cleaned.purged_snapshots == 1
+        // Simulate NTP backward wall-clock step by moving expires_at_ms ahead of current clock:
+        // grant MUST remain denied rather than silently serving Saved Base Title!
+        let _ = db.execute(
+            "UPDATE preview_grants SET expires_at_ms = ?1 WHERE space_id = ?2 AND id = ?3",
+            [.Integer(sanguine.storage.now_ms() + 60000), .Text(space.clone()), .Text(g1.grant_id.clone())],
+        )?
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: g1.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // 2. Archiving an Entry after issuing a candidate grant denies exchange.
+        let g2 = issue_candidate_preview_grant(mut db, reg, audiences, admin, article.id,
+            IssueCandidatePreviewInput {
+                candidate: CandidatePreviewInput {
+                    base_revision_id: article.draft_revision_id.clone(),
+                    expected_version: article.version,
+                    title: "Before Archive",
+                    content: r#"{"title":"Before Archive","reading_minutes":4,"featured":false,"category":"guide","author":{"name":"Admin"}}"#,
+                },
+                audience: "web",
+                ttl_seconds: 60,
+            })?
+        let _ = archive_entry_managed(mut db, reg, admin, article.id, article.version)?
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: g2.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+    }
+}
