@@ -397,3 +397,137 @@ test "preview exchange route enforces preview service scope, query rejection, an
         }
     }
 }
+
+test "unsaved candidate preview HTTP routes enforce mutually exclusive selectors, 400/403/409/413, exchange, and snapshot erasure" {
+    provide { std.sys.Host, sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("unsaved_preview_api.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+        let reg = default_registry()?
+
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.advance(std.time.millis(5000))
+            let space = ""
+            let entry_id = ""
+            let rev_id = ""
+            let version: i64 = 1
+            let web_svc = ""
+            let editor_tok = ""
+            let web_tok = ""
+            {
+                let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+                defer sanguine.storage.Connection.close(move db)
+                let root = sanguine.entries.create_space_typed(
+                    mut db, reg, "en", "index",
+                    sanguine.entries.Draft { slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}" },
+                )?
+                space = root.key.space_id.clone()
+                let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+                sanguine.policy.first_admin(mut db, space, admin_id)?
+                let editor_id = sanguine.identity.provision(mut db, space, "user", "Editor")?
+                web_svc = sanguine.identity.provision(mut db, space, "service", "preview-web")?
+                editor_tok = sanguine.identity.issue(mut db, space, editor_id, "manage", 600)?.token
+                web_tok = sanguine.identity.issue(mut db, space, web_svc, "preview", 600)?.token
+                let admin = sanguine.identity.Identity {
+                    space_id: space.clone(), principal_id: admin_id.clone(), kind: "user",
+                    name: "Admin", credential_id: "c1", scope: "manage", expires_ms: 9999999999999,
+                }
+                let pv = sanguine.policy.policy_version(mut db, space)?
+                let _ = sanguine.policy.update(mut db, admin, sanguine.policy.Scope { kind: "space", id: space.clone() }, pv,
+                    .Permission(sanguine.policy.Grant { subject: "principal", id: editor_id.clone(), action: "view_draft" }, true))?
+                let _ = sanguine.policy.update(mut db, admin, sanguine.policy.Scope { kind: "space", id: space.clone() }, pv + 1,
+                    .Permission(sanguine.policy.Grant { subject: "principal", id: editor_id.clone(), action: "edit_any" }, true))?
+                let _ = sanguine.policy.update(mut db, admin, sanguine.policy.Scope { kind: "space", id: space.clone() }, pv + 2,
+                    .Permission(sanguine.policy.Grant { subject: "principal", id: editor_id.clone(), action: "preview" }, true))?
+                let created = sanguine.entries.create_entry_managed(mut db, reg, admin, sanguine.entries.CreateEntryInput {
+                    type_key: "article", slug: "unsaved-http", title: "Saved HTTP",
+                    content: r#"{"title":"Saved HTTP","reading_minutes":3,"featured":false,"category":"guide","editorial_status":"embargoed","author":{"name":"Admin","verified":true,"internal_email":"a@b.local"}}"#,
+                })?
+                entry_id = created.id.clone()
+                rev_id = created.draft_revision_id.clone()
+                version = created.version
+            }
+
+            let audiences: Vec<sanguine.config.PreviewAudience> = [
+                sanguine.config.PreviewAudience {
+                    audience: "web",
+                    space_id: space.clone(),
+                    principal_id: web_svc.clone(),
+                    handoff_url: "https://preview.example.com/handoff",
+                    origin: "https://preview.example.com",
+                },
+            ]
+            let variants = sanguine.media.VariantFlight.new()
+            defer sanguine.media.VariantFlight.release(move variants)
+            let editor_hdr = "Authorization: Bearer $editor_tok\r\nContent-Type: application/json\r\n"
+            let web_hdr = "Authorization: Bearer $web_tok\r\nContent-Type: application/json\r\n"
+            let issue_path = "/v1/manage/entries/$entry_id/previews"
+
+            provide { Api(db_path, "media", 1048576, "req-cand", failure_budget(), variants, reg, [7, 8, 9], audiences) } {
+                // Missing both revision_id and candidate -> 400.
+                let neither = http.call(.Post, issue_path, editor_hdr, r#"{"audience":"web"}"#)
+                assert neither.status == 400
+                assert neither.header("Cache-Control") == .Some("private, no-store")
+
+                // Both revision_id and candidate -> 400.
+                let both = http.call(.Post, issue_path, editor_hdr,
+                    "{\"revision_id\":\"$rev_id\",\"candidate\":{\"base_revision_id\":\"$rev_id\",\"expected_version\":$version,\"title\":\"Both\",\"content\":{\"title\":\"Both\",\"reading_minutes\":2,\"featured\":false,\"category\":\"guide\",\"author\":{\"name\":\"E\"}}},\"audience\":\"web\"}")
+                assert both.status == 400
+                assert both.header("Cache-Control") == .Some("private, no-store")
+
+                // Invalid candidate schema field -> 400 with /candidate/content/... pointer.
+                let bad_schema = http.call(.Post, issue_path, editor_hdr,
+                    "{\"candidate\":{\"base_revision_id\":\"$rev_id\",\"expected_version\":$version,\"title\":\"Bad\",\"content\":{\"title\":\"Bad\",\"reading_minutes\":999,\"featured\":false,\"category\":\"guide\",\"author\":{\"name\":\"E\"}}},\"audience\":\"web\"}")
+                assert bad_schema.status == 400
+                assert bad_schema.header("Cache-Control") == .Some("private, no-store")
+                let .Text(bad_schema_body) = bad_schema.body else { assert false; return }
+                assert bad_schema_body.contains("/candidate/content/reading_minutes")
+
+                // Protected-field write denial -> 403 field_forbidden with /candidate/content/... pointer.
+                let bad_perm = http.call(.Post, issue_path, editor_hdr,
+                    "{\"candidate\":{\"base_revision_id\":\"$rev_id\",\"expected_version\":$version,\"title\":\"Perm\",\"content\":{\"title\":\"Perm\",\"reading_minutes\":2,\"featured\":false,\"category\":\"guide\",\"author\":{\"name\":\"E\",\"verified\":false}}},\"audience\":\"web\"}")
+                assert bad_perm.status == 403
+                assert bad_perm.header("Cache-Control") == .Some("private, no-store")
+                let .Text(bad_perm_body) = bad_perm.body else { assert false; return }
+                assert bad_perm_body.contains("\"code\":\"field_forbidden\"")
+                assert bad_perm_body.contains("/candidate/content/author/verified")
+
+                // Stale base -> 409 version_conflict.
+                let stale = http.call(.Post, issue_path, editor_hdr,
+                    "{\"candidate\":{\"base_revision_id\":\"$rev_id\",\"expected_version\":99,\"title\":\"Stale\",\"content\":{\"title\":\"Stale\",\"reading_minutes\":2,\"featured\":false,\"category\":\"guide\",\"author\":{\"name\":\"E\"}}},\"audience\":\"web\"}")
+                assert stale.status == 409
+                assert stale.header("Cache-Control") == .Some("private, no-store")
+
+                // Oversized candidate (> 256 KiB) -> 413 candidate_too_large.
+                let big = std.bytes.Bytes.with_capacity(270000)
+                for _ in 0..265000 { big.push_byte(97) }
+                let big_text = big.to_str()?
+                let oversized = http.call(.Post, issue_path, editor_hdr,
+                    "{\"candidate\":{\"base_revision_id\":\"$rev_id\",\"expected_version\":$version,\"title\":\"Big\",\"content\":{\"title\":\"$big_text\",\"reading_minutes\":2,\"featured\":false,\"category\":\"guide\",\"author\":{\"name\":\"E\"}}},\"audience\":\"web\"}")
+                assert oversized.status == 413
+                assert oversized.header("Cache-Control") == .Some("private, no-store")
+                let .Text(over_body) = oversized.body else { assert false; return }
+                assert over_body.contains("\"code\":\"candidate_too_large\"")
+
+                // Valid candidate issuance -> 201 and exchange -> 200 with unsaved title & preserved verified=true.
+                let ok_issue = http.call(.Post, issue_path, editor_hdr,
+                    "{\"candidate\":{\"base_revision_id\":\"$rev_id\",\"expected_version\":$version,\"title\":\"Unsaved HTTP Preview\",\"content\":{\"title\":\"Unsaved HTTP Preview\",\"reading_minutes\":9,\"featured\":true,\"category\":\"release\",\"author\":{\"name\":\"Editor\"}}},\"audience\":\"web\",\"ttl_seconds\":60}")
+                assert ok_issue.status == 201
+                assert ok_issue.header("Cache-Control") == .Some("private, no-store")
+                let .Text(issue_body) = ok_issue.body else { assert false; return }
+                let issued = std.json.decode<sanguine.entries.IssuedPreviewGrant>(issue_body)?
+
+                let ex = http.call(.Post, "/v1/preview/exchange", web_hdr, "{\"secret\":\"${issued.secret}\"}")
+                assert ex.status == 200
+                assert ex.header("Cache-Control") == .Some("private, no-store")
+                let .Text(ex_body) = ex.body else { assert false; return }
+                assert ex_body.contains("\"title\":\"Unsaved HTTP Preview\"")
+                assert ex_body.contains("\"reading_minutes\":9")
+                assert ex_body.contains("\"verified\":true")
+                assert !ex_body.contains("editorial_status")
+                assert !ex_body.contains("internal_email")
+            }
+        }
+    }
+}

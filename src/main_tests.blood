@@ -394,3 +394,127 @@ test "preview audience registry parses valid Space-scoped audiences and rejects 
         ])?
     }
 }
+
+test "jobs clean-previews CLI purges expired snapshots deterministically using the injected clock" {
+    provide { std.sys.Host, storage.SQLite, identity.Digest, media.NativeImage, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("clean-previews.sqlite3")?
+        let _ = storage.migrate(path)?
+        provide { std.sys.Clock.Test } {
+            let space_a = ""
+            let space_b = ""
+            {
+                let db = storage.Connection.open(path, .ReadWrite)?
+                defer storage.Connection.close(move db)
+                let reg = schema.builtin_registry()?
+                let root_a = entries.create_space_typed(mut db, reg, "en", "index",
+                    entries.Draft { slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}" })?
+                let root_b = entries.create_space_typed(mut db, reg, "en", "index",
+                    entries.Draft { slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}" })?
+                space_a = root_a.key.space_id.clone()
+                space_b = root_b.key.space_id.clone()
+            let admin_a = identity.provision(mut db, space_a, "user", "AdminA")?
+            let admin_b = identity.provision(mut db, space_b, "user", "AdminB")?
+            policy.first_admin(mut db, space_a, admin_a)?
+            policy.first_admin(mut db, space_b, admin_b)?
+            let svc_a = identity.provision(mut db, space_a, "service", "preview-a")?
+            let svc_b = identity.provision(mut db, space_b, "service", "preview-b")?
+
+            let act_a = identity.Identity {
+                space_id: space_a.clone(), principal_id: admin_a.clone(), kind: "user",
+                name: "AdminA", credential_id: "ca", scope: "manage", expires_ms: 999999999,
+            }
+            let act_b = identity.Identity {
+                space_id: space_b.clone(), principal_id: admin_b.clone(), kind: "user",
+                name: "AdminB", credential_id: "cb", scope: "manage", expires_ms: 999999999,
+            }
+            let entry_a = entries.create_entry_managed(mut db, reg, act_a, entries.CreateEntryInput {
+                type_key: "article", slug: "a", title: "A",
+                content: r#"{"title":"A","reading_minutes":2,"featured":false,"category":"news","author":{"name":"A"}}"#,
+            })?
+            let entry_b = entries.create_entry_managed(mut db, reg, act_b, entries.CreateEntryInput {
+                type_key: "article", slug: "b", title: "B",
+                content: r#"{"title":"B","reading_minutes":2,"featured":false,"category":"news","author":{"name":"B"}}"#,
+            })?
+            let audiences: Vec<config.PreviewAudience> = [
+                config.PreviewAudience { audience: "web", space_id: space_a.clone(), principal_id: svc_a, handoff_url: "https://a.example.com/p", origin: "https://a.example.com" },
+                config.PreviewAudience { audience: "web", space_id: space_b.clone(), principal_id: svc_b, handoff_url: "https://b.example.com/p", origin: "https://b.example.com" },
+            ]
+            std.sys.Clock.TestControl.advance(std.time.millis(5000))
+            let _ = entries.issue_candidate_preview_grant(mut db, reg, audiences, act_a, entry_a.id,
+                entries.IssueCandidatePreviewInput {
+                    candidate: entries.CandidatePreviewInput {
+                        base_revision_id: entry_a.draft_revision_id.clone(),
+                        expected_version: entry_a.version,
+                        title: "Short A",
+                        content: r#"{"title":"Short A","reading_minutes":3,"featured":false,"category":"news","author":{"name":"A"}}"#,
+                    },
+                    audience: "web", ttl_seconds: 10,
+                })?
+            let _ = entries.issue_candidate_preview_grant(mut db, reg, audiences, act_a, entry_a.id,
+                entries.IssueCandidatePreviewInput {
+                    candidate: entries.CandidatePreviewInput {
+                        base_revision_id: entry_a.draft_revision_id.clone(),
+                        expected_version: entry_a.version,
+                        title: "Long A",
+                        content: r#"{"title":"Long A","reading_minutes":3,"featured":false,"category":"news","author":{"name":"A"}}"#,
+                    },
+                    audience: "web", ttl_seconds: 120,
+                })?
+            let _ = entries.issue_candidate_preview_grant(mut db, reg, audiences, act_b, entry_b.id,
+                entries.IssueCandidatePreviewInput {
+                    candidate: entries.CandidatePreviewInput {
+                        base_revision_id: entry_b.draft_revision_id.clone(),
+                        expected_version: entry_b.version,
+                        title: "Short B",
+                        content: r#"{"title":"Short B","reading_minutes":3,"featured":false,"category":"news","author":{"name":"B"}}"#,
+                    },
+                    audience: "web", ttl_seconds: 10,
+                })?
+            }
+
+            // Advance clock past 10s TTL (still below 120s TTL).
+            std.sys.Clock.TestControl.advance(std.time.millis(10000))
+
+            // Invalid --space fails with exit 2.
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                for arg in ["jobs", "clean-previews", "--space", "nonexistent-space"] {
+                    std.sys.Env.Test.push_arg(arg)
+                }
+                assert run()? == 2
+            }
+
+            // Space-scoped cleanup purges only Space A's expired snapshot (1), leaving Space A's live and Space B's expired intact.
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                for arg in ["jobs", "clean-previews", "--space", space_a.clone()] {
+                    std.sys.Env.Test.push_arg(arg)
+                }
+                assert run()? == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.trim() == r#"{"purged_snapshots":1}"#
+            }
+
+            // Global cleanup purges Space B's expired snapshot (1), leaving Space A's unexpired snapshot intact.
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                for arg in ["jobs", "clean-previews"] {
+                    std.sys.Env.Test.push_arg(arg)
+                }
+                assert run()? == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.trim() == r#"{"purged_snapshots":1}"#
+            }
+
+            // Second immediate run is idempotent (0).
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("SANGUINE_DB_PATH", path)
+                for arg in ["jobs", "clean-previews"] {
+                    std.sys.Env.Test.push_arg(arg)
+                }
+                assert run()? == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.trim() == r#"{"purged_snapshots":0}"#
+            }
+        }
+    }
+}

@@ -506,3 +506,273 @@ test "preview exchange enforces single-use, expiry, audience, issuer policy, fie
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "unsaved candidate previews enforce edit+preview rights, stale base, full validation, 20b field policy, byte cap, simultaneous snapshots, erasure, and deterministic expiry cleanup" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let (other_space, _, _, _, _) = setup_manage_space(mut db)?
+
+        let web_svc = sanguine.identity.provision(mut db, space, "service", "preview-web")?
+        let preview_only_id = sanguine.identity.provision(mut db, space, "user", "PreviewOnly")?
+        let edit_only_id = sanguine.identity.provision(mut db, space, "user", "EditOnly")?
+        let own_editor_id = sanguine.identity.provision(mut db, space, "user", "OwnEditor")?
+        let any_editor_id = sanguine.identity.provision(mut db, space, "user", "AnyEditor")?
+
+        let pv = sanguine.policy.policy_version(mut db, space)?
+        preview_test_grant_action(mut db, admin, "space", space, preview_only_id, "view_draft", pv)?
+        preview_test_grant_action(mut db, admin, "space", space, preview_only_id, "preview", pv + 1)?
+        preview_test_grant_action(mut db, admin, "space", space, edit_only_id, "view_draft", pv + 2)?
+        preview_test_grant_action(mut db, admin, "space", space, edit_only_id, "edit_any", pv + 3)?
+        preview_test_grant_action(mut db, admin, "space", space, own_editor_id, "view_draft", pv + 4)?
+        preview_test_grant_action(mut db, admin, "space", space, own_editor_id, "create", pv + 5)?
+        preview_test_grant_action(mut db, admin, "space", space, own_editor_id, "edit_own", pv + 6)?
+        preview_test_grant_action(mut db, admin, "space", space, own_editor_id, "preview", pv + 7)?
+        preview_test_grant_action(mut db, admin, "space", space, any_editor_id, "view_draft", pv + 8)?
+        preview_test_grant_action(mut db, admin, "space", space, any_editor_id, "edit_any", pv + 9)?
+        preview_test_grant_action(mut db, admin, "space", space, any_editor_id, "preview", pv + 10)?
+
+        let preview_only = preview_test_identity(space, preview_only_id, "PreviewOnly")
+        let edit_only = preview_test_identity(space, edit_only_id, "EditOnly")
+        let own_editor = preview_test_identity(space, own_editor_id, "OwnEditor")
+        let any_editor = preview_test_identity(space, any_editor_id, "AnyEditor")
+        let web_actor = preview_test_service_identity(space, web_svc, "preview-web")
+
+        let audiences: Vec<sanguine.config.PreviewAudience> = [
+            sanguine.config.PreviewAudience {
+                audience: "web",
+                space_id: space.clone(),
+                principal_id: web_svc.clone(),
+                handoff_url: "https://preview.example.com/handoff",
+                origin: "https://preview.example.com",
+            },
+        ]
+
+        // Admin creates an article with protected public (`author.verified`) and private fields.
+        let article = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "article", slug: "candidate-story", title: "Saved Title",
+            content: r#"{"title":"Saved Title","reading_minutes":4,"featured":false,"category":"guide","editorial_status":"embargoed","internal_notes":"secret note","author":{"name":"Admin","verified":true,"internal_email":"admin@private.local"}}"#,
+        })?
+        // Publish it so we can also confirm candidate exchange returns published_at_ms: null and delivery stays unchanged.
+        let published = change_publication(mut db, reg, admin, article.id, .Publish, article.version, article.draft_revision_id)?
+        let base_rev_id = published.draft_revision_id.clone()
+        let base_ver = published.version
+
+        // OwnEditor also creates their own entry to verify edit_own.
+        let own_entry = create_entry_managed(mut db, reg, own_editor, CreateEntryInput {
+            type_key: "article", slug: "own-story", title: "Own Saved",
+            content: r#"{"title":"Own Saved","reading_minutes":2,"featured":false,"category":"news","author":{"name":"OwnEditor"}}"#,
+        })?
+
+        std.sys.Clock.TestControl.advance(std.time.millis(20000))
+        let valid_cand = CandidatePreviewInput {
+            base_revision_id: base_rev_id.clone(),
+            expected_version: base_ver,
+            title: "Unsaved Title A",
+            content: r#"{"title":"Unsaved Title A","reading_minutes":7,"featured":true,"category":"release","author":{"name":"Edited Byline"}}"#,
+        }
+
+        // Requires BOTH edit_own/edit_any AND preview.
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, preview_only, article.id,
+                IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 60 })?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, edit_only, article.id,
+                IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 60 })?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+        // OwnEditor does not own admin's article -> Forbidden.
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, own_editor, article.id,
+                IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 60 })?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+        // OwnEditor CAN issue candidate preview on their own Entry.
+        let own_grant = issue_candidate_preview_grant(mut db, reg, audiences, own_editor, own_entry.id,
+            IssueCandidatePreviewInput {
+                candidate: CandidatePreviewInput {
+                    base_revision_id: own_entry.draft_revision_id.clone(),
+                    expected_version: own_entry.version,
+                    title: "Own Unsaved",
+                    content: r#"{"title":"Own Unsaved","reading_minutes":3,"featured":true,"category":"news","author":{"name":"OwnEditor"}}"#,
+                },
+                audience: "web",
+                ttl_seconds: 60,
+            })?
+        let own_exchanged = exchange_preview_grant(mut db, reg, audiences, web_actor,
+            ExchangePreviewInput { secret: own_grant.secret.clone() })?
+        assert own_exchanged.contains("\"title\":\"Own Unsaved\"")
+
+        // Stale base (wrong expected_version or wrong base_revision_id) fails with Error.Conflict.
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+                IssueCandidatePreviewInput {
+                    candidate: CandidatePreviewInput {
+                        base_revision_id: base_rev_id.clone(),
+                        expected_version: base_ver + 1,
+                        title: "Stale Ver",
+                        content: valid_cand.content.clone(),
+                    },
+                    audience: "web", ttl_seconds: 60,
+                })?
+            false
+        } catch { Error.Conflict => true, _ => ? })
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+                IssueCandidatePreviewInput {
+                    candidate: CandidatePreviewInput {
+                        base_revision_id: own_entry.draft_revision_id.clone(),
+                        expected_version: base_ver,
+                        title: "Stale Rev",
+                        content: valid_cand.content.clone(),
+                    },
+                    audience: "web", ttl_seconds: 60,
+                })?
+            false
+        } catch { Error.Conflict => true, _ => ? })
+
+        // Protected-field write denial (20b).
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+                IssueCandidatePreviewInput {
+                    candidate: CandidatePreviewInput {
+                        base_revision_id: base_rev_id.clone(),
+                        expected_version: base_ver,
+                        title: "Bad Field",
+                        content: r#"{"title":"Bad Field","reading_minutes":5,"featured":false,"category":"guide","author":{"name":"E","verified":false}}"#,
+                    },
+                    audience: "web", ttl_seconds: 60,
+                })?
+            false
+        } catch { sanguine.schema.FieldPermissionError { path, .. } => path == "/author/verified", _ => ? })
+
+        // Invalid schema field fails with ValidationError.
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+                IssueCandidatePreviewInput {
+                    candidate: CandidatePreviewInput {
+                        base_revision_id: base_rev_id.clone(),
+                        expected_version: base_ver,
+                        title: "Bad Schema",
+                        content: r#"{"title":"Bad Schema","reading_minutes":9999,"featured":false,"category":"guide","author":{"name":"E"}}"#,
+                    },
+                    audience: "web", ttl_seconds: 60,
+                })?
+            false
+        } catch { sanguine.schema.ValidationError { path, .. } => path == "/reading_minutes", _ => ? })
+
+        // Oversized candidate fails with CandidateTooLarge.
+        assert (try {
+            let _ = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+                IssueCandidatePreviewInput {
+                    candidate: CandidatePreviewInput {
+                        base_revision_id: base_rev_id.clone(),
+                        expected_version: base_ver,
+                        title: "Too Big",
+                        content: valid_cand.content.clone(),
+                        raw_bytes: MAX_PREVIEW_CANDIDATE_BYTES + 1,
+                    },
+                    audience: "web", ttl_seconds: 60,
+                })?
+            false
+        } catch { PreviewError.CandidateTooLarge => true, _ => ? })
+
+        // Issue two simultaneous independent candidate grants on the same Entry.
+        let rev_count_before = db.query("SELECT COUNT(*) FROM revisions WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(article.id.clone())])?[0][0]
+        let grant_a = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+            IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 60 },
+            "req-cand-a")?
+        let grant_b = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+            IssueCandidatePreviewInput {
+                candidate: CandidatePreviewInput {
+                    base_revision_id: base_rev_id.clone(),
+                    expected_version: base_ver,
+                    title: "Unsaved Title B",
+                    content: r#"{"title":"Unsaved Title B","reading_minutes":12,"featured":false,"category":"news","author":{"name":"Second Byline"}}"#,
+                },
+                audience: "web", ttl_seconds: 60,
+            }, "req-cand-b")?
+        assert grant_a.grant_id != grant_b.grant_id
+
+        // Two snapshots exist independently; zero revisions added; audit contains no candidate text.
+        assert db.query("SELECT COUNT(*) FROM preview_snapshots WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(article.id.clone())])?[0][0] == .Integer(2)
+        assert db.query("SELECT COUNT(*) FROM revisions WHERE space_id=?1 AND entry_id=?2",
+            [.Text(space.clone()), .Text(article.id.clone())])?[0][0] == rev_count_before
+
+        // Exchange grant A: returns exact unsaved JSON, preserves protected public `author.verified: true`,
+        // strips private fields, sets published_at_ms: null, and immediately deletes grant A's snapshot only.
+        let json_a = exchange_preview_grant(mut db, reg, audiences, web_actor,
+            ExchangePreviewInput { secret: grant_a.secret.clone() })?
+        assert json_a.contains("\"title\":\"Unsaved Title A\"")
+        assert json_a.contains("\"reading_minutes\":7")
+        assert json_a.contains("\"verified\":true")
+        assert json_a.contains("\"published_at_ms\":null")
+        assert !json_a.contains("editorial_status")
+        assert !json_a.contains("internal_notes")
+        assert !json_a.contains("internal_email")
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_a.grant_id.clone())])?.is_empty()
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_b.grant_id.clone())])?.len() == 1
+
+        // Exchange grant B independently: returns exact B content and deletes B's snapshot.
+        let json_b = exchange_preview_grant(mut db, reg, audiences, web_actor,
+            ExchangePreviewInput { secret: grant_b.secret.clone() })?
+        assert json_b.contains("\"title\":\"Unsaved Title B\"")
+        assert json_b.contains("\"reading_minutes\":12")
+        assert json_b.contains("\"verified\":true")
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_b.grant_id.clone())])?.is_empty()
+
+        // Revoking a candidate grant immediately erases its snapshot.
+        let grant_rev = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+            IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 60 })?
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_rev.grant_id.clone())])?.len() == 1
+        let _ = revoke_preview_grant(mut db, any_editor, article.id, grant_rev.grant_id)?
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_rev.grant_id.clone())])?.is_empty()
+
+        // Deterministic expiry cleanup via injected clock (direct cleanup + expired-exchange cleanup).
+        let grant_exp1 = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+            IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 10 })?
+        let grant_exp2 = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+            IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 10 })?
+        let grant_live = issue_candidate_preview_grant(mut db, reg, audiences, any_editor, article.id,
+            IssueCandidatePreviewInput { candidate: valid_cand.clone(), audience: "web", ttl_seconds: 120 })?
+        std.sys.Clock.TestControl.advance(std.time.millis(10000))
+
+        // Direct Space-scoped cleanup removes only expired snapshots (not grant_live or other spaces).
+        let _ = other_space
+        let cleaned = purge_expired_preview_snapshots(mut db, .Some(space.clone()))?
+        assert cleaned.purged_snapshots == 2
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_exp1.grant_id.clone())])?.is_empty()
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_exp2.grant_id.clone())])?.is_empty()
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1 AND grant_id=?2",
+            [.Text(space.clone()), .Text(grant_live.grant_id.clone())])?.len() == 1
+
+        // Expired exchange also triggers cleanup when a snapshot expires.
+        std.sys.Clock.TestControl.advance(std.time.millis(120000))
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: grant_live.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id=?1",
+            [.Text(space.clone())])?.is_empty()
+
+        // Published delivery projection remained completely untouched ("Saved Title").
+        let pub_json = published_json(mut db, reg, Key { space_id: space.clone(), id: article.id.clone() })?
+        assert pub_json.contains("\"title\":\"Saved Title\"")
+        assert !pub_json.contains("Unsaved Title")
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

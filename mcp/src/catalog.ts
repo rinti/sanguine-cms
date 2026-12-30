@@ -13,6 +13,7 @@ export interface JsonSchema {
   readonly minimum?: number;
   readonly maximum?: number;
   readonly required?: readonly string[];
+  readonly oneOf?: readonly { readonly required: readonly string[] }[];
   readonly additionalProperties?: boolean;
   readonly properties?: Readonly<Record<string, JsonSchema>>;
 }
@@ -1543,7 +1544,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_issue_preview_grant",
-    description: "Issue a short-lived one-time preview grant for one saved Entry revision and configured audience. Requires view_draft and preview on the Entry; TTL is capped at 300 seconds.",
+    description: "Issue a short-lived one-time preview grant for either a saved Entry revision (revision_id) or an unsaved candidate edit (candidate) without creating a revision. Saved previews require view_draft + preview; candidate previews require edit_own/edit_any + preview, matching base_revision_id/expected_version, full schema/field-write validation, and a 262144-byte cap. TTL is capped at 300 seconds.",
     operationId: "issuePreviewGrant",
     method: "POST",
     path: "/v1/manage/entries/{id}/previews",
@@ -1552,11 +1553,28 @@ export const TOOLS: readonly ToolDefinition[] = [
     pathParams: ["id"],
     inputSchema: {
       type: "object",
-      required: ["id", "revision_id", "audience"],
+      required: ["id", "audience"],
       additionalProperties: false,
+      oneOf: [
+        { required: ["revision_id"] },
+        { required: ["candidate"] },
+      ],
       properties: {
         id: ENTRY_ID,
-        revision_id: { type: "string", minLength: 1, maxLength: 128, description: "Saved revision ID belonging to the Entry." },
+        revision_id: { type: "string", minLength: 1, maxLength: 128, description: "Saved revision ID belonging to the Entry (mutually exclusive with candidate)." },
+        candidate: {
+          type: "object",
+          required: ["base_revision_id", "expected_version", "title", "content"],
+          additionalProperties: false,
+          description: "Unsaved candidate draft payload to preview without creating a revision (mutually exclusive with revision_id).",
+          properties: {
+            base_revision_id: { type: "string", minLength: 1, maxLength: 128, description: "Current draft_revision_id that this unsaved candidate is based on." },
+            expected_version: { type: "integer", minimum: 1, description: "Current Entry version matching the draft head." },
+            title: { type: "string", minLength: 1, maxLength: 256, description: "Unsaved candidate Entry title." },
+            slug: { type: "string", maxLength: 128, description: "Optional unsaved candidate slug (defaults to the Entry's current slug)." },
+            content: { type: "object", description: "Unsaved candidate content JSON object validated against the Entry's schema and field-write permissions." },
+          },
+        },
         audience: { type: "string", minLength: 1, maxLength: 128, description: "Configured external frontend preview audience identifier." },
         ttl_seconds: { type: "integer", minimum: 1, maximum: 300, description: "Grant lifetime in seconds (1 to 300, default 300)." },
       },
@@ -1565,7 +1583,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_revoke_preview_grant",
-    description: "Idempotently revoke a Space- and Entry-scoped preview grant. Requires scoped preview or admin authority on the Entry.",
+    description: "Idempotently revoke a Space- and Entry-scoped preview grant and atomically delete any bound unsaved preview snapshot. Requires scoped preview or admin authority on the Entry.",
     operationId: "revokePreviewGrant",
     method: "DELETE",
     path: "/v1/manage/entries/{id}/previews/{grant_id}",
@@ -1585,7 +1603,7 @@ export const TOOLS: readonly ToolDefinition[] = [
   },
   {
     name: "sanguine_exchange_preview_grant",
-    description: "Atomically consume a single-use preview grant using SANGUINE_PREVIEW_TOKEN (preview service scope) and return the pinned revision in the shared delivery JSON shape with optional public-only reference expansion (0..3).",
+    description: "Atomically consume a single-use preview grant using SANGUINE_PREVIEW_TOKEN (preview service scope) and return the bound unsaved candidate snapshot (when present) or pinned saved revision in the shared delivery JSON shape with optional public-only reference expansion (0..3).",
     operationId: "exchangePreviewGrant",
     method: "POST",
     path: "/v1/preview/exchange",

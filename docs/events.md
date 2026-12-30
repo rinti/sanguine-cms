@@ -148,6 +148,9 @@ PY
   next page. Each item reports event ID, action, attempts, failure time
   and `handler_failed` or `lease_expired`. A final expired lease appears
   even before another claim. Terminal jobs stay available for inspection.
+- `jobs clean-previews [--space "$space"]` purges expired unsaved
+  [preview snapshots](preview.md#restart-safe-expiry-cleanup) deterministically
+  using the clock and prints `{"purged_snapshots":<n>}`.
 
 Delivery is **at least once** within the retry budget. A crash after a side
 effect can repeat work. Deduplicate using the receipt's Space and event ID

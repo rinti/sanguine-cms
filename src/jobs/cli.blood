@@ -8,6 +8,8 @@ priv enum JobCommand {
     Finish { space: str, event: str, worker: str, attempt: u64, outcome: str },
     /// Run due publication and expiry jobs, including abandoned leases.
     RunSchedules { space: str, @cli.Command(default: "50") limit: u64 },
+    /// Purge expired unsaved preview snapshots deterministically using the clock.
+    CleanPreviews { space: Option<str> },
     /// Inspect up to 100 terminal failures.
     Failed { space: str, @cli.Command(default: "0") offset: u64 },
 }
@@ -18,6 +20,18 @@ priv fn apply_job(mut db: storage.Connection, command: JobCommand) -> str
         .RunSchedules { space, limit } => {
             let registry = schema.builtin_registry() catch { _ => fail storage.Error.InvalidValue }
             std.json.encode(entries.run_schedules(mut db, registry, space, limit)?)
+        },
+        .CleanPreviews { space } => {
+            if space is .Some(sid) {
+                if sid.trim().is_empty() || sid.trim() != sid { fail jobs.Error.Invalid }
+                if db.query("SELECT 1 FROM spaces WHERE id=?1", [.Text(sid.clone())])?.is_empty() {
+                    fail jobs.Error.Invalid
+                }
+            }
+            let summary = db.transaction { mut tx =>
+                entries.purge_expired_preview_snapshots(mut tx, space)?
+            }?
+            std.json.encode(summary)
         },
         .Claim { space, action, worker } => {
             if action == jobs.SCHEDULE_ACTION { fail jobs.Error.Invalid }

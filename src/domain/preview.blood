@@ -1,10 +1,28 @@
 namespace sanguine.entries
 
 pub const MAX_PREVIEW_TTL_SECONDS: i64 = 300
+pub const MAX_PREVIEW_CANDIDATE_BYTES: u64 = 262144
 
 @derive(Eq, Show)
 pub struct IssuePreviewInput {
     pub revision_id: str,
+    pub audience: str,
+    pub ttl_seconds: i64 = MAX_PREVIEW_TTL_SECONDS,
+}
+
+@derive(Eq, Show)
+pub struct CandidatePreviewInput {
+    pub base_revision_id: str,
+    pub expected_version: i64,
+    pub title: str,
+    pub content: str,
+    pub slug: Option<str> = .None,
+    pub raw_bytes: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct IssueCandidatePreviewInput {
+    pub candidate: CandidatePreviewInput,
     pub audience: str,
     pub ttl_seconds: i64 = MAX_PREVIEW_TTL_SECONDS,
 }
@@ -27,6 +45,11 @@ pub struct RevokedPreviewGrant {
     pub revoked_at_ms: i64,
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub struct PreviewCleanupSummary {
+    pub purged_snapshots: i64,
+}
+
 @derive(Eq, Show)
 pub struct ExchangePreviewInput {
     pub secret: str,
@@ -37,11 +60,130 @@ pub struct ExchangePreviewInput {
 pub enum PreviewError {
     InvalidAudience,
     InvalidTtl,
+    CandidateTooLarge,
+    InvalidCandidateTitle,
+    InvalidCandidateSlug,
     GrantDenied,
     Platform,
 }
 
 priv const ZERO_PREVIEW_DIGEST: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+priv struct PreviewSnapshotData {
+    title: str,
+    slug: str,
+    schema_version: i64,
+    content: str,
+}
+
+priv fn encode_preview_snapshot(title: str, slug: str, schema_version: i64, content: str) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("title", title)
+    w.field_str("slug", slug)
+    w.field_i64("schema_version", schema_version)
+    w.field_raw("content", content)?
+    w.end_object()
+    w.finish()
+}
+
+priv fn decode_preview_snapshot(raw: str) -> PreviewSnapshotData fails { PreviewError } {
+    let cur = std.json.Cursor.new(raw)
+    let doc = cur.next_doc() catch { _ => fail .GrantDenied }
+    let .Some(obj) = doc else { fail .GrantDenied }
+    let kind = obj.kind() catch { _ => fail .GrantDenied }
+    if !(kind is .Object) { fail .GrantDenied }
+
+    let title: Option<str> = .None
+    let slug: Option<str> = .None
+    let schema_version: Option<i64> = .None
+    let content: Option<str> = .None
+
+    loop {
+        let next = obj.next_field() catch { _ => fail .GrantDenied }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .GrantDenied }
+        match key {
+            "title" => {
+                if title.is_some() { fail .GrantDenied }
+                let s = field.value.as_str() catch { _ => fail .GrantDenied }
+                title = .Some(s)
+            },
+            "slug" => {
+                if slug.is_some() { fail .GrantDenied }
+                let s = field.value.as_str() catch { _ => fail .GrantDenied }
+                slug = .Some(s)
+            },
+            "schema_version" => {
+                if schema_version.is_some() { fail .GrantDenied }
+                let v = field.value.as_i64() catch { _ => fail .GrantDenied }
+                schema_version = .Some(v)
+            },
+            "content" => {
+                if content.is_some() { fail .GrantDenied }
+                let ck = field.value.kind() catch { _ => fail .GrantDenied }
+                if !(ck is .Object) { fail .GrantDenied }
+                let raw_content = field.value.raw() catch { _ => fail .GrantDenied }
+                let text_content = std.text.from_utf8_slice(raw_content) catch { _ => fail .GrantDenied }
+                content = .Some(text_content)
+            },
+            _ => fail .GrantDenied,
+        }
+    }
+
+    let .Some(t) = title else { fail .GrantDenied }
+    let .Some(sl) = slug else { fail .GrantDenied }
+    let .Some(sv) = schema_version else { fail .GrantDenied }
+    let .Some(co) = content else { fail .GrantDenied }
+    PreviewSnapshotData { title: t, slug: sl, schema_version: sv, content: co }
+}
+
+/// Deterministically purge expired unsaved preview snapshots (`expires_at_ms <= now`) using the
+/// injected clock. When `space_id` is `.Some(sid)`, purges only that Space; when `.None`, purges
+/// across all Spaces.
+pub fn purge_expired_preview_snapshots(
+    mut db: sanguine.storage.Connection,
+    space_id: Option<str> = .None,
+) -> PreviewCleanupSummary
+    needs { sanguine.storage.SQLite, std.sys.Clock }
+    fails { sanguine.storage.Error } {
+    let now = sanguine.storage.now_ms()
+    let deleted = match space_id {
+        .Some(sid) => db.execute(
+            "DELETE FROM preview_snapshots WHERE space_id = ?1 AND expires_at_ms <= ?2",
+            [.Text(sid.clone()), .Integer(now)],
+        )?,
+        .None => db.execute(
+            "DELETE FROM preview_snapshots WHERE expires_at_ms <= ?1",
+            [.Integer(now)],
+        )?,
+    }
+    PreviewCleanupSummary { purged_snapshots: deleted.to_i64() }
+}
+
+priv fn resolve_configured_preview_audience(
+    mut tx: sanguine.storage.Connection,
+    audiences: Vec<sanguine.config.PreviewAudience>,
+    space_id: str,
+    audience: str,
+) -> sanguine.config.PreviewAudience
+    needs { sanguine.storage.SQLite }
+    fails { PreviewError, sanguine.storage.Error } {
+    if !sanguine.config.valid_preview_audience_name(audience) {
+        fail PreviewError.InvalidAudience
+    }
+    let .Some(configured) = sanguine.config.find_preview_audience(audiences, space_id, audience) else {
+        fail PreviewError.InvalidAudience
+    }
+    let svc_rows = tx.query("""
+        SELECT 1 FROM principals
+        WHERE space_id = ?1 AND id = ?2 AND kind = 'service' AND disabled = 0
+        """, [.Text(space_id.clone()), .Text(configured.principal_id.clone())])?
+    if svc_rows.is_empty() {
+        fail PreviewError.InvalidAudience
+    }
+    configured
+}
 
 /// Issue a short-lived, single-use preview grant bound to one Entry revision, Space, and
 /// configured external frontend audience. Persists only the SHA-256 digest of the generated
@@ -62,21 +204,10 @@ pub fn issue_preview_grant(
         if input.ttl_seconds < 1 || input.ttl_seconds > MAX_PREVIEW_TTL_SECONDS {
             fail PreviewError.InvalidTtl
         }
-        if !sanguine.config.valid_preview_audience_name(input.audience) {
-            fail PreviewError.InvalidAudience
-        }
-        let .Some(configured) = sanguine.config.find_preview_audience(audiences, actor.space_id, input.audience) else {
-            fail PreviewError.InvalidAudience
-        }
-        let svc_rows = tx.query("""
-            SELECT 1 FROM principals
-            WHERE space_id = ?1 AND id = ?2 AND kind = 'service' AND disabled = 0
-            """, [.Text(actor.space_id.clone()), .Text(configured.principal_id.clone())])?
-        if svc_rows.is_empty() {
-            fail PreviewError.InvalidAudience
-        }
+        let configured = resolve_configured_preview_audience(mut tx, audiences, actor.space_id, input.audience)?
         if !sanguine.schema.valid_entry_id(input.revision_id) { fail Error.Missing }
         let rev = revision(mut tx, entry.key, input.revision_id)?
+        let _ = purge_expired_preview_snapshots(mut tx, .Some(actor.space_id.clone()))?
         let raw_bytes = std.sys.Random.bytes(32) catch { _ => fail PreviewError.Platform }
         let secret = std.enc.hex_str(raw_bytes)
         let secret_digest = sanguine.identity.sha256_hex(secret) catch { _ => fail PreviewError.Platform }
@@ -113,8 +244,151 @@ pub fn issue_preview_grant(
     }?
 }
 
+/// Issue a short-lived, single-use preview grant bound to an unsaved candidate edit stored as an
+/// immutable ephemeral snapshot in `preview_snapshots`. Requires both `edit_own`/`edit_any` and
+/// `preview` on `entry_id`, verifies `base_revision_id` and `expected_version` match the current
+/// draft head, validates schema/Composition/nested Parts/`rich_text`/Entry references and field-write
+/// permissions (preserving server values of protected fields), enforces `MAX_PREVIEW_CANDIDATE_BYTES`,
+/// and never modifies revisions, usage, search, review state, or publication events.
+pub fn issue_candidate_preview_grant(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    audiences: Vec<sanguine.config.PreviewAudience>,
+    actor: sanguine.identity.Identity,
+    entry_id: str,
+    input: IssueCandidatePreviewInput,
+    request_id: str = "",
+) -> IssuedPreviewGrant
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock, std.sys.Random }
+    fails { Error, PreviewError, sanguine.schema.FieldPermissionError, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
+    db.transaction { mut tx =>
+        let (entry, caps) = require_entry_permission_with_caps(mut tx, actor, entry_id, "view_draft")?
+        if !caps.actions.contains("preview") || !caps.can_edit { fail Error.Forbidden }
+        if input.ttl_seconds < 1 || input.ttl_seconds > MAX_PREVIEW_TTL_SECONDS {
+            fail PreviewError.InvalidTtl
+        }
+        let configured = resolve_configured_preview_audience(mut tx, audiences, actor.space_id, input.audience)?
+        let cand = input.candidate
+        if cand.raw_bytes > MAX_PREVIEW_CANDIDATE_BYTES ||
+            cand.content.len() > MAX_PREVIEW_CANDIDATE_BYTES ||
+            cand.title.len() + cand.content.len() > MAX_PREVIEW_CANDIDATE_BYTES {
+            fail PreviewError.CandidateTooLarge
+        }
+        if entry.archived_at.is_some() { fail Error.Archived }
+        if entry.version != cand.expected_version || entry.draft_id != cand.base_revision_id {
+            fail Error.Conflict
+        }
+        let base_rev = revision(mut tx, entry.key, entry.draft_id)?
+        let .Some(target_schema) = registry.get(entry.type_key, base_rev.snapshot.schema_version) else {
+            fail unknown_schema_error()
+        }
+        if !valid_entry_title(cand.title) {
+            fail PreviewError.InvalidCandidateTitle
+        }
+        let is_root = entry.parent_id.is_none()
+        let next_slug = match cand.slug {
+            .Some(s) => {
+                if s.len() > 128 { fail PreviewError.InvalidCandidateSlug }
+                s.clone()
+            },
+            .None => entry.slug.clone(),
+        }
+        if is_root != next_slug.is_empty() || next_slug == "." || next_slug == ".." ||
+            next_slug.contains("/") || next_slug.contains("\\") || next_slug.contains("?") ||
+            next_slug.contains("#") || next_slug.contains("%") || (!is_root && !valid_label(next_slug)) {
+            fail PreviewError.InvalidCandidateSlug
+        }
+
+        let merged_val = target_schema.enforce_and_merge_writes(
+            cand.content,
+            .Some(base_rev.snapshot.content.clone()),
+            caps.actions,
+            caps.can_edit,
+        )?
+        let normalized_content = target_schema.normalize_value(merged_val)?
+        let draft = Draft {
+            slug: next_slug.clone(),
+            title: cand.title.clone(),
+            author_id: actor.principal_id.clone(),
+            created_ms: sanguine.storage.now_ms(),
+            schema_version: target_schema.version,
+            content: normalized_content.clone(),
+        }
+        validate(draft, is_root)?
+
+        let refs = registry.extract_references(entry.type_key, target_schema.version, normalized_content)?
+        let writable_refs: Vec<sanguine.schema.ExtractedReference> = []
+        let preserved_refs: Vec<sanguine.schema.ExtractedReference> = []
+        for r in refs {
+            if target_schema.is_pointer_writable(r.field_path, caps.actions, caps.can_edit) {
+                writable_refs.push(r.clone())
+            } else {
+                preserved_refs.push(r.clone())
+            }
+        }
+        validate_extracted_references(mut tx, registry, actor.space_id, writable_refs, .Some(actor.clone()))?
+        validate_extracted_references(mut tx, registry, actor.space_id, preserved_refs, .None)?
+
+        let snapshot_json = encode_preview_snapshot(
+            cand.title,
+            next_slug,
+            target_schema.version,
+            normalized_content,
+        )?
+        if snapshot_json.len() > MAX_PREVIEW_CANDIDATE_BYTES {
+            fail PreviewError.CandidateTooLarge
+        }
+
+        let _ = purge_expired_preview_snapshots(mut tx, .Some(actor.space_id.clone()))?
+        let raw_bytes = std.sys.Random.bytes(32) catch { _ => fail PreviewError.Platform }
+        let secret = std.enc.hex_str(raw_bytes)
+        let secret_digest = sanguine.identity.sha256_hex(secret) catch { _ => fail PreviewError.Platform }
+        let grant_id = new_id(mut tx)?
+        let now = sanguine.storage.now_ms()
+        let expires_at_ms = now + input.ttl_seconds * 1000
+        let count = tx.execute("""
+            INSERT INTO preview_grants(
+                id, space_id, entry_id, revision_id, audience, secret_digest,
+                issued_by, issued_at_ms, expires_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            """, [
+            .Text(grant_id.clone()), .Text(actor.space_id.clone()), .Text(entry.key.id.clone()),
+            .Text(base_rev.id.clone()), .Text(configured.audience.clone()), .Text(secret_digest),
+            .Text(actor.principal_id.clone()), .Integer(now), .Integer(expires_at_ms),
+        ])?
+        if count != 1 { fail sanguine.storage.Error.Constraint }
+        let snap_count = tx.execute("""
+            INSERT INTO preview_snapshots(
+                grant_id, space_id, entry_id, base_revision_id, snapshot_json, expires_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            """, [
+            .Text(grant_id.clone()), .Text(actor.space_id.clone()), .Text(entry.key.id.clone()),
+            .Text(base_rev.id.clone()), .Text(snapshot_json), .Integer(expires_at_ms),
+        ])?
+        if snap_count != 1 { fail sanguine.storage.Error.Constraint }
+        // Never write candidate content or secret into audit records.
+        tx.record(actor.space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "preview.issue",
+            target_kind: "preview_grant",
+            target_id: grant_id.clone(),
+            revision_id: base_rev.id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "entry",
+            scope_id: entry.key.id.clone(),
+        })?
+        IssuedPreviewGrant {
+            grant_id,
+            secret,
+            audience: configured.audience.clone(),
+            expires_at_ms,
+        }
+    }?
+}
+
 /// Idempotently revoke a Space- and Entry-scoped preview grant. Requires scoped `preview` or
-/// `admin` authority on `entry_id` and records a single secret-free audit event on transition.
+/// `admin` authority on `entry_id`, atomically deletes any bound preview snapshot, and records a
+/// single secret-free audit event on transition.
 pub fn revoke_preview_grant(
     mut db: sanguine.storage.Connection,
     actor: sanguine.identity.Identity,
@@ -152,6 +426,10 @@ pub fn revoke_preview_grant(
         let audience = text(row[1])?
         let expires_at_ms = integer(row[2])?
         if opt_integer(row[3])? is .Some(revoked_at_ms) {
+            let _ = tx.execute(
+                "DELETE FROM preview_snapshots WHERE space_id = ?1 AND grant_id = ?2",
+                [.Text(actor.space_id.clone()), .Text(grant_id.clone())],
+            )?
             return RevokedPreviewGrant {
                 grant_id: grant_id.clone(),
                 entry_id: entry.key.id.clone(),
@@ -168,6 +446,10 @@ pub fn revoke_preview_grant(
             WHERE space_id = ?2 AND entry_id = ?3 AND id = ?4 AND revoked_at_ms IS NULL
             """, [.Integer(now), .Text(actor.space_id.clone()), .Text(entry.key.id.clone()), .Text(grant_id.clone())])?
         if count != 1 { fail sanguine.storage.Error.Constraint }
+        let _ = tx.execute(
+            "DELETE FROM preview_snapshots WHERE space_id = ?1 AND grant_id = ?2",
+            [.Text(actor.space_id.clone()), .Text(grant_id.clone())],
+        )?
         tx.record(actor.space_id, sanguine.storage.Event {
             actor_id: actor.principal_id.clone(),
             action: "preview.revoke",
@@ -190,8 +472,10 @@ pub fn revoke_preview_grant(
 }
 
 /// Atomically consume a single-use preview grant on behalf of an authenticated external frontend
-/// service (`preview` scope) and return the pinned revision in the shared delivery JSON shape.
-/// Respects field visibility policies and expands only publicly visible references.
+/// service (`preview` scope) and return either the bound unsaved candidate snapshot (when present)
+/// or the pinned saved revision in the shared delivery JSON shape. Atomically deletes the bound
+/// snapshot on consumption, purges expired snapshots in the Space, respects field visibility
+/// policies, and expands only publicly visible references.
 /// Returns `PreviewError.GrantDenied` uniformly for unknown, expired, revoked, consumed,
 /// wrong-audience, cross-Space, disabled-issuer, or issuer-permission-revoked grants.
 pub fn exchange_preview_grant(
@@ -208,10 +492,16 @@ pub fn exchange_preview_grant(
     if input.expand > DELIVERY_MAX_DEPTH { fail Error.InvalidQuery }
     if input.secret.is_empty() {
         let _ = sanguine.identity.equal_digest(ZERO_PREVIEW_DIGEST, ZERO_PREVIEW_DIGEST)
+        if !db.in_transaction() {
+            let _ = db.transaction { mut tx =>
+                purge_expired_preview_snapshots(mut tx, .Some(actor.space_id.clone()))?
+            }?
+        }
         fail PreviewError.GrantDenied
     }
     let secret_digest = sanguine.identity.sha256_hex(input.secret) catch { _ => fail PreviewError.Platform }
     db.transaction { mut tx =>
+        let _ = purge_expired_preview_snapshots(mut tx, .Some(actor.space_id.clone()))?
         let rows = tx.query("""
             SELECT id, space_id, entry_id, revision_id, audience, secret_digest,
                    issued_by, expires_at_ms, consumed_at_ms, revoked_at_ms
@@ -262,6 +552,26 @@ pub fn exchange_preview_grant(
             fail PreviewError.GrantDenied
         }
 
+        let snap_rows = tx.query("""
+            SELECT entry_id, base_revision_id, snapshot_json, expires_at_ms
+            FROM preview_snapshots
+            WHERE space_id = ?1 AND grant_id = ?2
+            """, [.Text(grant_space_id.clone()), .Text(grant_id.clone())])?
+        let candidate_snap: Option<PreviewSnapshotData> = if snap_rows.is_empty() {
+            .None
+        } else {
+            if !issuer_caps.can_edit { fail PreviewError.GrantDenied }
+            let srow = snap_rows[0]
+            let snap_entry_id = text(srow[0])?
+            let snap_base_rev = text(srow[1])?
+            let snap_raw = text(srow[2])?
+            let snap_exp = integer(srow[3])?
+            if snap_entry_id != entry_id || snap_base_rev != revision_id || now >= snap_exp {
+                fail PreviewError.GrantDenied
+            }
+            .Some(decode_preview_snapshot(snap_raw)?)
+        }
+
         let entry_rows = tx.query("""
             SELECT e.id, e.locale, e.type_key, e.published_id, e.published_path, e.published_ms,
                    r.id, r.slug, r.title, r.schema_version, r.content
@@ -277,10 +587,18 @@ pub fn exchange_preview_grant(
         let published_path = optional(erow[4])?
         let published_ms = opt_integer(erow[5])?
         let rev_id = text(erow[6])?
-        let slug = text(erow[7])?
-        let title = text(erow[8])?
-        let schema_version = integer(erow[9])?
-        let raw_content = text(erow[10])?
+
+        let (slug, title, schema_version, raw_content, is_published_rev): (str, str, i64, str, bool) = match candidate_snap {
+            .Some(snap) => (snap.slug, snap.title, snap.schema_version, snap.content, false),
+            .None => (
+                text(erow[7])?,
+                text(erow[8])?,
+                integer(erow[9])?,
+                text(erow[10])?,
+                published_id == .Some(rev_id.clone()),
+            ),
+        }
+
         let .Some(schema) = registry.get(type_key, schema_version) else {
             fail PreviewError.GrantDenied
         }
@@ -294,6 +612,10 @@ pub fn exchange_preview_grant(
             WHERE space_id = ?2 AND id = ?3 AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
             """, [.Integer(now), .Text(grant_space_id.clone()), .Text(grant_id.clone())])?
         if count != 1 { fail PreviewError.GrantDenied }
+        let _ = tx.execute(
+            "DELETE FROM preview_snapshots WHERE space_id = ?1 AND grant_id = ?2",
+            [.Text(grant_space_id.clone()), .Text(grant_id.clone())],
+        )?
 
         tx.record(grant_space_id, sanguine.storage.Event {
             actor_id: actor.principal_id.clone(),
@@ -308,7 +630,6 @@ pub fn exchange_preview_grant(
 
         let public_content = schema.redact_non_public_json(raw_content)?
         let visible_content = schema.redact_unreadable_json(public_content, issuer_caps.actions)?
-        let is_published_rev = published_id == .Some(rev_id.clone())
         let root = ResolvedEntry {
             space_id: grant_space_id.clone(),
             entry_id: entry_id.clone(),
@@ -329,5 +650,15 @@ pub fn exchange_preview_grant(
         w.begin_object()
         write_public_fields(roots[0], mut w)?
         finish_delivery(move w, input.expand, included)?
-    }?
+    } catch {
+        PreviewError.GrantDenied => {
+            if !db.in_transaction() {
+                let _ = db.transaction { mut tx =>
+                    purge_expired_preview_snapshots(mut tx, .Some(actor.space_id.clone()))?
+                }?
+            }
+            fail PreviewError.GrantDenied
+        },
+        _ => ?,
+    }
 }

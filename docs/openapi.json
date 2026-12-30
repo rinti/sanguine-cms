@@ -1639,8 +1639,8 @@
     "/v1/preview/exchange": {
       "post": {
         "operationId": "exchangePreviewGrant",
-        "summary": "Atomically exchange a single-use preview grant for the pinned Entry revision",
-        "description": "Requires a service bearer credential with preview scope bound to the grant's Space and configured audience principal. Accepts secret and optional expand (0..3) strictly in the JSON body; any query parameter (including secret) is rejected with 400. Verifies the SHA-256 digest in constant time, checks unconsumed/unrevoked/unexpired state, active issuing principal with current preview and view_draft permissions, and target revision binding inside one atomic SQLite write transaction, marks consumed_at_ms, and records a secret-free preview.exchange audit event. Returns the pinned revision using the shared delivery JSON shape with field visibility policies applied and public-only reference expansion. Returns identical 404 not_found responses for unknown, expired, revoked, consumed, wrong-audience, cross-Space, or issuer-revoked grants. Always returns Cache-Control: private, no-store.",
+        "summary": "Atomically exchange a single-use preview grant for the pinned revision or bound unsaved candidate snapshot",
+        "description": "Requires a service bearer credential with preview scope bound to the grant's Space and configured audience principal. Accepts secret and optional expand (0..3) strictly in the JSON body; any query parameter (including secret) is rejected with 400. Verifies the SHA-256 digest in constant time, checks unconsumed/unrevoked/unexpired state, active issuing principal with current preview and view_draft permissions (plus edit_own/edit_any when exchanging a bound unsaved candidate snapshot), and target revision binding inside one atomic SQLite write transaction, marks consumed_at_ms, atomically deletes any bound preview_snapshots row, purges expired snapshots in the Space, and records a secret-free preview.exchange audit event. Returns the bound unsaved snapshot (with published_at_ms: null) or pinned saved revision using the shared delivery JSON shape with field visibility policies applied and public-only reference expansion. Returns identical 404 not_found responses for unknown, expired, revoked, consumed, wrong-audience, cross-Space, or issuer-revoked grants. Always returns Cache-Control: private, no-store.",
         "security": [{"bearer": []}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExchangePreviewGrant"}}}},
         "responses": {
@@ -1667,8 +1667,8 @@
     "/v1/manage/entries/{id}/previews": {
       "post": {
         "operationId": "issuePreviewGrant",
-        "summary": "Issue a short-lived one-time preview grant for one saved Entry revision",
-        "description": "Requires scoped view_draft and preview access on the Entry. Verifies revision_id belongs to the Entry in the authenticated Space, validates audience against configured SANGUINE_PREVIEW_AUDIENCES with an active service principal, and caps ttl_seconds at 300 seconds (default 300). Persists only the SHA-256 digest of the generated secret and records a secret-free preview.issue audit event. Always returns Cache-Control: private, no-store.",
+        "summary": "Issue a short-lived one-time preview grant for a saved revision or unsaved candidate edit",
+        "description": "Accepts either revision_id (saved preview requiring scoped view_draft and preview) or candidate (unsaved candidate preview requiring scoped edit_own/edit_any and preview, base_revision_id/expected_version matching the current draft head, full schema/Composition/nested-Part/rich_text/Entry-reference/field-write permission validation preserving server values of protected fields, and a strict 262144-byte payload cap). Rejects requests supplying both or neither with 400. Validates audience against configured SANGUINE_PREVIEW_AUDIENCES with an active service principal, caps ttl_seconds at 300 seconds (default 300), purges expired preview snapshots in the Space, persists only the SHA-256 digest of the generated secret (and for candidates an immutable ephemeral preview_snapshots row without modifying revisions, usage, search, reviews, or publication events), and records a secret-free, candidate-content-free preview.issue audit event. Always returns Cache-Control: private, no-store.",
         "security": [{"bearer": []}],
         "parameters": [
           {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}}
@@ -1687,6 +1687,8 @@
           "401": {"$ref": "#/components/responses/Error"},
           "403": {"$ref": "#/components/responses/Error"},
           "404": {"$ref": "#/components/responses/Error"},
+          "409": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/Error"},
           "415": {"$ref": "#/components/responses/Error"},
           "429": {"$ref": "#/components/responses/Error"},
           "500": {"$ref": "#/components/responses/Error"},
@@ -1698,7 +1700,7 @@
       "delete": {
         "operationId": "revokePreviewGrant",
         "summary": "Idempotently revoke a Space- and Entry-scoped preview grant",
-        "description": "Requires scoped preview or admin authority on the Entry. Revokes the matching grant once, recording a secret-free preview.revoke audit event, and returns the recorded revocation state unchanged on repeated calls. Always returns Cache-Control: private, no-store.",
+        "description": "Requires scoped preview or admin authority on the Entry. Revokes the matching grant once, atomically deletes any bound unsaved preview snapshot, records a secret-free preview.revoke audit event, and returns the recorded revocation state unchanged on repeated calls. Always returns Cache-Control: private, no-store.",
         "security": [{"bearer": []}],
         "parameters": [
           {"in": "path", "name": "id", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128}},
@@ -2910,12 +2912,29 @@
           "schemas": {"type": "array", "items": {"$ref": "#/components/schemas/PermittedSchema"}}
         }
       },
-      "IssuePreviewGrant": {
+      "CandidatePreview": {
         "type": "object",
-        "required": ["revision_id", "audience"],
+        "required": ["base_revision_id", "expected_version", "title", "content"],
         "additionalProperties": false,
         "properties": {
+          "base_revision_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "Current draft_revision_id that this unsaved candidate edit is based on."},
+          "expected_version": {"type": "integer", "format": "int64", "minimum": 1, "description": "Current Entry version matching the draft head."},
+          "title": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Unsaved candidate Entry title."},
+          "slug": {"type": "string", "maxLength": 128, "description": "Optional unsaved candidate slug (defaults to the Entry's current slug)."},
+          "content": {"type": "object", "description": "Unsaved candidate content JSON object validated against the Entry's schema and field-write permissions (capped at 262144 bytes)."}
+        }
+      },
+      "IssuePreviewGrant": {
+        "type": "object",
+        "required": ["audience"],
+        "additionalProperties": false,
+        "oneOf": [
+          {"required": ["revision_id"]},
+          {"required": ["candidate"]}
+        ],
+        "properties": {
           "revision_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "candidate": {"$ref": "#/components/schemas/CandidatePreview"},
           "audience": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._-]+$"},
           "ttl_seconds": {"type": "integer", "format": "int64", "minimum": 1, "maximum": 300, "default": 300}
         }
@@ -3013,6 +3032,9 @@
                   "entry_referenced": 409,
                   "last_admin": 409,
                   "body_too_large": 413,
+                  "candidate_too_large": 413,
+                  "expansion_limit": 413,
+                  "response_too_large": 413,
                   "target_too_long": 414,
                   "unsupported_media_type": 415,
                   "expectation_failed": 417,

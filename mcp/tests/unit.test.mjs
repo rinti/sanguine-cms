@@ -610,6 +610,49 @@ test("preview grant tools validate arguments strictly and redact request/respons
     assert.equal(payload.error.path, "/ttl_seconds");
   }
 
+  // Selector mutual exclusion (neither or both of revision_id / candidate) is rejected locally.
+  for (const badArgs of [
+    { id: "entry1", audience: "web" },
+    {
+      id: "entry1",
+      revision_id: "rev1",
+      candidate: { base_revision_id: "rev1", expected_version: 1, title: "Draft", content: {} },
+      audience: "web",
+    },
+  ]) {
+    const res = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 20,
+      method: "tools/call",
+      params: {
+        name: "sanguine_issue_preview_grant",
+        arguments: badArgs,
+      },
+    });
+    assert.equal(res.result.isError, true);
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.equal(payload.error.code, "invalid_arguments");
+  }
+
+  // Invalid candidate subfield (expected_version < 1) is rejected locally.
+  const badCand = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 21,
+    method: "tools/call",
+    params: {
+      name: "sanguine_issue_preview_grant",
+      arguments: {
+        id: "entry1",
+        candidate: { base_revision_id: "rev1", expected_version: 0, title: "Draft", content: {} },
+        audience: "web",
+      },
+    },
+  });
+  assert.equal(badCand.result.isError, true);
+  const badCandPayload = JSON.parse(badCand.result.content[0].text);
+  assert.equal(badCandPayload.error.code, "invalid_arguments");
+  assert.equal(badCandPayload.error.path, "/candidate/expected_version");
+
   // Network error redacts any inline secret patterns and configured tokens.
   const errRes = await server.handleMessage({
     jsonrpc: "2.0",

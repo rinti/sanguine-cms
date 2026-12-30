@@ -655,3 +655,88 @@ test "preview service credentials upgrade widens scope constraint and preserves 
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "migration 21 binds temporary preview snapshots 1-to-1 to preview grants with automatic cleanup" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let prev = apply(mut db, migrations().slice(0, 20))?
+        assert prev.version == 20
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','e1')", [])?
+            let _ = tx.execute("INSERT INTO principals(space_id,id,kind,name,disabled) VALUES ('s','u','user','Editor',0)", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,title,locale,type_key,version,draft_id)
+                VALUES ('s','e1',NULL,0,'','Home','en','article',1,'r1')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,id,entry_id,type_key,slug,title,author_id,created_ms,schema_version,content)
+                VALUES ('s','r1','e1','article','','Home','u',10,1,'{}')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+                VALUES ('g1','s','e1','r1','web',lower(hex(randomblob(32))),'u',100,200),
+                       ('g2','s','e1','r1','web',lower(hex(randomblob(32))),'u',100,200),
+                       ('g3','s','e1','r1','web',lower(hex(randomblob(32))),'u',100,200)
+                """, [])?
+        }?
+        let upgraded = apply(mut db, migrations())?
+        assert upgraded.version == 21 && upgraded.latest == 21
+
+        // Valid 1-to-1 snapshot insert succeeds.
+        assert db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g1','s','e1','r1','{"title":"Draft"}',200)
+            """, [])? == 1
+        assert db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g2','s','e1','r1','{"title":"Draft 2"}',200)
+            """, [])? == 1
+        assert db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g3','s','e1','r1','{"title":"Draft 3"}',200)
+            """, [])? == 1
+
+        // 1-to-1 primary key rejects a second snapshot for the same grant.
+        assert (try db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g1','s','e1','r1','{"title":"Dup"}',200)
+            """, [])) is .Err(.Constraint)
+
+        // Foreign keys reject missing grant or mismatched base revision, and CHECK rejects bad expiry/oversized body.
+        assert (try db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('missing','s','e1','r1','{}',200)
+            """, [])) is .Err(.Constraint)
+        assert (try db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g1','s','e1','missing','{}',200)
+            """, [])) is .Err(.Constraint)
+        assert (try db.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('g4','s','e1','r1','web',lower(hex(randomblob(32))),'u',100,200)
+            """, [])) is .Ok(1)
+        assert (try db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g4','s','e1','r1','{}',0)
+            """, [])) is .Err(.Constraint)
+        assert (try db.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('g4','s','e1','r1',zeroblob(0) || printf('%.*c', 262145, 'a'),200)
+            """, [])) is .Err(.Constraint)
+
+        // Consuming g1 automatically removes its snapshot row via trigger.
+        let _ = db.execute("UPDATE preview_grants SET consumed_at_ms=150 WHERE space_id='s' AND id='g1'", [])?
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id='s' AND grant_id='g1'", [])?.is_empty()
+
+        // Revoking g2 automatically removes its snapshot row via trigger.
+        let _ = db.execute("UPDATE preview_grants SET revoked_at_ms=160 WHERE space_id='s' AND id='g2'", [])?
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id='s' AND grant_id='g2'", [])?.is_empty()
+
+        // Deleting g3 removes its snapshot row via ON DELETE CASCADE.
+        let _ = db.execute("DELETE FROM preview_grants WHERE space_id='s' AND id='g3'", [])?
+        assert db.query("SELECT grant_id FROM preview_snapshots WHERE space_id='s' AND grant_id='g3'", [])?.is_empty()
+
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

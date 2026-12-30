@@ -1,24 +1,26 @@
 # Short-lived preview grants and exchange
 
 Sanguine stays strictly headless and JSON-only and never renders HTML previews.
-To preview an exact saved revision on an external frontend without exposing
-editor credentials:
+To preview an exact saved revision **or** an unsaved candidate edit on an
+external frontend without exposing editor credentials or creating a revision:
 
 1. An authorized editor issues a short-lived, single-use **preview grant** bound
-   to one Space, Entry, revision, and allowlisted frontend `audience`
+   to one Space, Entry, allowlisted frontend `audience`, and either a saved
+   `revision_id` or a validated ephemeral `candidate` snapshot
    (`POST /v1/manage/entries/{id}/previews`).
 2. The browser hands the opaque `secret` to the configured external frontend
    via a cross-document **POST** (never in query strings or URL fragments).
 3. The external frontend server exchanges the grant server-to-server using its
    dedicated `preview`-scoped service bearer token
-   (`POST /v1/preview/exchange`), atomically consuming the grant and receiving
-   the pinned revision in the shared [delivery JSON](delivery.md) shape.
+   (`POST /v1/preview/exchange`), atomically consuming the grant, deleting any
+   bound unsaved snapshot, and receiving the pinned revision or candidate in the
+   shared [delivery JSON](delivery.md) shape.
 
 | Route | Auth & Permission | Result |
 | --- | --- | --- |
-| `POST /v1/manage/entries/{id}/previews` | `manage` token with scoped `view_draft` and `preview` on `{id}` | `201` with `grant_id`, one-time `secret`, `audience`, and `expires_at_ms`. |
-| `DELETE /v1/manage/entries/{id}/previews/{grant_id}` | `manage` token with scoped `preview` or `admin` on `{id}` | `200` with idempotent revocation metadata (`revoked_at_ms`). |
-| `POST /v1/preview/exchange` | Service token (`--scope preview`) matching grant Space & audience | `200` with the exact pinned revision in shared delivery JSON shape. |
+| `POST /v1/manage/entries/{id}/previews` | `manage` token with `view_draft` + `preview` (`revision_id`) or `edit_own`/`edit_any` + `preview` (`candidate`) on `{id}` | `201` with `grant_id`, one-time `secret`, `audience`, and `expires_at_ms`. |
+| `DELETE /v1/manage/entries/{id}/previews/{grant_id}` | `manage` token with scoped `preview` or `admin` on `{id}` | `200` with idempotent revocation metadata (`revoked_at_ms`) and immediate erasure of any bound candidate snapshot. |
+| `POST /v1/preview/exchange` | Service token (`--scope preview`) matching grant Space & audience | `200` with the bound unsaved snapshot (when present) or pinned revision in shared delivery JSON shape. |
 
 Every preview response (success or error, including early transport errors)
 carries `Cache-Control: private, no-store` and
@@ -44,6 +46,20 @@ before restarting:
   all existing credentials and edit leases). Preview credentials are strictly
   service-only (`--kind service`) and cannot access `/v1/manage/*` or
   `/v1/delivery/*`.
+- **Migration 21** adds the Space-scoped `preview_snapshots` table linked 1-to-1
+  to `preview_grants`:
+  - Columns: `grant_id`, `space_id`, `entry_id`, `base_revision_id`,
+    `snapshot_json`, and `expires_at_ms`.
+  - Primary key: `(space_id, grant_id)`.
+  - Foreign keys link `(space_id, grant_id)` to `preview_grants(space_id, id)`
+    with `ON DELETE CASCADE` and `(space_id, entry_id, base_revision_id)` to
+    `revisions(space_id, entry_id, id)`.
+  - A `CHECK` constraint caps `snapshot_json` at `262144` UTF-8 bytes (256 KiB),
+    and a settlement trigger (`prune_preview_snapshot_on_grant_settle`) plus
+    explicit transactional `DELETE` statements automatically remove snapshots
+    when a grant is consumed or revoked.
+  - Expiry indexes (`(expires_at_ms, space_id, grant_id)` and
+    `(space_id, expires_at_ms)`) back deterministic restart-safe expiry cleanup.
 
 ## Configure allowed preview audiences
 
@@ -88,7 +104,11 @@ within the authenticated Space.
 ## Issue a preview grant
 
 Send `POST /v1/manage/entries/{id}/previews` with a `manage` bearer token,
-`Content-Type: application/json`, and no query parameters:
+`Content-Type: application/json`, and no query parameters. Supply **either**
+`revision_id` (saved preview) **or** `candidate` (unsaved preview). Requests
+supplying both or neither are rejected with `400`.
+
+### Saved revision preview
 
 ```json
 {
@@ -98,22 +118,69 @@ Send `POST /v1/manage/entries/{id}/previews` with a `manage` bearer token,
 }
 ```
 
-- `revision_id` (required): must belong to `{id}` in the authenticated Space.
+- `revision_id`: must belong to `{id}` in the authenticated Space (requires
+  scoped `view_draft` and `preview` on `{id}`).
 - `audience` (required): must match an entry in `SANGUINE_PREVIEW_AUDIENCES`
   for the authenticated Space whose `principal_id` is an active `service`
   principal in that Space.
 - `ttl_seconds` (optional, default `300`): integer from `1` to `300` seconds
   (strict 5-minute maximum). Values `<= 0`, `> 300`, booleans, floats, strings,
   or `null` return `400`.
-- Unknown JSON keys are rejected with `400` (`path: ""`) without reflecting
-  key names into error payloads.
+- Unknown JSON keys are rejected with `400` (`path: ""` or `"/candidate"`)
+  without reflecting key names into error payloads.
 
-On success, Sanguine generates 32 cryptographically random bytes from the OS
-random source (64 lowercase hex characters), persists only its SHA-256 digest
-and binding metadata, appends a secret-free `preview.issue` audit event
-(`target_kind: "preview_grant"`, `target_id: grant_id`, `scope_kind: "entry"`,
-`scope_id: entry_id`), and returns `201 Created` with
-`Cache-Control: private, no-store`:
+### Unsaved candidate preview
+
+```json
+{
+  "candidate": {
+    "base_revision_id": "<current-draft-revision-id>",
+    "expected_version": 1,
+    "title": "Unsaved Draft Title",
+    "content": {
+      "title": "Unsaved Draft Title",
+      "reading_minutes": 4,
+      "featured": false,
+      "category": "guide",
+      "author": { "name": "Editor" }
+    }
+  },
+  "audience": "web",
+  "ttl_seconds": 120
+}
+```
+
+- Requires **both** `edit_own` (as an Entry owner) or `edit_any` **and**
+  `preview` (plus `view_draft`) on `{id}`.
+- `candidate.base_revision_id` and `candidate.expected_version` must match the
+  Entry's current draft head (`409 version_conflict` on stale base; `409
+  entry_archived` if the Entry is archived).
+- `candidate.slug` is optional (defaults to the Entry's current slug).
+- Runs full schema, Composition, nested Part, `rich_text`, Entry reference
+  (with live `view_draft` on writable references), and [field-write permission](schemas.md#per-field-visibility-writeability-and-delivery-policy)
+  validation:
+  - Invalid candidate fields return `400` with a `/candidate/...` JSON Pointer.
+  - Attempts to modify hidden or read-only fields return `403 field_forbidden`
+    with a `/candidate/content/...` JSON Pointer; omitting protected fields
+    preserves their server-side values from `base_revision_id`.
+- Enforces a strict `262144`-byte (256 KiB) payload cap on both the raw
+  `candidate` object and the normalized snapshot (`413 candidate_too_large`,
+  `path: "/candidate"`).
+- Persists the immutable normalized snapshot solely in `preview_snapshots`
+  bound 1-to-1 to this grant (`preview_grants.revision_id = base_revision_id`).
+  Multiple simultaneous independent candidate grants on the same Entry are
+  supported without requiring an edit lease.
+- Never appends to `revisions`, `entry_references`, `public_search_docs`,
+  `review_requests`, `discussion_threads`, or publication events, and never
+  writes candidate content or titles into `audit_events` or server logs.
+
+On success (saved or candidate), Sanguine opportunistically purges expired
+preview snapshots in the Space, generates 32 cryptographically random bytes from
+the OS random source (64 lowercase hex characters), persists only its SHA-256
+digest and binding metadata, appends a secret-free, candidate-content-free
+`preview.issue` audit event (`target_kind: "preview_grant"`, `target_id:
+grant_id`, `scope_kind: "entry"`, `scope_id: entry_id`), and returns `201
+Created` with `Cache-Control: private, no-store`:
 
 ```json
 {
@@ -153,14 +220,21 @@ Inside one atomic SQLite `BEGIN IMMEDIATE` write transaction, Sanguine:
    authenticated service principal, the grant is unconsumed, unrevoked, and
    unexpired (`now < expires_at_ms`), the issuing principal is still active
    (`disabled = 0`) and still holds `preview` and `view_draft` permissions on
-   the Entry, and the pinned `revision_id` still belongs to the Entry.
+   the Entry (plus live `edit_own`/`edit_any` when a bound candidate snapshot is
+   present), and the pinned `revision_id` still belongs to the Entry.
 3. Marks `consumed_at_ms = now` atomically (`WHERE consumed_at_ms IS NULL AND
    revoked_at_ms IS NULL`) so concurrent exchanges of one grant can never
-   double-consume.
-4. Appends a secret-free `preview.exchange` audit event (`actor_id` = frontend
-   service principal, `target_kind: "preview_grant"`, `target_id: grant_id`,
-   `revision_id`, `scope_kind: "entry"`, `scope_id: entry_id`).
-5. Projects the exact pinned revision using the shared delivery JSON structure:
+   double-consume, atomically deletes any bound `preview_snapshots` row, and
+   purges expired snapshots in the Space (`expires_at_ms <= now`). Even if an
+   authenticated service caller presents an expired or denied secret, expired
+   snapshots in its Space are still purged before returning uniform `404`.
+4. Appends a secret-free, candidate-content-free `preview.exchange` audit event
+   (`actor_id` = frontend service principal, `target_kind: "preview_grant"`,
+   `target_id: grant_id`, `revision_id`, `scope_kind: "entry"`, `scope_id:
+   entry_id`).
+5. Projects the bound unsaved candidate snapshot (when present, with
+   `published_at_ms: null` and `revision_id` set to `base_revision_id`) or the
+   exact pinned saved revision using the shared delivery JSON structure:
    - Respects [field visibility policies](schemas.md#per-field-visibility-writeability-and-delivery-policy)
      (stripping all `public: false` fields and any field unreadable by the
      issuing principal).
@@ -218,9 +292,29 @@ bearer token, no query string, and no request body.
 - Requires scoped `preview` or `admin` authority on `{id}` (inherited from an
   ancestor Entry or the Space, or granted directly on `{id}`).
 - Revocation is idempotent: the first call sets `revoked_at_ms` to the current
-  clock time and appends one secret-free `preview.revoke` audit event; repeated
-  calls return the exact same `200 OK` payload without updating `revoked_at_ms`
-  or duplicating audit rows.
+  clock time, atomically deletes any bound `preview_snapshots` row, and appends
+  one secret-free `preview.revoke` audit event; repeated calls return the exact
+  same `200 OK` payload without updating `revoked_at_ms` or duplicating audit
+  rows.
+
+## Restart-safe expiry cleanup
+
+Unsaved snapshot expiration timestamps (`expires_at_ms`) are persisted in
+SQLite rather than held in process memory, so cleanup survives server restarts:
+
+- **Opportunistic cleanup**: Every preview grant issuance and preview exchange
+  (including authenticated attempts against expired grants) deletes expired
+  snapshots (`expires_at_ms <= now`) in the authenticated Space.
+- **Local CLI cleanup**: Operators and scheduled local maintenance tasks can
+  purge expired snapshots across all Spaces or one Space deterministically:
+
+```sh
+./sanguine jobs clean-previews
+./sanguine jobs clean-previews --space "$SPACE"
+```
+
+Both commands print `{"purged_snapshots":<count>}` and exit `0` (or `2` if
+`--space` is invalid or does not exist).
 - Returns `Cache-Control: private, no-store` with:
 
 ```json
@@ -238,13 +332,15 @@ bearer token, no query string, and no request body.
 
 | Status | Code | When |
 | --- | --- | --- |
-| `400` | `bad_request` / `malformed_json` / `unexpected_body` | Invalid JSON, missing/wrong-type field, unknown key, out-of-range `expand`, any query string (including `?secret=...`) on preview routes, or non-empty body on `DELETE`. |
+| `400` | `bad_request` / `malformed_json` / `unexpected_body` | Invalid JSON, missing/wrong-type field, unknown key, supplying both or neither of `revision_id`/`candidate`, out-of-range `expand`, any query string (including `?secret=...`) on preview routes, or non-empty body on `DELETE`. |
+| `400` | Schema/draft validation codes (`invalid_draft`, `missing_required`, `invalid_rich_text`, `invalid_entry_ref`, etc.) | Invalid unsaved `candidate` title, slug, schema constraint, Composition/nested Part, `rich_text`, or Entry reference (`path: "/candidate/..."`). |
 | `400` | `unknown_audience` (`path: "/audience"`) | Audience not configured for this Space, or its configured `principal_id` is missing, disabled, or not a `service` principal (issuance only). |
 | `400` | `invalid_ttl` (`path: "/ttl_seconds"`) | `ttl_seconds < 1` or `ttl_seconds > 300` (issuance only). |
 | `401` | `unauthorized` | Missing, malformed, expired, revoked, or disabled bearer credential (`WWW-Authenticate: Bearer`). |
-| `403` | `forbidden` | Wrong token scope (for example `manage`/`delivery`/`identity` on `/v1/preview/exchange`, or `preview` on `/v1/manage/*` or `/v1/delivery/*`), or caller lacks required `preview`/`admin` action on management preview routes. |
+| `403` | `forbidden` / `field_forbidden` | Wrong token scope (for example `manage`/`delivery`/`identity` on `/v1/preview/exchange`, or `preview` on `/v1/manage/*` or `/v1/delivery/*`), caller lacks required `preview`/`edit`/`admin` action on management preview routes, or candidate attempts to modify a hidden or read-only field (`field_forbidden` with `path: "/candidate/content/..."`). |
 | `404` | `not_found` | On management routes: Entry, `revision_id`, or `grant_id` missing, cross-Entry, cross-Space, or hidden. On `POST /v1/preview/exchange`: uniform response for unknown, expired, revoked, consumed, wrong-audience, cross-Space, disabled-issuer, or issuer-permission-revoked grants. |
-| `413` | `expansion_limit` / `response_too_large` | Preview reference expansion exceeds `50` unique targets or `1 MiB` serialized response bytes. |
+| `409` | `version_conflict` / `entry_archived` | Candidate `base_revision_id` or `expected_version` does not match the Entry's current draft head, or Entry is archived. |
+| `413` | `candidate_too_large` / `body_too_large` / `expansion_limit` / `response_too_large` | Unsaved `candidate` exceeds the `262144`-byte (256 KiB) cap (`path: "/candidate"`), HTTP request body exceeds `SANGUINE_MAX_BODY_BYTES`, or preview reference expansion exceeds `50` unique targets or `1 MiB` serialized response bytes. |
 | `415` | `unsupported_media_type` | Non-JSON `Content-Type` on `POST`. |
 | `429` | `rate_limited` | Authentication failure budget exhausted. |
 
@@ -382,6 +478,31 @@ with tempfile.TemporaryDirectory() as tmp:
                 raise AssertionError("expected replay failure")
             except urllib.error.HTTPError as err:
                 assert err.code == 404
+
+            # Issue and exchange an unsaved candidate preview without creating a new revision.
+            cand_resp = srv.request("POST", f"/v1/manage/entries/{entry['id']}/previews", json.dumps({
+                "candidate": {
+                    "base_revision_id": entry["draft_revision_id"],
+                    "expected_version": entry["version"],
+                    "title": "Unsaved Candidate v2",
+                    "content": {"title": "Unsaved Candidate v2", "reading_minutes": 6, "featured": True, "category": "release", "author": {"name": "Admin"}},
+                },
+                "audience": "web",
+                "ttl_seconds": 120,
+            }).encode("utf-8"), hdrs)
+            assert cand_resp.status == 201, cand_resp.body
+            cand_handoff = urllib.request.Request(
+                f"http://127.0.0.1:{fe_port}/preview-handoff",
+                data=urllib.parse.urlencode({"secret": cand_resp.json()["secret"]}).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(cand_handoff, timeout=5) as rendered:
+                assert rendered.status == 200 and "<h1>Unsaved Candidate v2</h1>" in rendered.read().decode("utf-8")
+
+            revs = srv.request("GET", f"/v1/manage/entries/{entry['id']}/revisions", b"", {"Authorization": f"Bearer {manage_token}"})
+            assert len(revs.json()["items"]) == 1
+            assert json.loads(cli("jobs", "clean-previews", "--space", space)) == {"purged_snapshots": 0}
             print("PREVIEW EXCHANGE EXAMPLE OK")
     finally:
         frontend.shutdown()

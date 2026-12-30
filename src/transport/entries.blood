@@ -409,7 +409,7 @@ priv fn entries_request(
             lease_request(mut db, actor, req, request_id)?
         },
         PREVIEW_ISSUE | PREVIEW_REVOKE => {
-            preview_request(mut db, preview_audiences, actor, req, request_id)?
+            preview_request(mut db, registry, preview_audiences, actor, req, request_id)?
         },
         REVISION_LIST | REVISION_GET | REVISION_DIFF | REVISION_RESTORE => {
             let .Some(entry_id) = req.param(0) else { fail EntryHttpError.Fault(.NotFound, "") }
@@ -508,6 +508,9 @@ priv fn entries_api(
         EntryHttpError.Custom { status, code, path } => fail .Custom { status, code, path },
         sanguine.entries.PreviewError.InvalidAudience => fail .Custom { status: 400, code: "unknown_audience", path: "/audience" },
         sanguine.entries.PreviewError.InvalidTtl => fail .Custom { status: 400, code: "invalid_ttl", path: "/ttl_seconds" },
+        sanguine.entries.PreviewError.CandidateTooLarge => fail .Custom { status: 413, code: "candidate_too_large", path: "/candidate" },
+        sanguine.entries.PreviewError.InvalidCandidateTitle => fail .Custom { status: 400, code: "invalid_draft", path: "/candidate/title" },
+        sanguine.entries.PreviewError.InvalidCandidateSlug => fail .Custom { status: 400, code: "invalid_draft", path: "/candidate/slug" },
         sanguine.entries.PreviewError.GrantDenied => fail .Fault(.NotFound, ""),
         sanguine.entries.PreviewError.Platform => fail .Fault(.Internal, ""),
         sanguine.entries.Error.Missing => fail .Fault(.NotFound, ""),

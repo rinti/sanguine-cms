@@ -1917,6 +1917,59 @@ test("stdio MCP server issues and idempotently revokes short-lived preview grant
   assert.equal(expanded.content.body.length, 1);
   assert.equal(expanded.content.body[0].value.target_id, pubCallout.id);
 
+  // Unsaved candidate preview grant via MCP: issue, verify zero new revisions, exchange, and verify replay/stale base.
+  const currentStory = await call(adminMcp, "get_entry", { id: story.id });
+  const revsBefore = await call(adminMcp, "list_entry_revisions", { id: story.id });
+  await call(
+    adminMcp,
+    "issue_preview_grant",
+    {
+      id: story.id,
+      audience: "web",
+      candidate: {
+        base_revision_id: currentStory.draft_revision_id,
+        expected_version: currentStory.version + 1,
+        title: "Stale Candidate",
+        content: { title: "Stale Candidate", reading_minutes: 5, featured: false, category: "guide", author: { name: "Admin" } },
+      },
+    },
+    "version_conflict",
+    409,
+  );
+  const candGrant = await call(adminMcp, "issue_preview_grant", {
+    id: story.id,
+    audience: "web",
+    ttl_seconds: 60,
+    candidate: {
+      base_revision_id: currentStory.draft_revision_id,
+      expected_version: currentStory.version,
+      title: "Unsaved MCP Candidate",
+      content: {
+        title: "Unsaved MCP Candidate",
+        reading_minutes: 9,
+        featured: true,
+        category: "release",
+        editorial_status: "embargoed",
+        author: { name: "Admin", internal_email: "secret@example.com" },
+      },
+    },
+  });
+  previewMcp.secrets.push(candGrant.secret);
+  const revsAfter = await call(adminMcp, "list_entry_revisions", { id: story.id });
+  assert.equal(revsAfter.items.length, revsBefore.items.length);
+
+  const candExchanged = await call(previewMcp, "exchange_preview_grant", { secret: candGrant.secret });
+  assert.equal(candExchanged.id, story.id);
+  assert.equal(candExchanged.revision_id, currentStory.draft_revision_id);
+  assert.equal(candExchanged.title, "Unsaved MCP Candidate");
+  assert.equal(candExchanged.published_at_ms, null);
+  assert.equal(candExchanged.content.title, "Unsaved MCP Candidate");
+  assert.equal(candExchanged.content.reading_minutes, 9);
+  assert.equal(candExchanged.content.editorial_status, undefined);
+  assert.equal(candExchanged.content.author.internal_email, undefined);
+  await call(previewMcp, "exchange_preview_grant", { secret: candGrant.secret }, "not_found", 404);
+
   assert.ok(!previewMcp.rawStderr.join("").includes(exGrant.secret));
   assert.ok(!previewMcp.rawStderr.join("").includes(hubGrant.secret));
+  assert.ok(!previewMcp.rawStderr.join("").includes(candGrant.secret));
 });

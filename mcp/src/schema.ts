@@ -60,6 +60,26 @@ function validateNode(
         }
       }
 
+      if (schema.oneOf && schema.oneOf.length > 0) {
+        let matched = 0;
+        for (const branch of schema.oneOf) {
+          const okBranch = branch.required.every(
+            (reqKey) => Object.prototype.hasOwnProperty.call(value, reqKey) && value[reqKey] !== undefined,
+          );
+          if (okBranch) {
+            matched += 1;
+          }
+        }
+        if (matched !== 1) {
+          const choices = schema.oneOf.map((b) => b.required.join("+")).join(" or ");
+          return {
+            ok: false,
+            path,
+            message: `Provide exactly one of: ${choices}`,
+          };
+        }
+      }
+
       for (const key of Object.keys(value)) {
         if (!Object.prototype.hasOwnProperty.call(props, key)) {
           if (schema.additionalProperties === false) {
