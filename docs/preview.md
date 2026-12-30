@@ -558,3 +558,31 @@ with tempfile.TemporaryDirectory() as tmp:
         frontend.server_close()
 PY
 ```
+
+## Headless Blood client example
+
+For a compiled Blood server-to-server client that exercises
+`POST /v1/preview/exchange` alongside published delivery discovery, typed
+Composition/`rich_text`/asset traversal, `If-None-Match` (`304`) revalidation,
+and `401`/`404` error handling, see
+[src/examples/headless_client.blood](../src/examples/headless_client.blood) and
+the [headless Blood client section in the delivery guide](delivery.md#headless-blood-client-example).
+
+Provide `SANGUINE_API_URL`, `SANGUINE_DELIVERY_TOKEN`,
+`SANGUINE_PREVIEW_TOKEN`, and the one-time `SANGUINE_PREVIEW_SECRET` via
+environment variables (never command arguments or URLs):
+
+```sh
+SANGUINE_API_URL=http://127.0.0.1:8080 \
+SANGUINE_DELIVERY_TOKEN="$DELIVERY_TOKEN" \
+SANGUINE_PREVIEW_TOKEN="$PREVIEW_TOKEN" \
+SANGUINE_PREVIEW_SECRET="$PREVIEW_SECRET" \
+blood run sanguine.example.headless_client.main
+```
+
+The client submits `{"secret": "...", "expand": 1}` to
+`POST /v1/preview/exchange` using `SANGUINE_PREVIEW_TOKEN`, asserts
+`Cache-Control: private, no-store` and `X-Request-ID`, decodes the returned
+draft JSON without rendering HTML, and redacts all credentials and secrets
+from diagnostics. Run `python3 -B tests/test_contract.py -v` to verify the
+example, OpenAPI schema conformance, and zero secret leakage end to end.

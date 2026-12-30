@@ -1,0 +1,1031 @@
+namespace sanguine.example.headless_client
+
+// Runnable headless Blood client example for the Sanguine HTTP API.
+//
+// Run against a live Sanguine server with injected environment credentials:
+//   SANGUINE_API_URL=http://127.0.0.1:8080 \
+//   SANGUINE_DELIVERY_TOKEN="$DELIVERY_TOKEN" \
+//   SANGUINE_PREVIEW_TOKEN="$PREVIEW_TOKEN" \
+//   SANGUINE_PREVIEW_SECRET="$PREVIEW_SECRET" \
+//   blood run sanguine.example.headless_client.main
+//
+// Optional:
+//   SANGUINE_ARTICLE_PATH=/guide  (defaults to the first public path returned by /v1/delivery/entries)
+//
+// Strictly JSON-only: never renders HTML, never sends an Origin header, and never logs credentials
+// or preview secrets to stdout or stderr.
+
+pub struct ClientConfig {
+    pub api_url: str,
+    pub delivery_token: str,
+    pub preview_token: str,
+    pub preview_secret: str,
+    pub article_path: Option<str> = .None,
+}
+
+pub enum ClientFailure {
+    InvalidConfig { reason: str },
+    Transport { step: str, reason: str },
+    UnexpectedStatus { step: str, expected: u16, actual: u16 },
+    ContractViolation { step: str, reason: str },
+}
+
+@derive(std.Json)
+pub struct ApiErrorDetail {
+    pub code: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+pub struct ApiFailure {
+    pub error: ApiErrorDetail,
+}
+
+@derive(std.Json)
+priv struct PreviewExchangeRequest {
+    secret: str,
+    expand: u64,
+}
+
+@derive(std.Json)
+pub struct EntryHeader {
+    pub id: str,
+    pub space_id: str,
+    pub entry_type: str,
+    pub schema_version: i64,
+    pub slug: str,
+    pub path: Option<str>,
+    pub title: str,
+    pub published_at_ms: Option<i64>,
+    pub revision_id: str,
+    pub requested_locale: str,
+    pub resolved_locale: str,
+    pub available_locales: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct PartNode {
+    pub entry_id: str,
+    pub part_id: str,
+    pub kind: str,
+    pub depth: u64,
+    pub nested_parts: u64,
+    pub field_path: str,
+}
+
+@derive(std.Json)
+pub struct RichTextSummary {
+    pub entry_id: str,
+    pub field_path: str,
+    pub blocks: u64,
+    pub text_nodes: u64,
+    pub marks: Vec<str>,
+    pub entry_links: Vec<str>,
+    pub external_links: Vec<str>,
+    pub image_blocks: u64,
+    pub plain_text: str,
+}
+
+@derive(std.Json)
+pub struct AssetVariantMeta {
+    pub preset: str,
+    pub mime_type: str,
+    pub url: str,
+}
+
+@derive(std.Json)
+pub struct AssetNode {
+    pub entry_id: str,
+    pub field_path: str,
+    pub asset_id: str,
+    pub mime_type: str,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub alt_text: str,
+    pub attribution: str,
+    pub source_version: i64,
+    pub preset: Option<str>,
+    pub variants: Vec<AssetVariantMeta>,
+}
+
+@derive(std.Json)
+pub struct TraversalSummary {
+    pub parts: Vec<PartNode>,
+    pub max_part_depth: u64,
+    pub rich_text: Vec<RichTextSummary>,
+    pub assets: Vec<AssetNode>,
+}
+
+@derive(std.Json)
+pub struct DiscoverySummary {
+    pub items_count: u64,
+    pub next_cursor: Option<str>,
+    pub list_included_count: u64,
+    pub list_etag: str,
+    pub list_cache_control: str,
+    pub resolved_path: str,
+    pub resolved: EntryHeader,
+    pub resolved_included_count: u64,
+    pub resolve_etag: str,
+    pub resolve_cache_control: str,
+}
+
+@derive(std.Json)
+pub struct PreviewSummary {
+    pub status: u16,
+    pub cache_control: str,
+    pub entry: EntryHeader,
+    pub included_count: u64,
+    pub traversal: TraversalSummary,
+}
+
+@derive(std.Json)
+pub struct RevalidationSummary {
+    pub status: u16,
+    pub body_bytes: u64,
+    pub etag_matched: bool,
+    pub cache_control: str,
+}
+
+@derive(std.Json)
+pub struct ErrorCheck {
+    pub status: u16,
+    pub code: str,
+    pub path: str,
+    pub www_authenticate: Option<str>,
+}
+
+@derive(std.Json)
+pub struct ErrorHandlingSummary {
+    pub unauthorized: ErrorCheck,
+    pub not_found: ErrorCheck,
+}
+
+@derive(std.Json)
+pub struct HeadlessContractReport {
+    pub discovery: DiscoverySummary,
+    pub traversal: TraversalSummary,
+    pub preview: PreviewSummary,
+    pub revalidation: RevalidationSummary,
+    pub errors: ErrorHandlingSummary,
+}
+
+priv fn has_control_or_space(value: str) -> bool {
+    for c in value.chars() {
+        if c <= 32 || c == 127 { return true }
+    }
+    false
+}
+
+priv fn is_loopback_http(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let rest = url[7..url.len()].clone()
+    let host = if rest.starts_with("[::1]") {
+        "[::1]"
+    } else {
+        match (try rest.find(":")) {
+            .Ok(idx) => rest[0..idx].clone(),
+            .Err(_) => rest,
+        }
+    }
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+pub fn validate_api_url(raw: str) -> str fails { ClientFailure } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_control_or_space(trimmed) {
+        fail .InvalidConfig { reason: "SANGUINE_API_URL must be a valid http(s) origin without whitespace" }
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        fail .InvalidConfig { reason: "SANGUINE_API_URL must start with http:// or https://" }
+    }
+    if trimmed.contains("@") || trimmed.contains("?") || trimmed.contains("#") {
+        fail .InvalidConfig { reason: "SANGUINE_API_URL must not contain credentials, query, or fragment" }
+    }
+    let clean = trimmed.clone()
+    while clean.ends_with("/") {
+        clean = clean[0..(clean.len() - 1)].clone()
+    }
+    if clean == "http:" || clean == "https:" || clean == "http:/" || clean == "https:/" {
+        fail .InvalidConfig { reason: "SANGUINE_API_URL is missing host" }
+    }
+    if clean.starts_with("http://") && !is_loopback_http(clean) {
+        fail .InvalidConfig { reason: "plain http:// SANGUINE_API_URL is restricted to loopback hosts (127.0.0.1, localhost, [::1])" }
+    }
+    clean
+}
+
+pub fn validate_secret_token(name: str, raw: str) -> str fails { ClientFailure } {
+    if raw.is_empty() || has_control_or_space(raw) {
+        fail .InvalidConfig { reason: "$name must be non-empty without whitespace or control characters" }
+    }
+    raw.clone()
+}
+
+pub fn load_config() -> ClientConfig needs { std.sys.Env } fails { ClientFailure } {
+    let raw_url = std.sys.Env.var("SANGUINE_API_URL") ?? ""
+    let raw_delivery = std.sys.Env.var("SANGUINE_DELIVERY_TOKEN") ?? ""
+    let raw_preview = std.sys.Env.var("SANGUINE_PREVIEW_TOKEN") ?? ""
+    let raw_secret = std.sys.Env.var("SANGUINE_PREVIEW_SECRET") ?? ""
+    let raw_path = std.sys.Env.var("SANGUINE_ARTICLE_PATH")
+    let article_path: Option<str> = match raw_path {
+        .Some(p) if !p.is_empty() => {
+            if has_control_or_space(p) {
+                fail .InvalidConfig { reason: "SANGUINE_ARTICLE_PATH contains whitespace or control characters" }
+            }
+            .Some(p)
+        },
+        _ => .None,
+    }
+    ClientConfig {
+        api_url: validate_api_url(raw_url)?,
+        delivery_token: validate_secret_token("SANGUINE_DELIVERY_TOKEN", raw_delivery)?,
+        preview_token: validate_secret_token("SANGUINE_PREVIEW_TOKEN", raw_preview)?,
+        preview_secret: validate_secret_token("SANGUINE_PREVIEW_SECRET", raw_secret)?,
+        article_path,
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 65 + (n - 10) }
+}
+
+priv fn percent_encode_query(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(value) {
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn obj_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let i: u64 = 0
+            while i < keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+                i += 1
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn req_str(v: std.json.Value, key: str, step: str) -> str fails { ClientFailure } {
+    let .Some(fv) = obj_field(v, key) else {
+        fail .ContractViolation { step: step.clone(), reason: "missing string field '$key'" }
+    }
+    let .Some(s) = fv.as_str() else {
+        fail .ContractViolation { step: step.clone(), reason: "field '$key' is not a string" }
+    }
+    s
+}
+
+priv fn opt_str(v: std.json.Value, key: str, step: str) -> Option<str> fails { ClientFailure } {
+    let .Some(fv) = obj_field(v, key) else { return .None }
+    if fv.is_null() { return .None }
+    let .Some(s) = fv.as_str() else {
+        fail .ContractViolation { step: step.clone(), reason: "field '$key' is not string or null" }
+    }
+    .Some(s)
+}
+
+priv fn req_i64(v: std.json.Value, key: str, step: str) -> i64 fails { ClientFailure } {
+    let .Some(fv) = obj_field(v, key) else {
+        fail .ContractViolation { step: step.clone(), reason: "missing integer field '$key'" }
+    }
+    let .Some(n) = fv.as_i64() else {
+        fail .ContractViolation { step: step.clone(), reason: "field '$key' is not an integer" }
+    }
+    n
+}
+
+priv fn opt_i64(v: std.json.Value, key: str, step: str) -> Option<i64> fails { ClientFailure } {
+    let .Some(fv) = obj_field(v, key) else { return .None }
+    if fv.is_null() { return .None }
+    let .Some(n) = fv.as_i64() else {
+        fail .ContractViolation { step: step.clone(), reason: "field '$key' is not integer or null" }
+    }
+    .Some(n)
+}
+
+priv fn req_str_array(v: std.json.Value, key: str, step: str) -> Vec<str> fails { ClientFailure } {
+    let .Some(fv) = obj_field(v, key) else {
+        fail .ContractViolation { step: step.clone(), reason: "missing array field '$key'" }
+    }
+    let out: Vec<str> = []
+    match fv {
+        .List { items } => {
+            let i: u64 = 0
+            while i < items.len() {
+                let .Some(s) = items[i].as_str() else {
+                    fail .ContractViolation { step: step.clone(), reason: "non-string element in '$key'" }
+                }
+                out.push(s)
+                i += 1
+            }
+        },
+        _ => fail .ContractViolation { step: step.clone(), reason: "field '$key' is not an array" },
+    }
+    out
+}
+
+priv fn decode_entry_header(v: std.json.Value, step: str) -> EntryHeader fails { ClientFailure } {
+    EntryHeader {
+        id: req_str(v, "id", step)?,
+        space_id: req_str(v, "space_id", step)?,
+        entry_type: req_str(v, "type", step)?,
+        schema_version: req_i64(v, "schema_version", step)?,
+        slug: req_str(v, "slug", step)?,
+        path: opt_str(v, "path", step)?,
+        title: req_str(v, "title", step)?,
+        published_at_ms: opt_i64(v, "published_at_ms", step)?,
+        revision_id: req_str(v, "revision_id", step)?,
+        requested_locale: req_str(v, "requested_locale", step)?,
+        resolved_locale: req_str(v, "resolved_locale", step)?,
+        available_locales: req_str_array(v, "available_locales", step)?,
+    }
+}
+
+priv fn push_unique(mut list: Vec<str>, value: str) {
+    if !list.contains(value) { list.push(value.clone()) }
+}
+
+priv fn is_public_asset_object(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let has_id = match obj_field(v, "asset_id") { .Some(x) => x.is_str(), .None => false }
+    let has_mime = match obj_field(v, "mime_type") { .Some(x) => x.is_str(), .None => false }
+    let has_ver = match obj_field(v, "source_version") { .Some(x) => x.is_number(), .None => false }
+    let has_variants = match obj_field(v, "variants") { .Some(x) => x.is_array(), .None => false }
+    has_id && has_mime && has_ver && has_variants
+}
+
+priv fn decode_asset_node(entry_id: str, field_path: str, v: std.json.Value, step: str) -> AssetNode fails { ClientFailure } {
+    let variants: Vec<AssetVariantMeta> = []
+    if obj_field(v, "variants") is .Some(.List { items }) {
+        let i: u64 = 0
+        while i < items.len() {
+            let item = items[i]
+            variants.push(AssetVariantMeta {
+                preset: req_str(item, "preset", step)?,
+                mime_type: req_str(item, "mime_type", step)?,
+                url: req_str(item, "url", step)?,
+            })
+            i += 1
+        }
+    }
+    AssetNode {
+        entry_id: entry_id.clone(),
+        field_path: field_path.clone(),
+        asset_id: req_str(v, "asset_id", step)?,
+        mime_type: req_str(v, "mime_type", step)?,
+        width: opt_i64(v, "width", step)?,
+        height: opt_i64(v, "height", step)?,
+        alt_text: req_str(v, "alt_text", step)?,
+        attribution: req_str(v, "attribution", step)?,
+        source_version: req_i64(v, "source_version", step)?,
+        preset: opt_str(v, "preset", step)?,
+        variants,
+    }
+}
+
+priv fn is_rich_text_doc(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let ver_ok = match obj_field(v, "version") {
+        .Some(n) => (n.as_i64() ?? 0) == 1,
+        .None => false,
+    }
+    let blocks_ok = match obj_field(v, "blocks") {
+        .Some(b) => b.is_array(),
+        .None => false,
+    }
+    ver_ok && blocks_ok
+}
+
+priv fn is_composition_part(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let has_id = match obj_field(v, "id") { .Some(x) => x.is_str(), .None => false }
+    let has_kind = match obj_field(v, "kind") { .Some(x) => x.is_str(), .None => false }
+    let has_val = match obj_field(v, "value") { .Some(x) => x.is_object(), .None => false }
+    has_id && has_kind && has_val
+}
+
+priv fn is_composition_array(items: buf<std.json.Value>) -> bool {
+    if items.len() == 0 { return false }
+    let i: u64 = 0
+    while i < items.len() {
+        if !is_composition_part(items[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn walk_rich_inline(
+    node: std.json.Value,
+    mut summary: RichTextSummary,
+) {
+    let kind = match obj_field(node, "type") {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+    match kind {
+        "text" => {
+            summary.text_nodes += 1
+            if obj_field(node, "text") is .Some(t) {
+                if t.as_str() is .Some(s) { summary.plain_text.push(s) }
+            }
+            if obj_field(node, "marks") is .Some(.List { items }) {
+                let i: u64 = 0
+                while i < items.len() {
+                    if items[i].as_str() is .Some(ms) { push_unique(mut summary.marks, ms) }
+                    i += 1
+                }
+            }
+        },
+        "entry_link" => {
+            if obj_field(node, "target_id") is .Some(t) {
+                if t.as_str() is .Some(tid) { push_unique(mut summary.entry_links, tid) }
+            }
+            if obj_field(node, "children") is .Some(.List { items }) {
+                let i: u64 = 0
+                while i < items.len() {
+                    walk_rich_inline(items[i], mut summary)
+                    i += 1
+                }
+            }
+        },
+        "link" => {
+            if obj_field(node, "href") is .Some(h) {
+                if h.as_str() is .Some(href) { push_unique(mut summary.external_links, href) }
+            }
+            if obj_field(node, "children") is .Some(.List { items }) {
+                let i: u64 = 0
+                while i < items.len() {
+                    walk_rich_inline(items[i], mut summary)
+                    i += 1
+                }
+            }
+        },
+        _ => {
+            if obj_field(node, "children") is .Some(.List { items }) {
+                let i: u64 = 0
+                while i < items.len() {
+                    walk_rich_inline(items[i], mut summary)
+                    i += 1
+                }
+            }
+        },
+    }
+}
+
+priv fn walk_rich_block(
+    entry_id: str,
+    block_path: str,
+    block: std.json.Value,
+    mut summary: RichTextSummary,
+    mut assets: Vec<AssetNode>,
+    step: str,
+) fails { ClientFailure } {
+    summary.blocks += 1
+    let kind = match obj_field(block, "type") {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+    if kind == "image" {
+        summary.image_blocks += 1
+        if is_public_asset_object(block) {
+            assets.push(decode_asset_node(entry_id, block_path, block, step)?)
+        }
+        return
+    }
+    if obj_field(block, "children") is .Some(.List { items }) {
+        let i: u64 = 0
+        while i < items.len() {
+            let child = items[i]
+            let child_kind = match obj_field(child, "type") {
+                .Some(x) => x.as_str() ?? "",
+                .None => "",
+            }
+            let is_block = child_kind == "paragraph" || child_kind == "heading" ||
+                child_kind == "bullet_list" || child_kind == "ordered_list" ||
+                child_kind == "list_item" || child_kind == "blockquote" || child_kind == "image"
+            if is_block {
+                walk_rich_block(entry_id, "$block_path/$i", child, mut summary, mut assets, step)?
+            } else {
+                walk_rich_inline(child, mut summary)
+            }
+            i += 1
+        }
+    }
+    if (kind == "paragraph" || kind == "heading") && !summary.plain_text.is_empty() && !summary.plain_text.ends_with("\n") {
+        summary.plain_text.push("\n")
+    }
+}
+
+priv fn walk_content_value(
+    entry_id: str,
+    path: str,
+    v: std.json.Value,
+    part_depth: u64,
+    mut out: TraversalSummary,
+    step: str,
+) -> u64 fails { ClientFailure } {
+    if is_public_asset_object(v) {
+        out.assets.push(decode_asset_node(entry_id, path, v, step)?)
+        return 0
+    }
+    if is_rich_text_doc(v) {
+        let rt = RichTextSummary {
+            entry_id: entry_id.clone(),
+            field_path: path.clone(),
+            blocks: 0,
+            text_nodes: 0,
+            marks: [],
+            entry_links: [],
+            external_links: [],
+            image_blocks: 0,
+            plain_text: "",
+        }
+        if obj_field(v, "blocks") is .Some(.List { items }) {
+            let i: u64 = 0
+            while i < items.len() {
+                walk_rich_block(entry_id, "$path/blocks/$i", items[i], mut rt, mut out.assets, step)?
+                i += 1
+            }
+        }
+        rt.plain_text = rt.plain_text.trim()
+        out.rich_text.push(rt)
+        return 0
+    }
+    match v {
+        .List { items } => {
+            if is_composition_array(items) {
+                let total: u64 = 0
+                let i: u64 = 0
+                while i < items.len() {
+                    let item = items[i]
+                    let pid = req_str(item, "id", step)?
+                    let kind = req_str(item, "kind", step)?
+                    let part_path = "$path/$i"
+                    if part_depth > out.max_part_depth { out.max_part_depth = part_depth }
+                    let idx = out.parts.len()
+                    out.parts.push(PartNode {
+                        entry_id: entry_id.clone(),
+                        part_id: pid,
+                        kind,
+                        depth: part_depth,
+                        nested_parts: 0,
+                        field_path: part_path.clone(),
+                    })
+                    let nested: u64 = 0
+                    if obj_field(item, "value") is .Some(val_obj) {
+                        nested = walk_content_value(entry_id, "$part_path/value", val_obj, part_depth + 1, mut out, step)?
+                    }
+                    out.parts[idx].nested_parts = nested
+                    total += 1 + nested
+                    i += 1
+                }
+                return total
+            }
+            let total: u64 = 0
+            let i: u64 = 0
+            while i < items.len() {
+                total += walk_content_value(entry_id, "$path/$i", items[i], part_depth, mut out, step)?
+                i += 1
+            }
+            total
+        },
+        .Object { keys, values } => {
+            let total: u64 = 0
+            let i: u64 = 0
+            while i < keys.len() {
+                let k = keys[i]
+                total += walk_content_value(entry_id, "$path/$k", values[i], part_depth, mut out, step)?
+                i += 1
+            }
+            total
+        },
+        _ => 0,
+    }
+}
+
+pub fn traverse_entry_content(
+    entry_val: std.json.Value,
+    mut seen_entries: Set<str>,
+    mut out: TraversalSummary,
+    step: str,
+) fails { ClientFailure } {
+    let eid = req_str(entry_val, "id", step)?
+    if !seen_entries.insert(eid.clone()) { return }
+    if obj_field(entry_val, "content") is .Some(content) {
+        let _ = walk_content_value(eid, "/content", content, 0, mut out, step)?
+    }
+}
+
+priv fn traverse_included(
+    payload: std.json.Value,
+    mut seen_entries: Set<str>,
+    mut out: TraversalSummary,
+    step: str,
+) -> u64 fails { ClientFailure } {
+    let count: u64 = 0
+    if obj_field(payload, "included") is .Some(.Object { keys, values }) {
+        let i: u64 = 0
+        while i < keys.len() {
+            traverse_entry_content(values[i], mut seen_entries, mut out, step)?
+            count += 1
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn exec_request(req: http.ClientRequest, step: str) -> http.ClientResponse
+    needs { http.Client } fails { ClientFailure } {
+    http.Client.execute(req) catch {
+        err => fail .Transport { step: step.clone(), reason: err.describe() },
+    }
+}
+
+priv fn parse_json_response(resp: http.ClientResponse, step: str) -> std.json.Value fails { ClientFailure } {
+    std.json.Value.parse_bytes(resp.bytes()) catch {
+        _ => fail .ContractViolation { step: step.clone(), reason: "response body is not valid UTF-8 JSON" },
+    }
+}
+
+priv fn require_header(resp: http.ClientResponse, name: str, step: str) -> str fails { ClientFailure } {
+    let .Some(val) = resp.header(name) else {
+        fail .ContractViolation { step: step.clone(), reason: "missing required response header '$name'" }
+    }
+    val
+}
+
+pub fn run_contract_workflow(cfg: ClientConfig) -> HeadlessContractReport
+    needs { http.Client } fails { ClientFailure } {
+    let traversal = TraversalSummary { parts: [], max_part_depth: 0, rich_text: [], assets: [] }
+    let seen_entries: Set<str> = Set.new()
+
+    // 1a. Discover published articles via /v1/delivery/entries?expand=2&limit=20
+    let list_url = "${cfg.api_url}/v1/delivery/entries?expand=2&limit=20"
+    let list_req = http.ClientRequest.get(list_url)
+        .with_bearer(cfg.delivery_token) catch {
+            _ => fail .InvalidConfig { reason: "invalid delivery bearer token header" },
+        }
+    let list_resp = exec_request(list_req, "delivery_list")?
+    if list_resp.status != 200 {
+        fail .UnexpectedStatus { step: "delivery_list", expected: 200, actual: list_resp.status }
+    }
+    let list_etag = require_header(list_resp, "ETag", "delivery_list")?
+    let list_cc = require_header(list_resp, "Cache-Control", "delivery_list")?
+    let _ = require_header(list_resp, "X-Request-ID", "delivery_list")?
+    let list_doc = parse_json_response(list_resp, "delivery_list")?
+    let next_cursor = opt_str(list_doc, "next_cursor", "delivery_list")?
+    let items_count: u64 = 0
+    let first_path: Option<str> = .None
+    let .Some(.List { items }) = obj_field(list_doc, "items") else {
+        fail .ContractViolation { step: "delivery_list", reason: "missing items array" }
+    }
+    let idx: u64 = 0
+    while idx < items.len() {
+        let item = items[idx]
+        items_count += 1
+        traverse_entry_content(item, mut seen_entries, mut traversal, "delivery_list")?
+        if first_path.is_none() {
+            if opt_str(item, "path", "delivery_list")? is .Some(p) {
+                if !p.is_empty() { first_path = .Some(p) }
+            }
+        }
+        idx += 1
+    }
+    let list_included_count = traverse_included(list_doc, mut seen_entries, mut traversal, "delivery_list")?
+
+    let target_path = match cfg.article_path {
+        .Some(p) => p.clone(),
+        .None => match first_path {
+            .Some(p) => p,
+            .None => fail .ContractViolation { step: "delivery_list", reason: "no published entry with a public path found" },
+        },
+    }
+
+    // 1b. Resolve canonical public path with expand=2
+    let encoded_path = percent_encode_query(target_path)
+    let resolve_url = "${cfg.api_url}/v1/delivery/resolve?path=$encoded_path&expand=2"
+    let resolve_req = http.ClientRequest.get(resolve_url)
+        .with_bearer(cfg.delivery_token) catch {
+            _ => fail .InvalidConfig { reason: "invalid delivery bearer token header" },
+        }
+    let resolve_resp = exec_request(resolve_req, "delivery_resolve")?
+    if resolve_resp.status != 200 {
+        fail .UnexpectedStatus { step: "delivery_resolve", expected: 200, actual: resolve_resp.status }
+    }
+    let resolve_etag = require_header(resolve_resp, "ETag", "delivery_resolve")?
+    let resolve_cc = require_header(resolve_resp, "Cache-Control", "delivery_resolve")?
+    let _ = require_header(resolve_resp, "X-Request-ID", "delivery_resolve")?
+    let resolve_doc = parse_json_response(resolve_resp, "delivery_resolve")?
+    let resolved_header = decode_entry_header(resolve_doc, "delivery_resolve")?
+    traverse_entry_content(resolve_doc, mut seen_entries, mut traversal, "delivery_resolve")?
+    let resolved_included_count = traverse_included(resolve_doc, mut seen_entries, mut traversal, "delivery_resolve")?
+
+    // 3. Server-to-server POST /v1/preview/exchange for a draft preview grant
+    let preview_url = "${cfg.api_url}/v1/preview/exchange"
+    let preview_req = http.ClientRequest.post(preview_url)
+        .with_bearer(cfg.preview_token) catch {
+            _ => fail .InvalidConfig { reason: "invalid preview bearer token header" },
+        }
+    let preview_req = preview_req.with_json(PreviewExchangeRequest {
+        secret: cfg.preview_secret.clone(),
+        expand: 1,
+    })
+    let preview_resp = exec_request(preview_req, "preview_exchange")?
+    if preview_resp.status != 200 {
+        fail .UnexpectedStatus { step: "preview_exchange", expected: 200, actual: preview_resp.status }
+    }
+    let preview_cc = require_header(preview_resp, "Cache-Control", "preview_exchange")?
+    if !preview_cc.contains("private") || !preview_cc.contains("no-store") {
+        fail .ContractViolation { step: "preview_exchange", reason: "preview response missing private, no-store Cache-Control" }
+    }
+    let _ = require_header(preview_resp, "X-Request-ID", "preview_exchange")?
+    let preview_doc = parse_json_response(preview_resp, "preview_exchange")?
+    let preview_header = decode_entry_header(preview_doc, "preview_exchange")?
+    let preview_traversal = TraversalSummary { parts: [], max_part_depth: 0, rich_text: [], assets: [] }
+    let preview_seen: Set<str> = Set.new()
+    traverse_entry_content(preview_doc, mut preview_seen, mut preview_traversal, "preview_exchange")?
+    let preview_included_count = traverse_included(preview_doc, mut preview_seen, mut preview_traversal, "preview_exchange")?
+
+    // 4a. Conditional If-None-Match (304) revalidation
+    let reval_req = http.ClientRequest.get(resolve_url)
+        .with_bearer(cfg.delivery_token) catch {
+            _ => fail .InvalidConfig { reason: "invalid delivery bearer token header" },
+        }
+    let reval_req = reval_req.with_header("If-None-Match", resolve_etag) catch {
+        _ => fail .ContractViolation { step: "revalidation", reason: "invalid ETag header value" },
+    }
+    let reval_resp = exec_request(reval_req, "revalidation")?
+    if reval_resp.status != 304 {
+        fail .UnexpectedStatus { step: "revalidation", expected: 304, actual: reval_resp.status }
+    }
+    let reval_etag = require_header(reval_resp, "ETag", "revalidation")?
+    let reval_cc = require_header(reval_resp, "Cache-Control", "revalidation")?
+    let reval_bytes = reval_resp.bytes().len()
+    if reval_bytes != 0 {
+        fail .ContractViolation { step: "revalidation", reason: "304 response must have empty body" }
+    }
+
+    // 4b. Representative 401 Unauthorized handling (invalid bearer token)
+    let unauth_req = http.ClientRequest.get("${cfg.api_url}/v1/delivery/entries")
+        .with_bearer("invalid-headless-client-probe-token") catch {
+            _ => fail .ContractViolation { step: "error_401", reason: "failed to construct probe header" },
+        }
+    let unauth_resp = exec_request(unauth_req, "error_401")?
+    if unauth_resp.status != 401 {
+        fail .UnexpectedStatus { step: "error_401", expected: 401, actual: unauth_resp.status }
+    }
+    let www_auth = unauth_resp.header("WWW-Authenticate")
+    let unauth_body = unauth_resp.json<ApiFailure>() catch {
+        _ => fail .ContractViolation { step: "error_401", reason: "401 response body did not match Failure schema" },
+    }
+
+    // 4c. Representative 404 Not Found handling (unknown public path)
+    let missing_req = http.ClientRequest.get("${cfg.api_url}/v1/delivery/resolve?path=%2Fnonexistent-contract-path")
+        .with_bearer(cfg.delivery_token) catch {
+            _ => fail .InvalidConfig { reason: "invalid delivery bearer token header" },
+        }
+    let missing_resp = exec_request(missing_req, "error_404")?
+    if missing_resp.status != 404 {
+        fail .UnexpectedStatus { step: "error_404", expected: 404, actual: missing_resp.status }
+    }
+    let missing_body = missing_resp.json<ApiFailure>() catch {
+        _ => fail .ContractViolation { step: "error_404", reason: "404 response body did not match Failure schema" },
+    }
+
+    HeadlessContractReport {
+        discovery: DiscoverySummary {
+            items_count,
+            next_cursor,
+            list_included_count,
+            list_etag,
+            list_cache_control: list_cc,
+            resolved_path: target_path,
+            resolved: resolved_header,
+            resolved_included_count,
+            resolve_etag: resolve_etag.clone(),
+            resolve_cache_control: resolve_cc,
+        },
+        traversal,
+        preview: PreviewSummary {
+            status: preview_resp.status,
+            cache_control: preview_cc,
+            entry: preview_header,
+            included_count: preview_included_count,
+            traversal: preview_traversal,
+        },
+        revalidation: RevalidationSummary {
+            status: reval_resp.status,
+            body_bytes: reval_bytes,
+            etag_matched: reval_etag == resolve_etag,
+            cache_control: reval_cc,
+        },
+        errors: ErrorHandlingSummary {
+            unauthorized: ErrorCheck {
+                status: unauth_resp.status,
+                code: unauth_body.error.code,
+                path: unauth_body.error.path,
+                www_authenticate: www_auth,
+            },
+            not_found: ErrorCheck {
+                status: missing_resp.status,
+                code: missing_body.error.code,
+                path: missing_body.error.path,
+                www_authenticate: .None,
+            },
+        },
+    }
+}
+
+priv fn redact_text(raw: str, cfg: ClientConfig) -> str {
+    let out = raw.clone()
+    if !cfg.delivery_token.is_empty() { out = out.replace(cfg.delivery_token, "[REDACTED]") }
+    if !cfg.preview_token.is_empty() { out = out.replace(cfg.preview_token, "[REDACTED]") }
+    if !cfg.preview_secret.is_empty() { out = out.replace(cfg.preview_secret, "[REDACTED]") }
+    out
+}
+
+priv fn describe_failure(err: ClientFailure) -> (u8, str) {
+    match err {
+        .InvalidConfig { reason } => (2, "headless-client config error: $reason"),
+        .Transport { step, reason } => (1, "headless-client transport error at $step: $reason"),
+        .UnexpectedStatus { step, expected, actual } => {
+            (1, "headless-client unexpected status at $step: expected $expected, got $actual")
+        },
+        .ContractViolation { step, reason } => (1, "headless-client contract error at $step: $reason"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let cfg = load_config() catch {
+            err => {
+                let (code, msg) = describe_failure(err)
+                std.sys.Stdio.eprintln(msg)
+                return code
+            },
+        }
+        let loopback = is_loopback_http(cfg.api_url)
+        let reactor_cfg = http.ClientReactorConfig {
+            allow_http: loopback,
+            allow_private_ips: loopback,
+            max_idle_per_host: 0,
+        }
+        provide { http.Client.Reactor(reactor_cfg) } {
+            let report = run_contract_workflow(cfg) catch {
+                err => {
+                    let (code, msg) = describe_failure(err)
+                    std.sys.Stdio.eprintln(redact_text(msg, cfg))
+                    return code
+                },
+            }
+            let out = std.json.encode(report)
+            std.sys.Stdio.write_out("$out\n") catch {
+                _ => {
+                    std.sys.Stdio.eprintln("headless-client failed to write report to stdout")
+                    return 1
+                },
+            }
+            0
+        }
+    }
+}
+
+test "headless client validates API URL, redacts secrets, and rejects credentials or query parameters" {
+    let .Ok(ok) = try validate_api_url("http://127.0.0.1:8080/") else {
+        assert false
+        return
+    }
+    assert ok == "http://127.0.0.1:8080"
+    assert (try validate_api_url("https://cms.example.com")).is_ok()
+    assert (try validate_api_url("http://cms.example.com")).is_err()
+    assert (try validate_api_url("http://user:pass@127.0.0.1:8080")).is_err()
+    assert (try validate_api_url("http://127.0.0.1:8080?token=secret")).is_err()
+    assert (try validate_api_url("ftp://127.0.0.1:8080")).is_err()
+    assert (try validate_secret_token("SANGUINE_DELIVERY_TOKEN", "")).is_err()
+    assert (try validate_secret_token("SANGUINE_DELIVERY_TOKEN", "bad token")).is_err()
+    let cfg = ClientConfig {
+        api_url: "http://127.0.0.1:8080",
+        delivery_token: "deliv-secret-123",
+        preview_token: "prev-token-456",
+        preview_secret: "grant-secret-789",
+    }
+    let scrubbed = redact_text("err deliv-secret-123 prev-token-456 grant-secret-789", cfg)
+    assert !scrubbed.contains("deliv-secret-123")
+    assert !scrubbed.contains("prev-token-456")
+    assert !scrubbed.contains("grant-secret-789")
+}
+
+test "headless client traverses nested Composition Parts, rich_text nodes, and asset variant metadata" {
+    let sample = r#"{
+        "id": "entry_guide",
+        "space_id": "space_01",
+        "type": "linked_article",
+        "schema_version": 2,
+        "slug": "guide",
+        "path": "/guide",
+        "title": "Field guide",
+        "published_at_ms": 1735689600000,
+        "revision_id": "rev_1",
+        "requested_locale": "en",
+        "resolved_locale": "en",
+        "available_locales": ["en"],
+        "content": {
+            "title": "Field guide",
+            "cover": {
+                "asset_id": "asset_1",
+                "mime_type": "image/png",
+                "width": 1200,
+                "height": 800,
+                "alt_text": "Coastal trail",
+                "attribution": "Field Team",
+                "source_version": 1,
+                "preset": "hero",
+                "variants": [
+                    {"preset": "card", "mime_type": "image/webp", "url": "/v1/delivery/assets/asset_1/variants/card"},
+                    {"preset": "hero", "mime_type": "image/webp", "url": "/v1/delivery/assets/asset_1/variants/hero"}
+                ]
+            },
+            "sections": [
+                {
+                    "id": "grp_1",
+                    "kind": "group",
+                    "value": {
+                        "heading": "Resources",
+                        "items": [
+                            {
+                                "id": "card_1",
+                                "kind": "ref_card",
+                                "value": {
+                                    "entry": "entry_atlas",
+                                    "summary": {
+                                        "version": 1,
+                                        "blocks": [
+                                            {
+                                                "type": "paragraph",
+                                                "children": [
+                                                    {"type": "text", "text": "Read ", "marks": ["strong"]},
+                                                    {"type": "entry_link", "target_id": "entry_atlas", "children": [{"type": "text", "text": "atlas"}]},
+                                                    {"type": "text", "text": " and "},
+                                                    {"type": "link", "href": "https://example.org/ref", "children": [{"type": "text", "text": "notes", "marks": ["emphasis"]}]}
+                                                ]
+                                            },
+                                            {
+                                                "type": "image",
+                                                "asset_id": "asset_2",
+                                                "mime_type": "image/jpeg",
+                                                "width": 640,
+                                                "height": 480,
+                                                "alt_text": "Trail map",
+                                                "attribution": "Survey",
+                                                "source_version": 2,
+                                                "variants": [
+                                                    {"preset": "thumb", "mime_type": "image/webp", "url": "/v1/delivery/assets/asset_2/variants/thumb"}
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    }"#
+    let .Ok(parsed) = try std.json.Value.parse(sample) else {
+        assert false
+        return
+    }
+    let summary = TraversalSummary { parts: [], max_part_depth: 0, rich_text: [], assets: [] }
+    let seen: Set<str> = Set.new()
+    assert (try traverse_entry_content(parsed, mut seen, mut summary, "unit")).is_ok()
+    assert summary.parts.len() == 2
+    assert summary.parts[0].part_id == "grp_1" && summary.parts[0].depth == 0 && summary.parts[0].nested_parts == 1
+    assert summary.parts[1].part_id == "card_1" && summary.parts[1].depth == 1 && summary.parts[1].nested_parts == 0
+    assert summary.max_part_depth == 1
+    assert summary.rich_text.len() == 1
+    assert summary.rich_text[0].blocks == 2
+    assert summary.rich_text[0].image_blocks == 1
+    assert summary.rich_text[0].marks.contains("strong") && summary.rich_text[0].marks.contains("emphasis")
+    assert summary.rich_text[0].entry_links == ["entry_atlas"]
+    assert summary.rich_text[0].external_links == ["https://example.org/ref"]
+    assert summary.rich_text[0].plain_text == "Read atlas and notes"
+    assert summary.assets.len() == 2
+    assert summary.assets[0].asset_id == "asset_1" && summary.assets[0].variants.len() == 2
+    assert summary.assets[1].asset_id == "asset_2" && summary.assets[1].variants.len() == 1
+}

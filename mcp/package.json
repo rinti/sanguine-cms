@@ -12,7 +12,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "check:coverage": "node --disable-warning=ExperimentalWarning scripts/check-openapi-coverage.mjs",
+    "check:coverage": "node --disable-warning=ExperimentalWarning scripts/check-openapi-coverage.mjs --transport ../src/transport",
     "test": "npm run typecheck && npm run build && npm run check:coverage && node --test tests/*.test.mjs"
   },
   "devDependencies": {

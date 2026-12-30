@@ -819,3 +819,55 @@ test("MCP delivery tools and resources block path traversal, URI control bytes, 
   assert.ok(!errCall.result.content[0].text.includes(deliverySecret));
   assert.equal(fetchCalls, 1);
 });
+
+test("check-openapi-coverage --transport verifies 100% Blood transport route parity and rejects drift", async (t) => {
+  const transportDir = join(repoDir, "src", "transport");
+  const runCoverage = (args = []) =>
+    spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", coverageScript, ...args], {
+      cwd: mcpDir,
+      encoding: "utf8",
+    });
+
+  // Positive check against the live repository transport routes and OpenAPI contract.
+  const liveOk = runCoverage(["--transport", transportDir]);
+  assert.equal(liveOk.status, 0, liveOk.stderr);
+  assert.match(liveOk.stdout, /OpenAPI coverage OK: \d+\/\d+ non-HEAD operations mapped \(\d+ Blood transport routes verified\)/);
+
+  const dir = await mkdtemp(join(tmpdir(), "sanguine-transport-parity-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fakeTransport = join(dir, "transport");
+  await mkdir(fakeTransport, { recursive: true });
+  const apiBlood = await readFile(join(transportDir, "api.blood"), "utf8");
+
+  // Negative check 1: undocumented Blood route fails immediately
+  await writeFile(
+    join(fakeTransport, "api.blood"),
+    apiBlood.replace(
+      'builder.add(.Get, "/v1/health", HEALTH)?',
+      'builder.add(.Get, "/v1/health", HEALTH)?\n        builder.add(.Get, "/v1/manage/undocumented", UNDOCUMENTED)?',
+    ),
+  );
+  const undocRun = runCoverage(["--transport", fakeTransport]);
+  assert.equal(undocRun.status, 1);
+  assert.match(undocRun.stderr, /Undocumented Blood route GET \/v1\/manage\/undocumented/);
+
+  // Negative check 2: OpenAPI route unregistered in Blood transport fails immediately
+  await writeFile(
+    join(fakeTransport, "api.blood"),
+    apiBlood.replace('builder.add(.Get, "/v1/manage/spaces", SPACES)?', "// removed"),
+  );
+  const unregRun = runCoverage(["--transport", fakeTransport]);
+  assert.equal(unregRun.status, 1);
+  assert.match(unregRun.stderr, /Unregistered OpenAPI route GET \/v1\/manage\/spaces/);
+
+  // Negative check 3: Blood GET route missing HEAD in OpenAPI fails immediately
+  await writeFile(join(fakeTransport, "api.blood"), apiBlood);
+  const specWithoutHead = JSON.parse(await readFile(openapiFile, "utf8"));
+  delete specWithoutHead.paths["/v1/manage/locales"].head;
+  const noHeadFile = join(dir, "no-head.json");
+  await writeFile(noHeadFile, JSON.stringify(specWithoutHead, null, 2));
+  const noHeadRun = runCoverage(["--openapi", noHeadFile, "--transport", fakeTransport]);
+  assert.equal(noHeadRun.status, 1);
+  assert.match(noHeadRun.stderr, /Missing OpenAPI HEAD operation for Blood GET route '\/v1\/manage\/locales'/);
+});

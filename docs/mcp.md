@@ -374,8 +374,12 @@ Unknown resource URIs return JSON-RPC error `-32002`.
 
 `mcp/scripts/check-openapi-coverage.mjs` compares every non-HEAD operation
 (`operationId`, HTTP method and path) in [openapi.json](openapi.json) against
-the MCP tool catalog in `mcp/src/catalog.ts`. It exits non-zero on any missing,
-extra or mismatched operation.
+the MCP tool catalog in `mcp/src/catalog.ts`. When passed
+`--transport ../src/transport` (the default for `npm run check:coverage`), it
+also compares every route registered via `builder.add(...)` in
+`src/transport/*.blood` against both `docs/openapi.json` (including a matching
+`HEAD` operation for every Blood `GET` route) and `mcp/src/catalog.ts`, failing
+immediately on any unregistered, undocumented, or unmapped route.
 
 Run it manually from `mcp/`:
 
@@ -383,8 +387,12 @@ Run it manually from `mcp/`:
 npm run check:coverage
 ```
 
-You can also pass `--openapi <path>` to verify another OpenAPI file. The local
-`.githooks/pre-commit` hook enforces three rules automatically:
+You can also pass `--openapi <path>` or `--transport <dir>` to verify another
+OpenAPI file or transport directory. From the repository root, run
+`python3 -B tests/test_contract.py -v` to verify full route parity, OpenAPI
+3.1.0 schema conformance on live success and failure responses, the headless
+Blood client example, zero HTML rendering, and zero credential logging. The
+local `.githooks/pre-commit` hook enforces three rules automatically:
 
 1. Changes to `src/`, `package.blood` or `mcp/` require staged documentation
    under `docs/`.

@@ -70,11 +70,20 @@ inside a field name.
 | 404 | Unknown route or unavailable policy record |
 | 405 | Known method unavailable on this route. Check the Allow header. |
 | 408 | Incomplete request by the deadline |
-| 409 | Stale policy version, conflicting change or last administrator |
-| 413 | Body or chunked wire limit exceeded |
+| 409 | Stale version, active edit lease (`lease_held` / `stale_lease`, rather than 423), conflicting change or last administrator |
+| 413 | Body, candidate snapshot, expansion target or chunked wire limit exceeded |
 | 415 | Unsupported media type, charset or encoding |
-| 429 | Authentication throttled. Retry after the indicated delay. |
+| 422 | Content schema validation, rich text, Composition, reference or media error |
+| 429 | Authentication throttled. Retry after the `Retry-After` delay. |
 | 500 | Internal failure, including unavailable identity storage |
+
+The [OpenAPI 3.1.0 contract](openapi.json) defines three bearer security
+schemes (`bearer` for `/v1/manage/*`, `deliveryBearer` for `/v1/delivery/*`,
+and `previewBearer` for `/v1/preview/exchange`), matching `HEAD` operations for
+every `GET` route, concrete JSON examples for every JSON request and 2xx
+response, and required response headers (`X-Request-ID`, `Cache-Control`,
+`X-Content-Type-Options`, plus `ETag` on delivery/schema routes, `Retry-After`
+on `429`, `Allow` on `405`, and `WWW-Authenticate` on `401`).
 
 Register each method and pattern with a unique ID in `Api.routes` in
 [src/transport/api.blood](../src/transport/api.blood). The router compiles
@@ -92,6 +101,8 @@ and permission to open IPv4 and IPv6 loopback sockets.
 ```sh
 blood test src/transport/api_tests.blood
 python3 -B tests/test_transport.py -v
+python3 -B tests/test_contract.py -v
+(cd mcp && npm run check:coverage)
 ```
 
 [The harness](../tests/local_http.py) starts the built CLI on a temporary

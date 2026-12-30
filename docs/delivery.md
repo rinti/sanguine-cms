@@ -631,10 +631,57 @@ with local_server() as server:
 PY
 ```
 
+## Headless Blood client example
+
+A runnable headless Blood client lives in
+[src/examples/headless_client.blood](../src/examples/headless_client.blood).
+It connects strictly over HTTP using injected environment credentials, never
+sends an `Origin` header, never renders HTML, and never logs bearer tokens or
+preview secrets to stdout or stderr. Plain `http://` is restricted to loopback
+hosts (`127.0.0.1`, `localhost`, `[::1]`); remote deployments require `https://`.
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `SANGUINE_API_URL` | Yes | Base `http://` (loopback only) or `https://` origin without embedded credentials, query string, or fragment. |
+| `SANGUINE_DELIVERY_TOKEN` | Yes | Space-bound `delivery`-scoped service bearer token. |
+| `SANGUINE_PREVIEW_TOKEN` | Yes | Space-bound `preview`-scoped service bearer token for `POST /v1/preview/exchange`. |
+| `SANGUINE_PREVIEW_SECRET` | Yes | One-time grant secret issued via `POST /v1/manage/entries/{id}/previews`. |
+| `SANGUINE_ARTICLE_PATH` | No | Canonical public path to resolve (defaults to the first public `path` discovered from `/v1/delivery/entries`). |
+
+Run it against a live Sanguine server:
+
+```sh
+SANGUINE_API_URL=http://127.0.0.1:8080 \
+SANGUINE_DELIVERY_TOKEN="$DELIVERY_TOKEN" \
+SANGUINE_PREVIEW_TOKEN="$PREVIEW_TOKEN" \
+SANGUINE_PREVIEW_SECRET="$PREVIEW_SECRET" \
+blood run sanguine.example.headless_client.main
+```
+
+The example prints a single JSON report to stdout covering four contract steps:
+
+1. Public article discovery via `GET /v1/delivery/entries?expand=2&limit=20`
+   and `GET /v1/delivery/resolve?path=...&expand=2`, verifying `ETag`,
+   `Cache-Control: public, no-cache`, and `X-Request-ID`.
+2. Typed recursive traversal of nested Composition Parts (tracking depth and
+   nested Part counts), `rich_text` nodes (blocks, marks, internal
+   `entry_link` targets, external links, image blocks, and plain text), and
+   released asset variant metadata (`preset`, `mime_type`, `url`).
+3. Server-to-server `POST /v1/preview/exchange` for a draft preview grant,
+   verifying `Cache-Control: private, no-store` and traversing the returned
+   draft content.
+4. Conditional `If-None-Match` (`304 Not Modified`, empty body, matching
+   `ETag`) revalidation and representative error handling (`401 unauthorized`
+   with `WWW-Authenticate: Bearer`, and `404 not_found`).
+
+Invalid configuration exits `2`; transport or contract failures exit `1` with
+redacted diagnostics on stderr.
+
 Run `blood test`, `python3 -B tests/test_delivery.py`,
 `python3 -B tests/test_delivery_browse.py`,
 `python3 -B tests/test_delivery_links.py`,
 `python3 -B tests/test_media_links.py`,
 `python3 -B tests/test_search.py`,
-`python3 -B tests/test_webhooks.py` and
+`python3 -B tests/test_webhooks.py`,
+`python3 -B tests/test_contract.py -v` and
 `(cd mcp && npm test)` for the regression suite.

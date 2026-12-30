@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TOOLS } from "../src/catalog.ts";
 
@@ -15,6 +15,8 @@ const NON_HEAD_METHODS = new Set([
   "trace",
 ]);
 
+const TRANSPORT_ROUTE_RE = /builder\.add\(\s*(?:http\.Method)?\.([A-Za-z]+)\s*,\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)\s*\)/g;
+
 function defaultOpenApiPath() {
   return fileURLToPath(new URL("../../docs/openapi.json", import.meta.url));
 }
@@ -23,14 +25,66 @@ function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function extractTransportRoutes(transportDir) {
+  const errors = [];
+  const routes = new Map();
+  const getPaths = new Set();
+
+  let entries;
+  try {
+    entries = readdirSync(transportDir).sort();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      routes,
+      getPaths,
+      errors: [`Failed to read transport directory '${transportDir}': ${message}`],
+    };
+  }
+
+  for (const name of entries) {
+    if (!name.endsWith(".blood") || name.endsWith("_tests.blood")) {
+      continue;
+    }
+    const filePath = join(transportDir, name);
+    const source = readFileSync(filePath, "utf8");
+    TRANSPORT_ROUTE_RE.lastIndex = 0;
+    let match;
+    while ((match = TRANSPORT_ROUTE_RE.exec(source)) !== null) {
+      const method = match[1].toUpperCase();
+      const routePath = match[2];
+      const handler = match[3];
+      const routeKey = `${method} ${routePath}`;
+      if (routes.has(routeKey)) {
+        const prev = routes.get(routeKey);
+        errors.push(`Duplicate transport route ${routeKey} (${prev.file} and ${name}).`);
+        continue;
+      }
+      routes.set(routeKey, { method, path: routePath, handler, file: name });
+      if (method === "GET") {
+        getPaths.add(routePath);
+      }
+    }
+  }
+
+  if (routes.size === 0 && errors.length === 0) {
+    errors.push(`No Blood HTTP routes found in '${transportDir}'.`);
+  }
+
+  return { routes, getPaths, errors };
+}
+
 export function extractOpenApiOperations(spec) {
   const errors = [];
   const byId = new Map();
   const byRoute = new Map();
+  const headPaths = new Set();
 
   if (!isPlainObject(spec) || !isPlainObject(spec.paths)) {
     return {
       byId,
+      byRoute,
+      headPaths,
       errors: ["OpenAPI document must contain a top-level 'paths' object."],
     };
   }
@@ -46,7 +100,11 @@ export function extractOpenApiOperations(spec) {
     const keys = Object.keys(pathItem).sort();
     for (const rawKey of keys) {
       const lower = rawKey.toLowerCase();
-      if (lower === "head" || !NON_HEAD_METHODS.has(lower)) {
+      if (lower === "head") {
+        headPaths.add(routePath);
+        continue;
+      }
+      if (!NON_HEAD_METHODS.has(lower)) {
         continue;
       }
 
@@ -83,10 +141,14 @@ export function extractOpenApiOperations(spec) {
     }
   }
 
-  return { byId, errors };
+  return { byId, byRoute, headPaths, errors };
 }
 
-export function checkOpenApiCoverage({ openapiPath = defaultOpenApiPath(), tools = TOOLS } = {}) {
+export function checkOpenApiCoverage({
+  openapiPath = defaultOpenApiPath(),
+  tools = TOOLS,
+  transportDir = null,
+} = {}) {
   const errors = [];
 
   let spec;
@@ -184,16 +246,57 @@ export function checkOpenApiCoverage({ openapiPath = defaultOpenApiPath(), tools
 
   errors.push(...missing.sort(), ...extra.sort(), ...mismatched.sort());
 
+  let transportCount = null;
+  if (transportDir !== null) {
+    const transport = extractTransportRoutes(transportDir);
+    errors.push(...transport.errors);
+    transportCount = transport.routes.size;
+
+    const undocumented = [];
+    for (const [routeKey, route] of transport.routes.entries()) {
+      if (!extracted.byRoute.has(routeKey)) {
+        undocumented.push(
+          `Undocumented Blood route ${routeKey} (${route.handler} in ${route.file}) missing from OpenAPI.`,
+        );
+      }
+      if (!toolsByRoute.has(routeKey)) {
+        undocumented.push(
+          `Unmapped Blood route ${routeKey} (${route.handler} in ${route.file}) missing from MCP tools.`,
+        );
+      }
+    }
+
+    const unregistered = [];
+    for (const [routeKey, op] of extracted.byRoute.entries()) {
+      if (!transport.routes.has(routeKey)) {
+        unregistered.push(
+          `Unregistered OpenAPI route ${routeKey} (operationId '${op.operationId}') missing from src/transport/.`,
+        );
+      }
+    }
+
+    const missingHead = [];
+    for (const getPath of Array.from(transport.getPaths).sort()) {
+      if (!extracted.headPaths.has(getPath)) {
+        missingHead.push(`Missing OpenAPI HEAD operation for Blood GET route '${getPath}'.`);
+      }
+    }
+
+    errors.push(...undocumented.sort(), ...unregistered.sort(), ...missingHead.sort());
+  }
+
   return {
     ok: errors.length === 0,
     openapiCount: extracted.byId.size,
     toolCount: toolsById.size,
+    transportCount,
     errors,
   };
 }
 
 function parseArgs(argv) {
   let openapiPath = defaultOpenApiPath();
+  let transportDir = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--openapi") {
@@ -203,11 +306,18 @@ function parseArgs(argv) {
       }
       openapiPath = resolve(next);
       i += 1;
+    } else if (arg === "--transport") {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error("Missing value for --transport");
+      }
+      transportDir = resolve(next);
+      i += 1;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { openapiPath };
+  return { openapiPath, transportDir };
 }
 
 function main() {
@@ -220,7 +330,10 @@ function main() {
     process.exit(2);
   }
 
-  const result = checkOpenApiCoverage({ openapiPath: args.openapiPath });
+  const result = checkOpenApiCoverage({
+    openapiPath: args.openapiPath,
+    transportDir: args.transportDir,
+  });
   if (!result.ok) {
     process.stderr.write("OpenAPI-to-MCP coverage check failed:\n");
     for (const err of result.errors) {
@@ -229,8 +342,10 @@ function main() {
     process.exit(1);
   }
 
+  const transportNote =
+    result.transportCount === null ? "" : ` (${result.transportCount} Blood transport routes verified)`;
   process.stdout.write(
-    `OpenAPI coverage OK: ${result.toolCount}/${result.openapiCount} non-HEAD operations mapped.\n`,
+    `OpenAPI coverage OK: ${result.toolCount}/${result.openapiCount} non-HEAD operations mapped${transportNote}.\n`,
   );
 }
 
