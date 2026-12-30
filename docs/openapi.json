@@ -1636,6 +1636,34 @@
         }
       }
     },
+    "/v1/preview/exchange": {
+      "post": {
+        "operationId": "exchangePreviewGrant",
+        "summary": "Atomically exchange a single-use preview grant for the pinned Entry revision",
+        "description": "Requires a service bearer credential with preview scope bound to the grant's Space and configured audience principal. Accepts secret and optional expand (0..3) strictly in the JSON body; any query parameter (including secret) is rejected with 400. Verifies the SHA-256 digest in constant time, checks unconsumed/unrevoked/unexpired state, active issuing principal with current preview and view_draft permissions, and target revision binding inside one atomic SQLite write transaction, marks consumed_at_ms, and records a secret-free preview.exchange audit event. Returns the pinned revision using the shared delivery JSON shape with field visibility policies applied and public-only reference expansion. Returns identical 404 not_found responses for unknown, expired, revoked, consumed, wrong-audience, cross-Space, or issuer-revoked grants. Always returns Cache-Control: private, no-store.",
+        "security": [{"bearer": []}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExchangePreviewGrant"}}}},
+        "responses": {
+          "200": {
+            "description": "Pinned revision formatted with the shared delivery JSON structure (with optional public-only included map when expand > 0)",
+            "headers": {
+              "X-Request-ID": {"$ref": "#/components/headers/RequestId"},
+              "Cache-Control": {"schema": {"const": "private, no-store"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PreviewEntryResponse"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error"},
+          "401": {"$ref": "#/components/responses/Error"},
+          "403": {"$ref": "#/components/responses/Error"},
+          "404": {"$ref": "#/components/responses/Error"},
+          "413": {"$ref": "#/components/responses/Error"},
+          "415": {"$ref": "#/components/responses/Error"},
+          "429": {"$ref": "#/components/responses/Error"},
+          "500": {"$ref": "#/components/responses/Error"},
+          "default": {"$ref": "#/components/responses/Error"}
+        }
+      }
+    },
     "/v1/manage/entries/{id}/previews": {
       "post": {
         "operationId": "issuePreviewGrant",
@@ -2914,6 +2942,33 @@
           "audience": {"type": "string"},
           "expires_at_ms": {"type": "integer", "format": "int64"},
           "revoked_at_ms": {"type": "integer", "format": "int64"}
+        }
+      },
+      "ExchangePreviewGrant": {
+        "type": "object",
+        "required": ["secret"],
+        "additionalProperties": false,
+        "properties": {
+          "secret": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Opaque one-time preview grant secret delivered via JSON body only."},
+          "expand": {"type": "integer", "minimum": 0, "maximum": 3, "default": 0, "description": "Optional public-only reference expansion depth (0..3)."}
+        }
+      },
+      "PreviewEntryResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "space_id", "type", "schema_version", "slug", "path", "title", "published_at_ms", "revision_id", "content"],
+        "properties": {
+          "id": {"type": "string"},
+          "space_id": {"type": "string"},
+          "type": {"type": "string", "description": "Registered content type key"},
+          "schema_version": {"type": "integer", "minimum": 1},
+          "slug": {"type": "string"},
+          "path": {"type": ["string", "null"], "description": "Reserved public path, or null for unpublished or reusable Entries"},
+          "title": {"type": "string"},
+          "published_at_ms": {"type": ["integer", "null"], "format": "int64", "description": "UTC Unix milliseconds if the pinned revision is currently published, otherwise null"},
+          "revision_id": {"type": "string"},
+          "content": {"type": "object", "description": "Pinned revision content projected with public and issuer field visibility policies, with invisible references redacted"},
+          "included": {"$ref": "#/components/schemas/PublicIncludedMap"}
         }
       },
       "Failure": {

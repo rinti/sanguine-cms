@@ -48,7 +48,7 @@ server. Supply a Space ID with `--space` for every operation after creation.
 | `create-space` | `--locale en` | Creates a Space with an unpublished `index` root and empty JSON object authored by `local`. Prints the Space ID. Skip for an existing Space. |
 | `provision` | `--kind user --name Alice` or `--kind service --name Importer` | Creates an enabled principal and prints its ID. Names are unique within a Space, case sensitive, 1–128 UTF-8 bytes, without surrounding whitespace or ASCII controls. |
 | `first-admin` | `--principal ID` | Grants the [first Space administrator](policy.md#first-administrator) to an enabled user once. |
-| `issue` | `--principal ID --scope identity --ttl 300` | Creates an independent credential. Scope accepts `identity`, `manage` or service-only [`delivery`](delivery.md). |
+| `issue` | `--principal ID --scope identity --ttl 300` | Creates an independent credential. Scope accepts `identity`, `manage`, or service-only [`delivery`](delivery.md) and [`preview`](preview.md). |
 | `rotate` | `--credential ID --ttl 300` | Replaces one active credential atomically. Retains the principal, Space and scope. The old ID and token become unusable. |
 | `revoke` | `--credential ID` | Permanently invalidates one credential. Other credentials continue working. |
 | `disable` | `--principal ID` | Permanently disables the principal, blocking all its tokens, issuance and rotation. Fails if this would disable the last human Space administrator. |
@@ -74,8 +74,10 @@ fields. HEAD checks the same credential and omits the body. The Space,
 principal and scope come from the credential lookup. The `identity` scope
 only allows this lookup. The `manage` scope also passes the scope check
 for management operations, including [policy management](policy.md).
-Editorial actions require separate grants. The [delivery scope](delivery.md)
-allows only published reads and receives 403 on management routes.
+Editorial actions require separate grants. The [delivery scope](delivery.md) allows only published reads and receives
+403 on management or preview routes. The service-only [preview scope](preview.md)
+allows only `POST /v1/preview/exchange` and receives 403 on management and
+delivery routes.
 
 Missing, malformed, duplicate, expired, disabled, rotated and revoked
 credentials return 401 with `unauthorized` and a Bearer challenge.

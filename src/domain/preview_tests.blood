@@ -254,3 +254,255 @@ test "preview grants bind revision, audience, injected clock TTL, digest storage
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+priv fn preview_test_service_identity(space: str, principal: str, name: str, scope: str = "preview") -> sanguine.identity.Identity {
+    sanguine.identity.Identity {
+        space_id: space.clone(),
+        principal_id: principal.clone(),
+        kind: "service",
+        name: name.clone(),
+        credential_id: "cred-$principal",
+        scope: scope.clone(),
+        expires_ms: 999999999,
+    }
+}
+
+test "preview exchange enforces single-use, expiry, audience, issuer policy, field visibility, and public-only expansion" {
+    provide { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock.Test, std.sys.Random.Live } {
+        let db = sanguine.storage.Connection.memory()?
+        defer sanguine.storage.Connection.close(move db)
+        let reg = sanguine.schema.builtin_registry()?
+        let (space, root_id, admin, _, _) = setup_manage_space(mut db)?
+        let (other_space, other_root_id, other_admin, _, _) = setup_manage_space(mut db)?
+
+        let web_svc = sanguine.identity.provision(mut db, space, "service", "preview-web")?
+        let alt_svc = sanguine.identity.provision(mut db, space, "service", "preview-alt")?
+        let other_svc = sanguine.identity.provision(mut db, other_space, "service", "other-web")?
+        let previewer_id = sanguine.identity.provision(mut db, space, "user", "Previewer")?
+        let doomed_issuer_id = sanguine.identity.provision(mut db, space, "user", "DoomedIssuer")?
+
+        let pv = sanguine.policy.policy_version(mut db, space)?
+        preview_test_grant_action(mut db, admin, "space", space, previewer_id, "view_draft", pv)?
+        preview_test_grant_action(mut db, admin, "space", space, previewer_id, "preview", pv + 1)?
+        preview_test_grant_action(mut db, admin, "space", space, doomed_issuer_id, "view_draft", pv + 2)?
+        preview_test_grant_action(mut db, admin, "space", space, doomed_issuer_id, "preview", pv + 3)?
+
+        let previewer = preview_test_identity(space, previewer_id, "Previewer")
+        let doomed_issuer = preview_test_identity(space, doomed_issuer_id, "DoomedIssuer")
+        let web_actor = preview_test_service_identity(space, web_svc, "preview-web")
+        let alt_actor = preview_test_service_identity(space, alt_svc, "preview-alt")
+        let other_actor = preview_test_service_identity(other_space, other_svc, "other-web")
+
+        let audiences: Vec<sanguine.config.PreviewAudience> = [
+            sanguine.config.PreviewAudience {
+                audience: "web",
+                space_id: space.clone(),
+                principal_id: web_svc.clone(),
+                handoff_url: "https://preview.example.com/handoff",
+                origin: "https://preview.example.com",
+            },
+            sanguine.config.PreviewAudience {
+                audience: "alt",
+                space_id: space.clone(),
+                principal_id: alt_svc.clone(),
+                handoff_url: "https://alt.example.com/handoff",
+                origin: "https://alt.example.com",
+            },
+        ]
+
+        // Create an article with private/non-public fields, then save a newer draft after issuing.
+        let article = create_typed(
+            mut db, reg, Key { space_id: space.clone(), id: root_id.clone() }, "en", "article",
+            Draft {
+                slug: "pinned-story", title: "Pinned v1", author_id: admin.principal_id.clone(), created_ms: 100, schema_version: 1,
+                content: r#"{"title":"Pinned v1","reading_minutes":4,"featured":true,"category":"guide","editorial_status":"embargoed","internal_notes":"secret note","author":{"name":"Admin","internal_email":"admin@private.local"}}"#,
+            },
+        )?
+        let pinned_rev = article.draft_id.clone()
+
+        std.sys.Clock.TestControl.advance(std.time.millis(10000))
+        let grant_pinned = issue_preview_grant(
+            mut db, audiences, admin, article.key.id,
+            IssuePreviewInput { revision_id: pinned_rev.clone(), audience: "web", ttl_seconds: 60 },
+        )?
+
+        // Save a newer draft after grant issuance; exchange must still serve pinned_rev.
+        let updated = save_typed(
+            mut db, reg, article.key, article.version,
+            Draft {
+                slug: "pinned-story", title: "Newer v2", author_id: admin.principal_id.clone(), created_ms: 200, schema_version: 1,
+                content: r#"{"title":"Newer v2","reading_minutes":9,"featured":false,"category":"news","author":{"name":"Admin"}}"#,
+            },
+        )?
+        assert updated.draft_id != pinned_rev
+
+        // Wrong audience service in same Space and cross-Space service are denied without consuming.
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, alt_actor,
+                ExchangePreviewInput { secret: grant_pinned.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, other_actor,
+                ExchangePreviewInput { secret: grant_pinned.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // Non-preview scope fails with Error.Forbidden.
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences,
+                preview_test_service_identity(space, web_svc, "preview-web", "delivery"),
+                ExchangePreviewInput { secret: grant_pinned.secret.clone() })?
+            false
+        } catch { Error.Forbidden => true, _ => ? })
+
+        // Exchange at t = 69_999 ms (1ms before expires_at_ms = 70_000) succeeds!
+        std.sys.Clock.TestControl.advance(std.time.millis(59999))
+        let exchanged = exchange_preview_grant(
+            mut db, reg, audiences, web_actor,
+            ExchangePreviewInput { secret: grant_pinned.secret.clone() },
+            "req-ex-1",
+        )?
+        assert exchanged.contains("\"revision_id\":\"$pinned_rev\"")
+        assert exchanged.contains("\"title\":\"Pinned v1\"")
+        assert !exchanged.contains("Newer v2")
+        assert !exchanged.contains("editorial_status")
+        assert !exchanged.contains("embargoed")
+        assert !exchanged.contains("internal_notes")
+        assert !exchanged.contains("secret note")
+        assert !exchanged.contains("internal_email")
+        assert !exchanged.contains("admin@private.local")
+        assert !exchanged.contains("\"included\"")
+
+        // Replay is denied and exactly one preview.exchange audit event was recorded without secrets.
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: grant_pinned.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+        let ex_audits = db.query("""
+            SELECT target_kind, target_id, revision_id, actor_id, request_id
+            FROM audit_events WHERE space_id = ?1 AND action = 'preview.exchange'
+            """, [.Text(space.clone())])?
+        assert ex_audits.len() == 1
+        assert text(ex_audits[0][0])? == "preview_grant"
+        assert text(ex_audits[0][1])? == grant_pinned.grant_id
+        assert text(ex_audits[0][2])? == pinned_rev
+        assert text(ex_audits[0][3])? == web_svc
+        assert text(ex_audits[0][4])? == "req-ex-1"
+
+        // Expiry boundary: now == expires_at_ms is denied.
+        let grant_exp = issue_preview_grant(
+            mut db, audiences, previewer, article.key.id,
+            IssuePreviewInput { revision_id: pinned_rev.clone(), audience: "web", ttl_seconds: 10 },
+        )?
+        std.sys.Clock.TestControl.advance(std.time.millis(10000))
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: grant_exp.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // Revoked grant is denied.
+        let grant_rev = issue_preview_grant(
+            mut db, audiences, previewer, article.key.id,
+            IssuePreviewInput { revision_id: pinned_rev.clone(), audience: "web", ttl_seconds: 60 },
+        )?
+        let _ = revoke_preview_grant(mut db, previewer, article.key.id, grant_rev.grant_id)?
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: grant_rev.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // Unknown secret is denied.
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // Issuer permission revocation denies exchange.
+        let grant_perm = issue_preview_grant(
+            mut db, audiences, previewer, article.key.id,
+            IssuePreviewInput { revision_id: pinned_rev.clone(), audience: "web", ttl_seconds: 60 },
+        )?
+        let pv_now = sanguine.policy.policy_version(mut db, space)?
+        let _ = sanguine.policy.update(
+            mut db, admin,
+            sanguine.policy.Scope { kind: "space", id: space.clone() },
+            pv_now,
+            .Permission(sanguine.policy.Grant { subject: "principal", id: previewer_id.clone(), action: "preview" }, false),
+        )?
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: grant_perm.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // Disabled issuer denies exchange.
+        let grant_dis = issue_preview_grant(
+            mut db, audiences, doomed_issuer, article.key.id,
+            IssuePreviewInput { revision_id: pinned_rev.clone(), audience: "web", ttl_seconds: 60 },
+        )?
+        sanguine.identity.disable(mut db, space, doomed_issuer_id)?
+        assert (try {
+            let _ = exchange_preview_grant(mut db, reg, audiences, web_actor,
+                ExchangePreviewInput { secret: grant_dis.secret.clone() })?
+            false
+        } catch { PreviewError.GrantDenied => true, _ => ? })
+
+        // Public-only reference expansion: published target expands; unpublished draft and restricted targets are redacted!
+        let pub_callout = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "callout", slug: "pub-callout", title: "Public Callout",
+            content: r#"{"tone":"info","heading":"Public Heading","body":"Public Body"}"#,
+        })?
+        let _ = change_publication(mut db, reg, admin, pub_callout.id, .Publish, 1, pub_callout.draft_revision_id)?
+        let draft_callout = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "callout", slug: "draft-callout", title: "Secret Draft Callout",
+            content: r#"{"tone":"warning","heading":"Secret Heading","body":"Secret Body"}"#,
+        })?
+        let restricted_callout = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "callout", slug: "restricted-callout", title: "Restricted Callout",
+            content: r#"{"tone":"warning","heading":"Restricted Heading","body":"Restricted Body"}"#,
+        })?
+        let restricted_live = change_publication(mut db, reg, admin, restricted_callout.id, .Publish, 1, restricted_callout.draft_revision_id)?
+        let _ = set_restricted(mut db, Key { space_id: space.clone(), id: restricted_callout.id.clone() }, restricted_live.version, true)?
+
+        let hub_content = "{\"title\":\"Preview Hub\",\"body\":[{\"id\":\"p1\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${pub_callout.id}\"}},{\"id\":\"p2\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${draft_callout.id}\"}},{\"id\":\"p3\",\"kind\":\"reusable_ref\",\"value\":{\"target_id\":\"${restricted_callout.id}\"}}]}"
+        let hub = create_entry_managed(mut db, reg, admin, CreateEntryInput {
+            type_key: "reusable_article", slug: "preview-hub", title: "Preview Hub",
+            content: hub_content,
+        })?
+        // At expand=0, hidden targets are redacted and included is omitted.
+        let grant_expand0 = issue_preview_grant(
+            mut db, audiences, admin, hub.id,
+            IssuePreviewInput { revision_id: hub.draft_revision_id.clone(), audience: "web", ttl_seconds: 60 },
+        )?
+        let exchanged0 = exchange_preview_grant(
+            mut db, reg, audiences, web_actor,
+            ExchangePreviewInput { secret: grant_expand0.secret.clone(), expand: 0 },
+        )?
+        assert exchanged0.contains(pub_callout.id)
+        assert !exchanged0.contains(draft_callout.id)
+        assert !exchanged0.contains(restricted_callout.id)
+        assert !exchanged0.contains("\"included\"")
+
+        // At expand=1, only the published target expands into included; hidden targets stay redacted.
+        let grant_expand1 = issue_preview_grant(
+            mut db, audiences, admin, hub.id,
+            IssuePreviewInput { revision_id: hub.draft_revision_id.clone(), audience: "web", ttl_seconds: 60 },
+        )?
+        let expanded = exchange_preview_grant(
+            mut db, reg, audiences, web_actor,
+            ExchangePreviewInput { secret: grant_expand1.secret.clone(), expand: 1 },
+        )?
+        assert expanded.contains("\"included\":{\"${pub_callout.id}\":")
+        assert expanded.contains("\"Public Heading\"")
+        assert !expanded.contains(draft_callout.id)
+        assert !expanded.contains("Secret Heading")
+        assert !expanded.contains(restricted_callout.id)
+        assert !expanded.contains("Restricted Heading")
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

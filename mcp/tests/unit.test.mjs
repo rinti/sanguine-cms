@@ -340,7 +340,7 @@ test("check-openapi-coverage accepts repo spec, ignores HEAD, and rejects unmapp
   // Positive check on repo OpenAPI file
   const okRun = runCoverage();
   assert.equal(okRun.status, 0, okRun.stderr);
-  assert.match(okRun.stdout, /OpenAPI coverage OK: 65\/65/);
+  assert.match(okRun.stdout, /OpenAPI coverage OK: 66\/66/);
 
   const baseSpec = JSON.parse(await readFile(openapiFile, "utf8"));
 
@@ -624,4 +624,58 @@ test("preview grant tools validate arguments strictly and redact request/respons
   assert.ok(!errRes.result.content[0].text.includes(inlineSecret));
   assert.ok(!errRes.result.content[0].text.includes("othersecret"));
   assert.ok(!errRes.result.content[0].text.includes("manage-token-value"));
+
+  // Preview exchange requires SANGUINE_PREVIEW_TOKEN (no fallback to manage token), validates expand, and redacts secrets.
+  const missingPreview = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "sanguine_exchange_preview_grant",
+      arguments: { secret: inlineSecret },
+    },
+  });
+  assert.equal(missingPreview.result.isError, true);
+  const missingPayload = JSON.parse(missingPreview.result.content[0].text);
+  assert.equal(missingPayload.error.code, "missing_credential");
+  assert.ok(!missingPreview.result.content[0].text.includes(inlineSecret));
+
+  const previewConfig = parseConfig({
+    SANGUINE_API_URL: "http://127.0.0.1:8080",
+    SANGUINE_PREVIEW_TOKEN: "preview-service-token-value",
+  });
+  assert.equal(previewConfig.previewToken, "preview-service-token-value");
+  assert.ok(previewConfig.secrets.includes("preview-service-token-value"));
+  const previewServer = new McpServer(previewConfig, new SanguineHttpClient(previewConfig, fakeFetch), (msg) => logs.push(msg));
+  await previewServer.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+
+  for (const badExpand of [-1, 4, 1.5, "1"]) {
+    const res = await previewServer.handleMessage({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "sanguine_exchange_preview_grant",
+        arguments: { secret: inlineSecret, expand: badExpand },
+      },
+    });
+    assert.equal(res.result.isError, true);
+    const payload = JSON.parse(res.result.content[0].text);
+    assert.equal(payload.error.code, "invalid_arguments");
+    assert.equal(payload.error.path, "/expand");
+    assert.ok(!res.result.content[0].text.includes(inlineSecret));
+  }
+
+  const exErr = await previewServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: {
+      name: "sanguine_exchange_preview_grant",
+      arguments: { secret: inlineSecret, expand: 1 },
+    },
+  });
+  assert.equal(exErr.result.isError, true);
+  assert.ok(!exErr.result.content[0].text.includes(inlineSecret));
+  assert.ok(!exErr.result.content[0].text.includes("preview-service-token-value"));
 });

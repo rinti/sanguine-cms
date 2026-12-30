@@ -44,7 +44,7 @@ priv fn chunks(mut peer: http.Socket, mut rx: std.bytes.Bytes, start: u64, limit
     }
 }
 
-priv fn read_head(mut peer: http.Socket, deadline: u64) -> (std.bytes.Bytes, http.RequestHead, u64)
+priv fn read_head(mut peer: http.Socket, deadline: u64, mut is_preview: bool) -> (std.bytes.Bytes, http.RequestHead, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Fault } {
     let rx = std.bytes.Bytes.new()
     let scan: u64 = 0
@@ -54,6 +54,7 @@ priv fn read_head(mut peer: http.Socket, deadline: u64) -> (std.bytes.Bytes, htt
             .More => continue,
             .Refused { status, .. } => fail refusal(status),
             .Whole { head, end } => {
+                is_preview = is_preview_head(rx.view_of(), head)
                 if (try http.header(rx.view_of(), head, "Origin")).is_ok() { fail .OriginDenied }
                 if (try http.header(rx.view_of(), head, "Content-Encoding")).is_ok() { fail .UnsupportedMedia }
                 if has_duplicate_header(rx.view_of(), head, "Content-Type") { fail .BadRequest }
@@ -90,8 +91,9 @@ priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.confi
     let budget = cfg.request_timeout_ms * 1000000
     let deadline = std.sys.Clock.now() + budget
     let mode = http.BodyMode.Full
+    let is_preview = false
     let reply = try {
-        let (rx, head, end) = read_head(mut peer, deadline)?
+        let (rx, head, end) = read_head(mut peer, deadline, mut is_preview)?
         if is_asset_upload_head(rx.view_of(), head) {
             stream_asset_upload(mut peer, move rx, head, end, cfg, failures, id, deadline)?
         } else {
@@ -105,7 +107,8 @@ priv fn exchange(mut peer: http.Socket, router: http.Router, cfg: sanguine.confi
     let response = reply.with_header("X-Request-ID", id)
         .with_header("X-Content-Type-Options", "nosniff")
     if response.header("Cache-Control").is_none() {
-        response = response.with_header("Cache-Control", "no-store")
+        let cc = if is_preview { "private, no-store" } else { "no-store" }
+        response = response.with_header("Cache-Control", cc)
     }
     let tx = std.bytes.Bytes.new()
     http.write_response(mut tx, move response, http.date_header(std.sys.Clock.wall()), true, mode)

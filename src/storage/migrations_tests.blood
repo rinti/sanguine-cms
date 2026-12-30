@@ -613,3 +613,45 @@ test "preview grants upgrade adds Space-scoped grant table with revision and pri
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "preview service credentials upgrade widens scope constraint and preserves leases" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 19))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','root')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,locale,type_key,version,draft_id)
+                VALUES ('s','root',NULL,0,'','en','index',1,'r1')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,entry_id,id,type_key,slug,title,author_id,created_ms,schema_version,content)
+                VALUES ('s','root','r1','index','','Root','u',10,1,'{}')
+                """, [])?
+            let _ = tx.execute("INSERT INTO principals(space_id,id,kind,name,disabled) VALUES ('s','u','user','Editor',0), ('s','svc','service','Preview',0)", [])?
+            let _ = tx.execute("""
+                INSERT INTO credentials(space_id,id,principal_id,scope,digest,issued_ms,expires_ms,revoked)
+                VALUES ('s','c1','u','manage',hex(randomblob(32)),10,500,0),
+                       ('s','c2','svc','delivery',hex(randomblob(32)),10,500,0)
+                """, [])?
+            let _ = tx.execute("INSERT INTO entry_leases VALUES ('s','root','u','c1','g1',10,500)", [])?
+        }?
+        let before_creds = db.query("SELECT * FROM credentials ORDER BY id", [])?
+        let before_leases = db.query("SELECT * FROM entry_leases", [])?
+        let upgraded = apply(mut db, migrations())?
+        assert upgraded.version >= 20
+        assert db.query("SELECT * FROM credentials ORDER BY id", [])? == before_creds
+        assert db.query("SELECT * FROM entry_leases", [])? == before_leases
+        let _ = db.execute("""
+            INSERT INTO credentials(space_id,id,principal_id,scope,digest,issued_ms,expires_ms,revoked)
+            VALUES ('s','c3','svc','preview',hex(randomblob(32)),10,500,0)
+            """, [])?
+        assert (try db.execute("""
+            INSERT INTO credentials(space_id,id,principal_id,scope,digest,issued_ms,expires_ms,revoked)
+            VALUES ('s','c4','svc','unknown',hex(randomblob(32)),10,500,0)
+            """, [])) is .Err(.Constraint)
+        assert (try db.execute("DELETE FROM credentials WHERE id='c1'", [])) is .Err(.Constraint)
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

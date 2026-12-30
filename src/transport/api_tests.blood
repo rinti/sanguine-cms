@@ -238,3 +238,162 @@ test "preview grant endpoints enforce private no-store headers, strict bodies, a
         }
     }
 }
+
+test "preview exchange route enforces preview service scope, query rejection, anti-probing 404, and private no-store" {
+    provide { std.sys.Host, sanguine.storage.SQLite, sanguine.identity.Digest, sanguine.media.NativeImage } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = dir.join("preview_exchange_api.sqlite3")?
+        let _ = sanguine.storage.migrate(db_path)?
+        let reg = default_registry()?
+
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.TestControl.advance(std.time.millis(5000))
+            let space = ""
+            let entry_id = ""
+            let rev_id = ""
+            let web_svc = ""
+            let alt_svc = ""
+            let manage_tok = ""
+            let delivery_tok = ""
+            let web_preview_tok = ""
+            let alt_preview_tok = ""
+            {
+                let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+                defer sanguine.storage.Connection.close(move db)
+                let root = sanguine.entries.create_space_typed(
+                    mut db, reg, "en", "index",
+                    sanguine.entries.Draft { slug: "", author_id: "local", created_ms: 0, schema_version: 1, content: "{}" },
+                )?
+                space = root.key.space_id.clone()
+                let admin_id = sanguine.identity.provision(mut db, space, "user", "Admin")?
+                sanguine.policy.first_admin(mut db, space, admin_id)?
+                web_svc = sanguine.identity.provision(mut db, space, "service", "preview-web")?
+                alt_svc = sanguine.identity.provision(mut db, space, "service", "preview-alt")?
+                manage_tok = sanguine.identity.issue(mut db, space, admin_id, "manage", 600)?.token
+                delivery_tok = sanguine.identity.issue(mut db, space, web_svc, "delivery", 600)?.token
+                web_preview_tok = sanguine.identity.issue(mut db, space, web_svc, "preview", 600)?.token
+                alt_preview_tok = sanguine.identity.issue(mut db, space, alt_svc, "preview", 600)?.token
+                let item = sanguine.entries.create_typed(
+                    mut db, reg, root.key, "en", "article",
+                    sanguine.entries.Draft {
+                        slug: "preview-me", title: "Preview Draft", author_id: admin_id.clone(), created_ms: 0, schema_version: 1,
+                        content: r#"{"title":"Preview Draft","reading_minutes":3,"featured":false,"category":"guide","editorial_status":"embargoed","internal_notes":"top secret","author":{"name":"Admin","internal_email":"secret@example.com"}}"#,
+                    },
+                )?
+                entry_id = item.key.id.clone()
+                rev_id = item.draft_id.clone()
+            }
+
+            let audiences: Vec<sanguine.config.PreviewAudience> = [
+                sanguine.config.PreviewAudience {
+                    audience: "web",
+                    space_id: space.clone(),
+                    principal_id: web_svc.clone(),
+                    handoff_url: "https://preview.example.com/handoff",
+                    origin: "https://preview.example.com",
+                },
+                sanguine.config.PreviewAudience {
+                    audience: "alt",
+                    space_id: space.clone(),
+                    principal_id: alt_svc.clone(),
+                    handoff_url: "https://alt.example.com/handoff",
+                    origin: "https://alt.example.com",
+                },
+            ]
+            let variants = sanguine.media.VariantFlight.new()
+            defer sanguine.media.VariantFlight.release(move variants)
+            let manage_hdr = "Authorization: Bearer $manage_tok\r\nContent-Type: application/json\r\n"
+            let web_hdr = "Authorization: Bearer $web_preview_tok\r\nContent-Type: application/json\r\n"
+            let alt_hdr = "Authorization: Bearer $alt_preview_tok\r\nContent-Type: application/json\r\n"
+            let deliv_hdr = "Authorization: Bearer $delivery_tok\r\nContent-Type: application/json\r\n"
+
+            provide { Api(db_path, "media", 1048576, "req-preview-ex", failure_budget(), variants, reg, [], audiences) } {
+                let issued_resp = http.call(.Post, "/v1/manage/entries/$entry_id/previews", manage_hdr,
+                    "{\"revision_id\":\"$rev_id\",\"audience\":\"web\",\"ttl_seconds\":60}")
+                assert issued_resp.status == 201
+                let .Text(raw_issued) = issued_resp.body else {
+                    assert false
+                    return
+                }
+                let issued = std.json.decode<sanguine.entries.IssuedPreviewGrant>(raw_issued)?
+
+                // Query-string secret rejected with 400 and never reflected.
+                let qs = http.call(.Post, "/v1/preview/exchange?secret=${issued.secret}", web_hdr,
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert qs.status == 400
+                assert qs.header("Cache-Control") == .Some("private, no-store")
+                let .Text(qs_body) = qs.body else {
+                    assert false
+                    return
+                }
+                assert !qs_body.contains(issued.secret)
+
+                // Missing auth -> 401; wrong scopes -> 403; preview token on manage/delivery -> 403.
+                let unauth = http.call(.Post, "/v1/preview/exchange", "Content-Type: application/json\r\n",
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert unauth.status == 401
+                assert unauth.header("Cache-Control") == .Some("private, no-store")
+                let wrong_manage = http.call(.Post, "/v1/preview/exchange", manage_hdr,
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert wrong_manage.status == 403
+                assert wrong_manage.header("Cache-Control") == .Some("private, no-store")
+                let wrong_deliv = http.call(.Post, "/v1/preview/exchange", deliv_hdr,
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert wrong_deliv.status == 403
+                assert wrong_deliv.header("Cache-Control") == .Some("private, no-store")
+                let preview_on_me = http.call(.Get, "/v1/manage/me", "Authorization: Bearer $web_preview_tok\r\n")
+                assert preview_on_me.status == 403
+                let preview_on_delivery = http.call(.Get, "/v1/delivery/entries/$entry_id", "Authorization: Bearer $web_preview_tok\r\n")
+                assert preview_on_delivery.status == 403
+
+                // Wrong audience service receives uniform 404 without consuming grant.
+                let wrong_aud = http.call(.Post, "/v1/preview/exchange", alt_hdr,
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert wrong_aud.status == 404
+                assert wrong_aud.header("Cache-Control") == .Some("private, no-store")
+                let .Text(wrong_aud_body) = wrong_aud.body else {
+                    assert false
+                    return
+                }
+
+                // Unknown secret receives byte-for-byte identical 404.
+                let unknown = http.call(.Post, "/v1/preview/exchange", web_hdr,
+                    r#"{"secret":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#)
+                assert unknown.status == 404
+                assert unknown.header("Cache-Control") == .Some("private, no-store")
+                let .Text(unknown_body) = unknown.body else {
+                    assert false
+                    return
+                }
+                assert unknown_body == wrong_aud_body
+
+                // Valid exchange returns 200 with public fields only and private, no-store.
+                let ok = http.call(.Post, "/v1/preview/exchange", web_hdr,
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert ok.status == 200
+                assert ok.header("Cache-Control") == .Some("private, no-store")
+                let .Text(ok_body) = ok.body else {
+                    assert false
+                    return
+                }
+                assert ok_body.contains("\"revision_id\":\"$rev_id\"")
+                assert ok_body.contains("\"Preview Draft\"")
+                assert !ok_body.contains("editorial_status")
+                assert !ok_body.contains("internal_notes")
+                assert !ok_body.contains("internal_email")
+
+                // Replay returns byte-for-byte identical 404.
+                let replay = http.call(.Post, "/v1/preview/exchange", web_hdr,
+                    "{\"secret\":\"${issued.secret}\"}")
+                assert replay.status == 404
+                assert replay.header("Cache-Control") == .Some("private, no-store")
+                let .Text(replay_body) = replay.body else {
+                    assert false
+                    return
+                }
+                assert replay_body == unknown_body
+            }
+        }
+    }
+}

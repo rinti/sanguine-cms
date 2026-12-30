@@ -2,9 +2,10 @@ namespace sanguine.transport
 
 priv const PREVIEW_ISSUE: u32 = 64
 priv const PREVIEW_REVOKE: u32 = 65
+priv const PREVIEW_EXCHANGE: u32 = 66
 
 priv fn preview_route(route: u32) -> bool {
-    route == PREVIEW_ISSUE || route == PREVIEW_REVOKE
+    route == PREVIEW_ISSUE || route == PREVIEW_REVOKE || route == PREVIEW_EXCHANGE
 }
 
 priv fn decode_issue_preview(body: [u8]) -> sanguine.entries.IssuePreviewInput fails { EntryHttpError } {
@@ -76,4 +77,89 @@ priv fn preview_request(
     let .Some(grant_id) = req.param(1) else { fail EntryHttpError.Fault(.NotFound, "") }
     let revoked = sanguine.entries.revoke_preview_grant(mut db, actor, entry_id, grant_id, request_id)?
     http.Response.json(200, revoked).with_header("Cache-Control", "private, no-store")
+}
+
+priv fn decode_exchange_preview(body: [u8]) -> sanguine.entries.ExchangePreviewInput fails { EntryHttpError } {
+    if body.is_empty() { fail .Fault(.BadRequest, "") }
+    let cur = std.json.Cursor.new(body)
+    let doc = cur.next_doc() catch { _ => fail .Fault(.MalformedJson, "") }
+    let .Some(obj) = doc else { fail .Fault(.MalformedJson, "") }
+    let kind = obj.kind() catch { _ => fail .Fault(.BadRequest, "") }
+    if !(kind is .Object) { fail .Fault(.BadRequest, "") }
+
+    let secret: Option<str> = .None
+    let expand: Option<u64> = .None
+
+    loop {
+        let next = obj.next_field() catch { _ => fail .Fault(.BadRequest, "") }
+        let .Some(field) = next else { break }
+        let key = field.key_str() catch { _ => fail .Fault(.BadRequest, "") }
+        match key {
+            "secret" => {
+                if secret.is_some() { fail .Fault(.BadRequest, "/secret") }
+                let s = field.value.as_str() catch { _ => fail .Fault(.BadRequest, "/secret") }
+                if s.is_empty() { fail .Fault(.BadRequest, "/secret") }
+                secret = .Some(s)
+            },
+            "expand" => {
+                if expand.is_some() { fail .Fault(.BadRequest, "/expand") }
+                let v = field.value.as_i64() catch { _ => fail .Fault(.BadRequest, "/expand") }
+                if v < 0 || v > sanguine.entries.DELIVERY_MAX_DEPTH.to_i64() {
+                    fail .Fault(.BadRequest, "/expand")
+                }
+                expand = .Some(v.to_u64())
+            },
+            // Never echo unknown keys so accidental secret fields are not reflected in errors.
+            _ => fail .Fault(.BadRequest, ""),
+        }
+    }
+
+    let .Some(raw_secret) = secret else { fail .Fault(.BadRequest, "/secret") }
+    sanguine.entries.ExchangePreviewInput {
+        secret: raw_secret,
+        expand: expand ?? 0,
+    }
+}
+
+priv fn preview_exchange(
+    db_path: str,
+    registry: sanguine.schema.Registry,
+    preview_audiences: Vec<sanguine.config.PreviewAudience>,
+    req: http.Request,
+    failures: ratelimit.AtomicLimiter,
+    request_id: str,
+) -> http.Response
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock } fails { Fault } {
+    if !req.query().is_empty() { fail .BadRequest }
+    let actor = authorize(db_path, req, failures)?
+    let input = decode_exchange_preview(req.body_bytes()) catch {
+        err => return entries_problem(err).with_header("Cache-Control", "private, no-store"),
+    }
+    let db = sanguine.storage.Connection.open(db_path, .ReadWrite) catch { _ => fail .Internal }
+    defer sanguine.storage.Connection.close(move db)
+    let body = try {
+        db.transaction { mut tx =>
+            if !sanguine.identity.active(mut tx, actor)? { fail Fault.Unauthorized }
+            sanguine.entries.exchange_preview_grant(
+                mut tx, registry, preview_audiences, actor, input, request_id,
+            )?
+        }?
+    } catch {
+        Fault.Unauthorized => fail .Unauthorized,
+        sanguine.entries.PreviewError.GrantDenied => fail .NotFound,
+        sanguine.entries.Error.Forbidden => fail .Forbidden,
+        sanguine.entries.Error.InvalidQuery => {
+            return problem(.BadRequest, "/expand").with_header("Cache-Control", "private, no-store")
+        },
+        sanguine.entries.DeliveryLimit.Targets => {
+            return problem_detail(413, "expansion_limit", "/expand").with_header("Cache-Control", "private, no-store")
+        },
+        sanguine.entries.DeliveryLimit.Bytes => {
+            return problem_detail(413, "response_too_large").with_header("Cache-Control", "private, no-store")
+        },
+        _ => fail .Internal,
+    }
+    http.Response.text(200, move body)
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "private, no-store")
 }

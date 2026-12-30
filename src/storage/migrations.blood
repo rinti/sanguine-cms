@@ -800,6 +800,35 @@ priv fn migrations() -> Vec<Migration> {
                 "CREATE INDEX preview_grants_expiry ON preview_grants(space_id, expires_at_ms)",
             ],
         },
+        Migration {
+            version: 20,
+            name: "preview service credentials",
+            statements: [
+                // Widen the scope constraint for dedicated external frontend preview credentials
+                // while preserving existing credentials and dependent edit leases atomically.
+                """
+                CREATE TABLE credentials_next (
+                    space_id TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    scope TEXT NOT NULL CHECK (scope IN ('identity','manage','delivery','preview')),
+                    digest TEXT NOT NULL UNIQUE CHECK (length(digest) = 64),
+                    issued_ms INTEGER NOT NULL,
+                    expires_ms INTEGER NOT NULL CHECK (expires_ms > issued_ms),
+                    revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
+                    PRIMARY KEY (space_id, id),
+                    FOREIGN KEY (space_id, principal_id) REFERENCES principals(space_id, id)
+                )
+                """,
+                "INSERT INTO credentials_next SELECT * FROM credentials",
+                "CREATE TEMP TABLE saved_leases AS SELECT * FROM entry_leases",
+                "DELETE FROM entry_leases",
+                "DROP TABLE credentials",
+                "ALTER TABLE credentials_next RENAME TO credentials",
+                "INSERT INTO entry_leases SELECT * FROM saved_leases",
+                "DROP TABLE saved_leases",
+            ],
+        },
     ]
 }
 

@@ -106,6 +106,18 @@ export class SanguineHttpClient {
         };
       }
       headers.Authorization = `Bearer ${this.#config.deliveryToken}`;
+    } else if (options.auth === "preview") {
+      if (!this.#config.previewToken) {
+        return {
+          ok: false,
+          error: {
+            code: "missing_credential",
+            path: "",
+            message: "SANGUINE_PREVIEW_TOKEN is required for /v1/preview/* operations",
+          },
+        };
+      }
+      headers.Authorization = `Bearer ${this.#config.previewToken}`;
     }
 
     let requestBody: BodyInit | undefined;

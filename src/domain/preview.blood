@@ -27,12 +27,21 @@ pub struct RevokedPreviewGrant {
     pub revoked_at_ms: i64,
 }
 
+@derive(Eq, Show)
+pub struct ExchangePreviewInput {
+    pub secret: str,
+    pub expand: u64 = 0,
+}
+
 @derive(Copy, Eq, Show)
 pub enum PreviewError {
     InvalidAudience,
     InvalidTtl,
+    GrantDenied,
     Platform,
 }
+
+priv const ZERO_PREVIEW_DIGEST: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
 /// Issue a short-lived, single-use preview grant bound to one Entry revision, Space, and
 /// configured external frontend audience. Persists only the SHA-256 digest of the generated
@@ -177,5 +186,148 @@ pub fn revoke_preview_grant(
             expires_at_ms,
             revoked_at_ms: now,
         }
+    }?
+}
+
+/// Atomically consume a single-use preview grant on behalf of an authenticated external frontend
+/// service (`preview` scope) and return the pinned revision in the shared delivery JSON shape.
+/// Respects field visibility policies and expands only publicly visible references.
+/// Returns `PreviewError.GrantDenied` uniformly for unknown, expired, revoked, consumed,
+/// wrong-audience, cross-Space, disabled-issuer, or issuer-permission-revoked grants.
+pub fn exchange_preview_grant(
+    mut db: sanguine.storage.Connection,
+    registry: sanguine.schema.Registry,
+    audiences: Vec<sanguine.config.PreviewAudience>,
+    actor: sanguine.identity.Identity,
+    input: ExchangePreviewInput,
+    request_id: str = "",
+) -> str
+    needs { sanguine.storage.SQLite, sanguine.identity.Digest, std.sys.Clock }
+    fails { Error, DeliveryLimit, PreviewError, sanguine.schema.ValidationError, sanguine.storage.Error, std.json.Bad } {
+    if actor.scope != "preview" || actor.kind != "service" { fail Error.Forbidden }
+    if input.expand > DELIVERY_MAX_DEPTH { fail Error.InvalidQuery }
+    if input.secret.is_empty() {
+        let _ = sanguine.identity.equal_digest(ZERO_PREVIEW_DIGEST, ZERO_PREVIEW_DIGEST)
+        fail PreviewError.GrantDenied
+    }
+    let secret_digest = sanguine.identity.sha256_hex(input.secret) catch { _ => fail PreviewError.Platform }
+    db.transaction { mut tx =>
+        let rows = tx.query("""
+            SELECT id, space_id, entry_id, revision_id, audience, secret_digest,
+                   issued_by, expires_at_ms, consumed_at_ms, revoked_at_ms
+            FROM preview_grants
+            WHERE secret_digest = ?1
+            """, [.Text(secret_digest.clone())])?
+        if rows.len() != 1 {
+            let _ = sanguine.identity.equal_digest(secret_digest, ZERO_PREVIEW_DIGEST)
+            fail PreviewError.GrantDenied
+        }
+        let row = rows[0]
+        let stored_digest = text(row[5])?
+        if !sanguine.identity.equal_digest(stored_digest, secret_digest) {
+            fail PreviewError.GrantDenied
+        }
+        let grant_id = text(row[0])?
+        let grant_space_id = text(row[1])?
+        let entry_id = text(row[2])?
+        let revision_id = text(row[3])?
+        let audience = text(row[4])?
+        let issued_by = text(row[6])?
+        let expires_at_ms = integer(row[7])?
+        let consumed_at = opt_integer(row[8])?
+        let revoked_at = opt_integer(row[9])?
+
+        if grant_space_id != actor.space_id { fail PreviewError.GrantDenied }
+        let .Some(configured) = sanguine.config.find_preview_audience(audiences, grant_space_id, audience) else {
+            fail PreviewError.GrantDenied
+        }
+        if configured.principal_id != actor.principal_id { fail PreviewError.GrantDenied }
+        if consumed_at.is_some() || revoked_at.is_some() { fail PreviewError.GrantDenied }
+        let now = sanguine.storage.now_ms()
+        if now >= expires_at_ms { fail PreviewError.GrantDenied }
+
+        let issuer_rows = tx.query("""
+            SELECT 1 FROM principals
+            WHERE space_id = ?1 AND id = ?2 AND disabled = 0
+            """, [.Text(grant_space_id.clone()), .Text(issued_by.clone())])?
+        if issuer_rows.is_empty() { fail PreviewError.GrantDenied }
+
+        let issuer_caps = sanguine.policy.effective(
+            mut tx,
+            grant_space_id,
+            issued_by,
+            sanguine.policy.Scope { kind: "entry", id: entry_id.clone() },
+        )?
+        if !issuer_caps.actions.contains("view_draft") || !issuer_caps.actions.contains("preview") {
+            fail PreviewError.GrantDenied
+        }
+
+        let entry_rows = tx.query("""
+            SELECT e.id, e.locale, e.type_key, e.published_id, e.published_path, e.published_ms,
+                   r.id, r.slug, r.title, r.schema_version, r.content
+            FROM entries e
+            JOIN revisions r ON r.space_id = e.space_id AND r.entry_id = e.id
+            WHERE e.space_id = ?1 AND e.id = ?2 AND r.id = ?3 AND r.type_key = e.type_key
+            """, [.Text(grant_space_id.clone()), .Text(entry_id.clone()), .Text(revision_id.clone())])?
+        if entry_rows.len() != 1 { fail PreviewError.GrantDenied }
+        let erow = entry_rows[0]
+        let locale = text(erow[1])?
+        let type_key = text(erow[2])?
+        let published_id = optional(erow[3])?
+        let published_path = optional(erow[4])?
+        let published_ms = opt_integer(erow[5])?
+        let rev_id = text(erow[6])?
+        let slug = text(erow[7])?
+        let title = text(erow[8])?
+        let schema_version = integer(erow[9])?
+        let raw_content = text(erow[10])?
+        let .Some(schema) = registry.get(type_key, schema_version) else {
+            fail PreviewError.GrantDenied
+        }
+        schema.validate_persisted_json(raw_content) catch {
+            sanguine.schema.ValidationError { .. } => fail PreviewError.GrantDenied,
+        }
+
+        let count = tx.execute("""
+            UPDATE preview_grants
+            SET consumed_at_ms = ?1
+            WHERE space_id = ?2 AND id = ?3 AND consumed_at_ms IS NULL AND revoked_at_ms IS NULL
+            """, [.Integer(now), .Text(grant_space_id.clone()), .Text(grant_id.clone())])?
+        if count != 1 { fail PreviewError.GrantDenied }
+
+        tx.record(grant_space_id, sanguine.storage.Event {
+            actor_id: actor.principal_id.clone(),
+            action: "preview.exchange",
+            target_kind: "preview_grant",
+            target_id: grant_id.clone(),
+            revision_id: rev_id.clone(),
+            request_id: request_id.clone(),
+            scope_kind: "entry",
+            scope_id: entry_id.clone(),
+        })?
+
+        let public_content = schema.redact_non_public_json(raw_content)?
+        let visible_content = schema.redact_unreadable_json(public_content, issuer_caps.actions)?
+        let is_published_rev = published_id == .Some(rev_id.clone())
+        let root = ResolvedEntry {
+            space_id: grant_space_id.clone(),
+            entry_id: entry_id.clone(),
+            revision_id: rev_id,
+            slug,
+            title,
+            locale,
+            type_key,
+            reusable: schema.reusable,
+            published_path: if schema.reusable { .None } else { published_path },
+            published_at_ms: if is_published_rev { published_ms } else { .None },
+            schema_version,
+            content: visible_content,
+        }
+        let roots: Vec<ResolvedEntry> = [root]
+        let included = expand_public(mut tx, registry, grant_space_id, mut roots, input.expand)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        write_public_fields(roots[0], mut w)?
+        finish_delivery(move w, input.expand, included)?
     }?
 }

@@ -106,6 +106,7 @@ priv fn bearer(req: http.Request) -> Option<str> {
 // Scope is an upper bound. Management actions still require policy checks.
 priv fn in_scope(scope: str, route: u32) -> bool {
     if delivery_route(route) { return scope == "delivery" }
+    if route == PREVIEW_EXCHANGE { return scope == "preview" }
     scope == "manage" || (scope == "identity" && route == ME)
 }
 
@@ -121,7 +122,7 @@ priv fn authorize(path: str, req: http.Request, failures: ratelimit.AtomicLimite
         _ => fail .Internal,
     }
     if !in_scope(actor.scope, req.route_id) { fail .Forbidden }
-    if actor.scope == "delivery" && actor.kind != "service" { fail .Forbidden }
+    if (actor.scope == "delivery" || actor.scope == "preview") && actor.kind != "service" { fail .Forbidden }
     actor
 }
 
@@ -172,13 +173,17 @@ priv fn failure_budget() -> ratelimit.AtomicLimiter {
     })
 }
 
-priv fn is_preview_path(req: http.Request) -> bool {
-    let rx = req.rx.view_of()
-    let start = req.head.target.off.to_u64()
-    let path_end = start + req.head.path_len.to_u64()
+priv fn is_preview_head(rx: [u8], head: http.RequestHead) -> bool {
+    let start = head.target.off.to_u64()
+    let path_end = start + head.path_len.to_u64()
     if path_end > rx.len() { return false }
     let path = std.text.from_utf8_slice(rx[start..path_end]) ?? ""
-    path.starts_with("/v1/manage/entries/") && (path.ends_with("/previews") || path.contains("/previews/"))
+    path == "/v1/preview/exchange" || path.starts_with("/v1/preview/") ||
+        (path.starts_with("/v1/manage/entries/") && (path.ends_with("/previews") || path.contains("/previews/")))
+}
+
+priv fn is_preview_path(req: http.Request) -> bool {
+    is_preview_head(req.rx.view_of(), req.head)
 }
 
 priv fn with_preview_cache_control(is_preview: bool, move response: http.Response) -> http.Response {
@@ -199,6 +204,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         builder.add(.Get, "/v1/delivery/resolve", DELIVERY_RESOLVE)?
         builder.add(.Get, "/v1/delivery/search", DELIVERY_SEARCH)?
         builder.add(.Get, "/v1/delivery/entries/{id}", DELIVERY_ENTRY)?
+        builder.add(.Post, "/v1/preview/exchange", PREVIEW_EXCHANGE)?
         builder.add(.Get, "/v1/manage/me", ME)?
         builder.add(.Get, "/v1/manage/audit", AUDIT_LIST)?
         builder.add(.Get, "/v1/manage/spaces", SPACES)?
@@ -293,6 +299,7 @@ priv layer Api(path: str, media_dir: str, max_upload_bytes: u64, request_id: str
         let reply = match req.route_id {
             HEALTH => http.Response.json(200, Health { status: "ok" }),
             DELIVERY_ENTRY | DELIVERY_LIST | DELIVERY_RESOLVE | DELIVERY_SEARCH => delivery(path, registry, req, failures, cursor_key) catch { fault => problem(fault) },
+            PREVIEW_EXCHANGE => preview_exchange(path, registry, preview_audiences, req, failures, request_id) catch { fault => problem(fault) },
             _ => management(req, path, media_dir, max_upload_bytes, failures, variants, registry, preview_audiences, request_id),
         }
         with_preview_cache_control(is_preview, move reply)

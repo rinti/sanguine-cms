@@ -508,6 +508,7 @@ priv fn entries_api(
         EntryHttpError.Custom { status, code, path } => fail .Custom { status, code, path },
         sanguine.entries.PreviewError.InvalidAudience => fail .Custom { status: 400, code: "unknown_audience", path: "/audience" },
         sanguine.entries.PreviewError.InvalidTtl => fail .Custom { status: 400, code: "invalid_ttl", path: "/ttl_seconds" },
+        sanguine.entries.PreviewError.GrantDenied => fail .Fault(.NotFound, ""),
         sanguine.entries.PreviewError.Platform => fail .Fault(.Internal, ""),
         sanguine.entries.Error.Missing => fail .Fault(.NotFound, ""),
         sanguine.entries.Error.Forbidden => fail .Fault(.Forbidden, ""),

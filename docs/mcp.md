@@ -35,6 +35,7 @@ Git.
 | `SANGUINE_ALLOW_INSECURE_HTTP` | `false` | `true`, `false`, `1`, or `0`. Set `true` only to opt in to plain `http://` against a non-loopback host on a trusted private network. |
 | `SANGUINE_API_TOKEN` | Unset | Opaque bearer token issued with [`./sanguine identity issue`](identity.md#local-administration) for `/v1/manage/*`. Optional at startup so public health and OpenAPI inspection still work; required for management tools and resources. Must not contain whitespace or ASCII control characters. |
 | `SANGUINE_DELIVERY_TOKEN` | Unset | Service token with [delivery scope](delivery.md) for published reads. Optional at startup. No fallback to `SANGUINE_API_TOKEN`. |
+| `SANGUINE_PREVIEW_TOKEN` | Unset | Service token with [preview scope](preview.md) for `POST /v1/preview/exchange`. Optional at startup. No fallback to `SANGUINE_API_TOKEN` or `SANGUINE_DELIVERY_TOKEN`. |
 | `SANGUINE_REQUEST_TIMEOUT_MS` | `10000` | Integer from `1` to `300000` milliseconds, decimal digits only. |
 
 Invalid configuration writes a redacted diagnostic to `stderr` and exits with
@@ -56,6 +57,7 @@ URLs:
         "SANGUINE_API_URL": "http://127.0.0.1:8080",
         "SANGUINE_API_TOKEN": "<manage-bearer-token>",
         "SANGUINE_DELIVERY_TOKEN": "<delivery-service-token>",
+        "SANGUINE_PREVIEW_TOKEN": "<preview-service-token>",
         "SANGUINE_REQUEST_TIMEOUT_MS": "10000"
       }
     }
@@ -80,11 +82,12 @@ Issue a scoped `manage` token locally with `./sanguine identity issue` (see the
   tokens. Health sends no credentials. HTTP redirects are rejected
   (`redirect: "error"`) to avoid credential leakage.
 - **Secret redaction**: Configured tokens (`SANGUINE_API_TOKEN`,
-  `SANGUINE_DELIVERY_TOKEN`, and their URL-encoded forms), `Authorization: Bearer`
-  headers, embedded URL credentials, and inline request/response `secret`/`token`
-  values are redacted from `stderr` diagnostics and error payloads (while
-  `sanguine_issue_preview_grant` returns the newly issued one-time handoff
-  `secret` strictly in its `201` tool response).
+  `SANGUINE_DELIVERY_TOKEN`, `SANGUINE_PREVIEW_TOKEN`, and their URL-encoded
+  forms), `Authorization: Bearer` headers, embedded URL credentials, and inline
+  request/response `secret`/`token` values are redacted from `stderr`
+  diagnostics and error payloads (while `sanguine_issue_preview_grant` returns
+  the newly issued one-time handoff `secret` strictly in its `201` tool
+  response).
 
 ## Tools
 
@@ -156,6 +159,7 @@ at every object level) and MCP annotations (`readOnlyHint`, `destructiveHint`,
 | `sanguine_cancel_entry_schedule` | `cancelEntrySchedule` | `DELETE /v1/manage/entries/{id}/schedules/{schedule_id}` | `false` | `true` | `true` | Cancel a pending schedule with `view_draft` and `publish`. |
 | `sanguine_issue_preview_grant` | `issuePreviewGrant` | `POST /v1/manage/entries/{id}/previews` | `false` | `false` | `false` | Issue a short-lived one-time [preview grant](preview.md) for a saved revision and configured `audience` (TTL 1–300s). |
 | `sanguine_revoke_preview_grant` | `revokePreviewGrant` | `DELETE /v1/manage/entries/{id}/previews/{grant_id}` | `false` | `true` | `true` | Idempotently revoke a Space- and Entry-scoped [preview grant](preview.md) with `preview` or `admin`. |
+| `sanguine_exchange_preview_grant` | `exchangePreviewGrant` | `POST /v1/preview/exchange` | `false` | `false` | `false` | Atomically consume a single-use [preview grant](preview.md) using `SANGUINE_PREVIEW_TOKEN` and return the pinned revision in delivery JSON shape with optional public-only `expand` (0–3). |
 | `sanguine_publish_entry` | `publishEntry` | `POST /v1/manage/entries/{id}/publish` | `false` | `true` | `false` | Publish the exact current draft with `id`, `expected_version` and `revision_id`. |
 | `sanguine_withdraw_entry` | `withdrawEntry` | `POST /v1/manage/entries/{id}/withdraw` | `false` | `true` | `false` | Withdraw the exact live revision with `id`, `expected_version` and `revision_id`. |
 | `sanguine_list_schemas` | `listSchemas` | `GET /v1/manage/schemas` | `true` | `false` | `true` | List caller-filtered content schemas and versions in the authenticated Space (optional `entry_id` scope). |

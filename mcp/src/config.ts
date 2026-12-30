@@ -20,6 +20,7 @@ export interface Config {
   readonly apiUrl: string;
   readonly apiToken: string | undefined;
   readonly deliveryToken: string | undefined;
+  readonly previewToken: string | undefined;
   readonly requestTimeoutMs: number;
   readonly openapiPath: string;
   readonly secrets: readonly string[];
@@ -163,6 +164,9 @@ export function collectSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): str
   if (typeof env.SANGUINE_DELIVERY_TOKEN === "string" && env.SANGUINE_DELIVERY_TOKEN.length > 0) {
     secrets.push(env.SANGUINE_DELIVERY_TOKEN);
   }
+  if (typeof env.SANGUINE_PREVIEW_TOKEN === "string" && env.SANGUINE_PREVIEW_TOKEN.length > 0) {
+    secrets.push(env.SANGUINE_PREVIEW_TOKEN);
+  }
   return secrets;
 }
 
@@ -175,6 +179,7 @@ export function parseConfig(
   const apiUrl = parseApiUrl(env, allowInsecureHttp);
   const apiToken = parseToken("SANGUINE_API_TOKEN", env.SANGUINE_API_TOKEN);
   const deliveryToken = parseToken("SANGUINE_DELIVERY_TOKEN", env.SANGUINE_DELIVERY_TOKEN);
+  const previewToken = parseToken("SANGUINE_PREVIEW_TOKEN", env.SANGUINE_PREVIEW_TOKEN);
   const requestTimeoutMs = parseTimeout(env.SANGUINE_REQUEST_TIMEOUT_MS);
   const openapiPath = options.openapiPath ?? defaultOpenApiPath();
 
@@ -182,6 +187,7 @@ export function parseConfig(
     apiUrl,
     apiToken,
     deliveryToken,
+    previewToken,
     requestTimeoutMs,
     openapiPath,
     secrets,

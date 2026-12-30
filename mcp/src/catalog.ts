@@ -25,7 +25,7 @@ export interface ToolAnnotations {
 }
 
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
-export type AuthRequirement = "none" | "manage" | "delivery";
+export type AuthRequirement = "none" | "manage" | "delivery" | "preview";
 export type ToolRequestKind = "json" | "query" | "binary-upload" | "binary-download";
 
 export interface ToolDefinition {
@@ -1582,6 +1582,25 @@ export const TOOLS: readonly ToolDefinition[] = [
       },
     },
     annotations: { ...MUTATING_POLICY_ANNOTATIONS, idempotentHint: true },
+  },
+  {
+    name: "sanguine_exchange_preview_grant",
+    description: "Atomically consume a single-use preview grant using SANGUINE_PREVIEW_TOKEN (preview service scope) and return the pinned revision in the shared delivery JSON shape with optional public-only reference expansion (0..3).",
+    operationId: "exchangePreviewGrant",
+    method: "POST",
+    path: "/v1/preview/exchange",
+    auth: "preview",
+    requestKind: "json",
+    inputSchema: {
+      type: "object",
+      required: ["secret"],
+      additionalProperties: false,
+      properties: {
+        secret: { type: "string", minLength: 1, maxLength: 256, description: "Opaque one-time preview grant secret." },
+        expand: { type: "integer", minimum: 0, maximum: 3, description: "Optional public-only reference expansion depth (0 to 3, default 0)." },
+      },
+    },
+    annotations: MUTATING_NON_DESTRUCTIVE_ANNOTATIONS,
   },
   {
     name: "sanguine_publish_entry",

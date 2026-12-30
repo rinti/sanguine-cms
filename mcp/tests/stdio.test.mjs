@@ -297,7 +297,7 @@ test("stdio MCP end-to-end: initialization, listing, health, identity, spaces, p
   // List tools and verify annotations & schemas
   const toolsList = await client.request("tools/list");
   assert.equal(toolsList.error, undefined);
-  assert.equal(toolsList.result.tools.length, 65);
+  assert.equal(toolsList.result.tools.length, 66);
   const byName = new Map(toolsList.result.tools.map((tool) => [tool.name, tool]));
   assert.equal(byName.get("sanguine_list_audit_events").annotations.readOnlyHint, true);
   assert.equal(byName.get("sanguine_health").annotations.readOnlyHint, true);
@@ -1804,4 +1804,119 @@ test("stdio MCP server issues and idempotently revokes short-lived preview grant
 
   // MCP stderr must never contain the preview secret.
   assert.ok(!adminMcp.rawStderr.join("").includes(grant.secret));
+
+  // Exchange a single-use preview grant via dedicated preview-scope service credential.
+  const previewTok = srv.issue(srv.previewService, "preview", 300).token;
+  const previewMcp = new StdioMcpClient(
+    { ...process.env, SANGUINE_API_URL: srv.apiUrl, SANGUINE_PREVIEW_TOKEN: previewTok },
+    [...srv.secrets, previewTok],
+  );
+  t.after(async () => {
+    await previewMcp.close();
+  });
+  await previewMcp.request("initialize", {});
+
+  // Create an Entry with non-public fields plus a newer draft after grant issuance.
+  const story = await call(adminMcp, "create_entry", {
+    type_key: "article",
+    title: "Pinned Preview v1",
+    slug: "pinned-preview",
+    content: {
+      title: "Pinned Preview v1",
+      reading_minutes: 4,
+      featured: true,
+      category: "guide",
+      editorial_status: "embargoed",
+      internal_notes: "private admin note",
+      author: { name: "Ada", internal_email: "ada@internal.local" },
+    },
+  });
+  const exGrant = await call(adminMcp, "issue_preview_grant", {
+    id: story.id,
+    revision_id: story.draft_revision_id,
+    audience: "web",
+    ttl_seconds: 120,
+  });
+  srv.secrets.push(exGrant.secret);
+  previewMcp.secrets.push(exGrant.secret);
+
+  // Save a newer draft; exchange must still return the pinned v1 revision.
+  await call(adminMcp, "save_entry_draft", {
+    id: story.id,
+    expected_version: story.version,
+    title: "Newer Draft v2",
+    content: {
+      title: "Newer Draft v2",
+      reading_minutes: 9,
+      featured: false,
+      category: "news",
+      author: { name: "Ada" },
+    },
+  });
+
+  // Public-only expansion check with a published callout and an unpublished draft callout.
+  const pubCallout = await call(adminMcp, "create_entry", {
+    type_key: "callout",
+    title: "Published Callout",
+    slug: "pub-callout",
+    content: { tone: "info", heading: "Live Heading", body: "Live Body" },
+  });
+  await call(adminMcp, "publish_entry", {
+    id: pubCallout.id,
+    expected_version: pubCallout.version,
+    revision_id: pubCallout.draft_revision_id,
+  });
+  const draftCallout = await call(adminMcp, "create_entry", {
+    type_key: "callout",
+    title: "Hidden Draft Callout",
+    slug: "hidden-draft-callout",
+    content: { tone: "warning", heading: "Secret Draft", body: "Never Leak" },
+  });
+  const hub = await call(adminMcp, "create_entry", {
+    type_key: "reusable_article",
+    title: "Hub Draft",
+    slug: "hub-draft",
+    content: {
+      title: "Hub Draft",
+      body: [
+        { id: "p1", kind: "reusable_ref", value: { target_id: pubCallout.id } },
+        { id: "p2", kind: "reusable_ref", value: { target_id: draftCallout.id } },
+      ],
+    },
+  });
+  const hubGrant = await call(adminMcp, "issue_preview_grant", {
+    id: hub.id,
+    revision_id: hub.draft_revision_id,
+    audience: "web",
+    ttl_seconds: 120,
+  });
+  srv.secrets.push(hubGrant.secret);
+  previewMcp.secrets.push(hubGrant.secret);
+
+  // Exchange story grant: returns exact pinned revision with non-public fields stripped.
+  const exchanged = await call(previewMcp, "exchange_preview_grant", { secret: exGrant.secret });
+  assert.equal(exchanged.id, story.id);
+  assert.equal(exchanged.revision_id, story.draft_revision_id);
+  assert.equal(exchanged.title, "Pinned Preview v1");
+  assert.equal(exchanged.published_at_ms, null);
+  assert.equal(exchanged.content.title, "Pinned Preview v1");
+  assert.equal(exchanged.content.editorial_status, undefined);
+  assert.equal(exchanged.content.internal_notes, undefined);
+  assert.equal(exchanged.content.author.internal_email, undefined);
+  assert.equal(exchanged.included, undefined);
+
+  // Replay fails with uniform 404 not_found.
+  await call(previewMcp, "exchange_preview_grant", { secret: exGrant.secret }, "not_found", 404);
+
+  // Exchange hub grant with expand=1: expands only the published callout and redacts the unpublished draft.
+  const expanded = await call(previewMcp, "exchange_preview_grant", { secret: hubGrant.secret, expand: 1 });
+  assert.equal(expanded.id, hub.id);
+  assert.ok(expanded.included[pubCallout.id]);
+  assert.equal(expanded.included[pubCallout.id].content.heading, "Live Heading");
+  assert.equal(expanded.included[draftCallout.id], undefined);
+  assert.equal(expanded.content.body.length, 1);
+  assert.equal(expanded.content.body[0].value.target_id, pubCallout.id);
+
+  assert.ok(!previewMcp.rawStderr.join("").includes(exGrant.secret));
+  assert.ok(!previewMcp.rawStderr.join("").includes(hubGrant.secret));
 });

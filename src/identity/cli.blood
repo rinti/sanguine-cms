@@ -8,7 +8,7 @@ priv enum AccessCommand {
     Provision { space: str, kind: str, name: str },
     /// Give an enabled user the first Space administrator grant.
     FirstAdmin { space: str, principal: str },
-    /// Issue an identity, manage or service-only delivery token. TTL is in seconds.
+    /// Issue an identity, manage, or service-only delivery/preview token. TTL is in seconds.
     Issue { space: str, principal: str, scope: str, ttl: u64 },
     /// Replace an active credential, retaining scope. TTL is in seconds.
     Rotate { space: str, credential: str, ttl: u64 },
@@ -74,7 +74,7 @@ priv fn administer(path: str, action: AccessCommand) -> u8
             return 1
         },
         identity.Error.Invalid => {
-            std.sys.Stdio.eprintln("sanguine: check locale, name, kind (user/service), scope (identity/manage/delivery) and TTL (1..31536000 seconds)")
+            std.sys.Stdio.eprintln("sanguine: check locale, name, kind (user/service), scope (identity/manage/delivery/preview) and TTL (1..31536000 seconds)")
             return 2
         },
         identity.Error.Unavailable => {
