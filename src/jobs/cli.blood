@@ -10,6 +10,8 @@ priv enum JobCommand {
     RunSchedules { space: str, @cli.Command(default: "50") limit: u64 },
     /// Purge expired unsaved preview snapshots deterministically using the clock.
     CleanPreviews { space: Option<str> },
+    /// Resume paused outbox and schedule jobs in one Space or all Spaces.
+    Resume { space: Option<str> },
     /// Inspect up to 100 terminal failures.
     Failed { space: str, @cli.Command(default: "0") offset: u64 },
 }
@@ -33,6 +35,7 @@ priv fn apply_job(mut db: storage.Connection, command: JobCommand) -> str
             }?
             std.json.encode(summary)
         },
+        .Resume { space } => std.json.encode(jobs.resume(mut db, space)?),
         .Claim { space, action, worker } => {
             if action == jobs.SCHEDULE_ACTION { fail jobs.Error.Invalid }
             std.json.encode(jobs.claim(mut db, space, action, worker)?)

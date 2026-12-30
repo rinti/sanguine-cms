@@ -166,3 +166,24 @@ pub fn replay_webhook(mut db: sanguine.storage.Connection, space: str, id: str, 
             (state='failed' OR (state='leased' AND attempts=3 AND next_attempt_at_ms<=?1))
         """, [.Integer(sanguine.storage.now_ms()), .Text(space.clone()), .Text(id.clone()), .Text(event.clone())])? == 1
 }
+
+/// Transition paused webhook deliveries back to ready for one Space or all Spaces.
+pub fn resume_webhooks(mut db: sanguine.storage.Connection, space: Option<str>) -> ResumeSummary
+    needs { sanguine.storage.SQLite } fails { Error, sanguine.storage.Error } {
+    if db.in_transaction() { fail .Invalid }
+    if space is .Some(sid) {
+        if sid.trim().is_empty() || sid.trim() != sid { fail .Invalid }
+    }
+    let count = db.transaction { mut tx =>
+        match space {
+            .Some(sid) => {
+                if tx.query("SELECT 1 FROM spaces WHERE id=?1", [.Text(sid.clone())])?.is_empty() {
+                    fail Error.Invalid
+                }
+                tx.execute("UPDATE webhook_deliveries SET state='ready' WHERE space_id=?1 AND state='paused'", [.Text(sid.clone())])?
+            },
+            .None => tx.execute("UPDATE webhook_deliveries SET state='ready' WHERE state='paused'", [])?,
+        }
+    }?
+    ResumeSummary { resumed: count.to_i64() }
+}

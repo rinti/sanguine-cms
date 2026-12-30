@@ -1022,7 +1022,93 @@ priv fn migrations() -> Vec<Migration> {
                 "CREATE INDEX search_locale ON public_search_docs(space_id,locale_code,entry_id)",
             ],
         },
+        Migration {
+            version: 25,
+            name: "paused outbox and webhook delivery states",
+            statements: [
+                "CREATE TEMP TABLE saved_webhook_deliveries AS SELECT * FROM webhook_deliveries",
+                "CREATE TEMP TABLE saved_webhook_events AS SELECT * FROM webhook_events",
+                "CREATE TEMP TABLE saved_entry_schedules AS SELECT * FROM entry_schedules",
+                "CREATE TEMP TABLE saved_audit_events AS SELECT * FROM audit_events",
+                "CREATE TEMP TABLE saved_outbox AS SELECT * FROM outbox",
+                "DROP TRIGGER subscribe_webhooks",
+                "DROP TRIGGER retain_audit",
+                "DROP TRIGGER enqueue_event",
+                "DELETE FROM webhook_deliveries",
+                "DELETE FROM webhook_events",
+                "DELETE FROM entry_schedules",
+                "DELETE FROM outbox",
+                "DELETE FROM audit_events",
+                "DROP TABLE webhook_deliveries",
+                "DROP TABLE outbox",
+                """
+                CREATE TABLE outbox (
+                    space_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('ready','leased','done','failed','paused')),
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 3),
+                    due_ms INTEGER NOT NULL, worker_id TEXT, lease_until_ms INTEGER,
+                    failure TEXT CHECK (failure IN ('handler_failed','lease_expired')),
+                    PRIMARY KEY (space_id,event_id),
+                    FOREIGN KEY (space_id,event_id) REFERENCES audit_events(space_id,event_id),
+                    CHECK ((state='leased') = (worker_id IS NOT NULL)),
+                    CHECK ((state='leased') = (lease_until_ms IS NOT NULL)),
+                    CHECK (state<>'failed' OR failure IS NOT NULL)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX outbox_due ON outbox(space_id,state,due_ms,event_id)",
+                "CREATE INDEX outbox_expiry ON outbox(space_id,lease_until_ms) WHERE state='leased'",
+                """
+                CREATE TABLE webhook_deliveries (
+                    space_id TEXT NOT NULL, destination_id TEXT NOT NULL, event_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'ready' CHECK(state IN ('ready','leased','done','failed','paused')),
+                    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),
+                    next_attempt_at_ms INTEGER NOT NULL, lease TEXT,
+                    http_status INTEGER, diagnostic TEXT,
+                    PRIMARY KEY(space_id,destination_id,event_id),
+                    FOREIGN KEY(space_id,destination_id) REFERENCES webhook_destinations(space_id,id),
+                    FOREIGN KEY(space_id,event_id) REFERENCES webhook_events(space_id,event_id),
+                    CHECK((state='leased') = (lease IS NOT NULL)),
+                    CHECK(state<>'failed' OR diagnostic IS NOT NULL)
+                ) WITHOUT ROWID
+                """,
+                "CREATE INDEX webhook_due ON webhook_deliveries(space_id,next_attempt_at_ms,event_id,destination_id) WHERE state IN ('ready','leased')",
+                "INSERT INTO audit_events SELECT * FROM saved_audit_events",
+                "INSERT INTO outbox SELECT * FROM saved_outbox",
+                "INSERT INTO entry_schedules SELECT * FROM saved_entry_schedules",
+                "INSERT INTO webhook_events SELECT * FROM saved_webhook_events",
+                "INSERT INTO webhook_deliveries SELECT * FROM saved_webhook_deliveries",
+                """
+                CREATE TRIGGER retain_audit BEFORE DELETE ON audit_events
+                BEGIN SELECT RAISE(ABORT, 'immutable audit'); END
+                """,
+                """
+                CREATE TRIGGER enqueue_event AFTER INSERT ON audit_events
+                BEGIN
+                    INSERT INTO outbox(space_id,event_id,due_ms)
+                    VALUES (NEW.space_id,NEW.event_id,NEW.occurred_ms);
+                END
+                """,
+                """
+                CREATE TRIGGER subscribe_webhooks AFTER INSERT ON webhook_events
+                BEGIN
+                    INSERT INTO webhook_deliveries(space_id,destination_id,event_id,next_attempt_at_ms)
+                    SELECT d.space_id,d.id,o.event_id,o.due_ms
+                    FROM webhook_destinations d JOIN outbox o USING(space_id)
+                    WHERE d.space_id=NEW.space_id AND d.enabled=1 AND o.event_id=NEW.event_id;
+                END
+                """,
+                "DROP TABLE saved_webhook_deliveries",
+                "DROP TABLE saved_webhook_events",
+                "DROP TABLE saved_entry_schedules",
+                "DROP TABLE saved_audit_events",
+                "DROP TABLE saved_outbox",
+            ],
+        },
     ]
+}
+
+pub fn latest_schema_version() -> i64 {
+    migrations().len().to_i64()
 }
 
 @derive(Copy, Eq, Show)

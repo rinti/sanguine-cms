@@ -2,7 +2,7 @@ namespace sanguine
 
 priv const VERSION: str = "0.1.0"
 
-priv layer Services = { storage.SQLite, jobs.WebhookHttp, identity.Digest, media.NativeImage, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+priv layer Services = { storage.SQLite, jobs.WebhookHttp, identity.Digest, media.NativeImage, recovery.NativeFs, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
 
 /// Sanguine headless CMS
 @derive(cli.Command)
@@ -29,6 +29,12 @@ priv enum Command {
     Schema(SchemaCommand),
     /// Maintain the Space-scoped public search index locally.
     Search(SearchCommand),
+    /// Capture a consistent local backup of SQLite state and original media blobs.
+    Backup { out: str },
+    /// Verify a local backup directory or archive without modifying any targets.
+    Verify { from: str },
+    /// Offline restore of a verified backup into empty or absent target paths.
+    Restore { from: str, db: str, media_dir: str },
     /// Show command usage.
     Help,
     /// Print the Sanguine version.
@@ -61,7 +67,7 @@ priv fn database(path: str, upgrade: bool) -> u8 needs { storage.SQLite, std.sys
 }
 
 priv fn execute(command: Command) -> u8
-    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, jobs.WebhookHttp, identity.Digest, media.NativeImage, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, jobs.WebhookHttp, identity.Digest, media.NativeImage, recovery.NativeFs, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     match command {
         .Help => {
@@ -69,13 +75,16 @@ priv fn execute(command: Command) -> u8
             std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Long))?
         },
         .Version => std.sys.Stdio.write_out("$VERSION\n")?,
-        .Config | .Serve | .Migrate | .Status | .Identity(_) | .Jobs(_) | .Webhooks(_) | .Schema(_) | .Search(_) => {
+        .Verify { from } => return run_verify(from)?,
+        .Restore { from, db, media_dir } => return run_restore(from, db, media_dir)?,
+        .Config | .Serve | .Migrate | .Status | .Identity(_) | .Jobs(_) | .Webhooks(_) | .Schema(_) | .Search(_) | .Backup { .. } => {
             let cfg = config.load() catch {
                 config.Invalid { message } => {
                     std.sys.Stdio.eprintln("sanguine: $message")
                     return 2
                 },
             }
+            if command is .Backup { out } { return run_backup(cfg.db_path, cfg.media_dir, out)? }
             if command is .Identity(action) { return administer(cfg.db_path, action)? }
             if command is .Webhooks(action) {
                 return run_webhooks(cfg.db_path, action)?
@@ -102,7 +111,7 @@ priv fn execute(command: Command) -> u8
 }
 
 priv fn run() -> u8
-    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, jobs.WebhookHttp, identity.Digest, media.NativeImage, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Stdio, storage.SQLite, jobs.WebhookHttp, identity.Digest, media.NativeImage, recovery.NativeFs, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     cli.run_as<Command>("sanguine", VERSION, execute)?
 }

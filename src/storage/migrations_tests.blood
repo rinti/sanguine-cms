@@ -773,3 +773,62 @@ test "migration 24 normalizes historical locales and initializes independent tra
         assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
     }
 }
+
+test "migration 25 adds paused state for outbox and webhook deliveries preserving existing rows and triggers" {
+    provide { SQLite } {
+        let db = connect(":memory:", READ_WRITE + CREATE)?
+        defer Connection.close(move db)
+        let _ = apply(mut db, migrations().slice(0, 24))?
+        db.transaction { mut tx =>
+            let _ = tx.execute("INSERT INTO spaces(id,root_id) VALUES ('s','home')", [])?
+            let _ = tx.execute("""
+                INSERT INTO entries(space_id,id,parent_id,position,slug,title,locale,type_key,version,draft_id)
+                VALUES ('s','home',NULL,0,'','Home','en','index',1,'r1')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO revisions(space_id,id,entry_id,type_key,slug,title,author_id,created_ms,schema_version,content)
+                VALUES ('s','r1','home','index','','Home','local',100,1,'{}')
+                """, [])?
+            let _ = tx.execute("INSERT INTO principals(space_id,id,kind,name) VALUES ('s','u1','user','Editor')", [])?
+            let _ = tx.execute("""
+                INSERT INTO audit_events(space_id,event_id,actor_id,action,target_kind,target_id,request_id,occurred_ms,scope_kind,scope_id)
+                VALUES ('s','ev1','u1','schedule.create','entry','home','req1',100,'space','s'),
+                       ('s','ev2','u1','entry.publish','entry','home','req2',100,'space','s')
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO entry_schedules(space_id,id,entry_id,action,target_revision_id,publication_instance_id,run_at_ms,status,created_by,created_ms,updated_ms)
+                VALUES ('s','ev1','home','publish','r1','pub1',200,'pending','u1',100,100)
+                """, [])?
+            let _ = tx.execute("""
+                INSERT INTO webhook_destinations(space_id,id,url,secret_env,enabled)
+                VALUES ('s','hook1','http://127.0.0.1:9999/hook','SANGUINE_WEBHOOK_TEST',1)
+                """, [])?
+            let _ = tx.execute("INSERT INTO webhook_events(space_id,event_id,payload) VALUES ('s','ev2','{}')", [])?
+        }?
+        let upgraded = apply(mut db, migrations())?
+        assert upgraded.version == upgraded.latest && upgraded.latest >= 25
+        assert db.query("SELECT count(*) FROM audit_events", [])?[0][0] == Value.Integer(2)
+        assert db.query("SELECT count(*) FROM outbox", [])?[0][0] == Value.Integer(2)
+        assert db.query("SELECT count(*) FROM entry_schedules", [])?[0][0] == Value.Integer(1)
+        assert db.query("SELECT count(*) FROM webhook_deliveries", [])?[0][0] == Value.Integer(1)
+
+        // Transitioning outbox and webhook_deliveries to paused works.
+        assert db.execute("UPDATE outbox SET state='paused',worker_id=NULL,lease_until_ms=NULL WHERE space_id='s' AND event_id='ev1'", [])? == 1
+        assert db.execute("UPDATE webhook_deliveries SET state='paused',lease=NULL WHERE space_id='s' AND event_id='ev2'", [])? == 1
+
+        // Check constraints still enforce non-leased invariant.
+        assert (try db.execute("UPDATE outbox SET worker_id='w' WHERE space_id='s' AND event_id='ev1'", [])) is .Err(.Constraint)
+        assert (try db.execute("UPDATE webhook_deliveries SET lease='l' WHERE space_id='s' AND event_id='ev2'", [])) is .Err(.Constraint)
+
+        // Triggers remain active after migration.
+        assert (try db.execute("DELETE FROM audit_events WHERE event_id='ev1'", [])) is .Err(.Constraint)
+        let _ = db.execute("""
+            INSERT INTO audit_events(space_id,event_id,actor_id,action,target_kind,target_id,request_id,occurred_ms,scope_kind,scope_id)
+            VALUES ('s','ev3','u1','entry.publish','entry','home','req3',100,'space','s')
+            """, [])?
+        assert db.query("SELECT state FROM outbox WHERE event_id='ev3'", [])?[0][0] == Value.Text("ready")
+        let _ = db.execute("INSERT INTO webhook_events(space_id,event_id,payload) VALUES ('s','ev3','{}')", [])?
+        assert db.query("SELECT state FROM webhook_deliveries WHERE event_id='ev3'", [])?[0][0] == Value.Text("ready")
+        assert db.query("PRAGMA foreign_key_check", [])?.is_empty()
+    }
+}

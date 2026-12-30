@@ -1,0 +1,302 @@
+namespace sanguine.recovery
+
+priv const TAR_BLOCK: u64 = 512
+priv const MAX_TAR_ENTRIES: u64 = 100000
+priv const MAX_TAR_ENTRY_BYTES: u64 = 536870912
+
+pub struct TarEntry {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct TarError {
+    pub message: str,
+}
+
+priv fn write_octal(mut header: Vec<u8>, offset: u64, width: u64, value: u64) fails { TarError } {
+    if width < 2 { fail TarError { message: "invalid tar octal field width" } }
+    let digits = width - 1
+    let v = value
+    for idx in 0..digits {
+        let pos = offset + digits - 1 - idx
+        let d = (v & 7).to_u8()
+        header[pos] = 48 + d
+        v = v >> 3
+    }
+    if v != 0 { fail TarError { message: "value exceeds tar octal field capacity" } }
+    header[offset + digits] = 0
+}
+
+priv fn write_ascii(mut header: Vec<u8>, offset: u64, max_len: u64, text: str) fails { TarError } {
+    if text.len() > max_len { fail TarError { message: "tar header field too long" } }
+    for i in 0..text.len() {
+        header[offset + i] = text.byte(i)
+    }
+}
+
+priv fn split_ustar_path(path: str) -> (str, str) fails { TarError } {
+    if path.is_empty() { fail TarError { message: "tar path must not be empty" } }
+    if path.len() <= 100 {
+        return ("", path.clone())
+    }
+    // Split on '/' so prefix <= 155 and name <= 100.
+    let split_at: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {
+            let prefix_len = i
+            let name_len = path.len() - i - 1
+            if prefix_len > 0 && prefix_len <= 155 && name_len > 0 && name_len <= 100 {
+                split_at = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = split_at else {
+        fail TarError { message: "tar entry path exceeds POSIX ustar length limits" }
+    }
+    (path[0..idx].clone(), path[idx + 1..path.len()].clone())
+}
+
+priv fn make_header(path: str, mode: u64, size: u64, mtime: u64, typeflag: u8) -> Vec<u8> fails { TarError } {
+    let header = Vec.filled<u8>(TAR_BLOCK, 0)
+    let (prefix, name) = split_ustar_path(path)?
+    write_ascii(mut header, 0, 100, name)?
+    write_octal(mut header, 100, 8, mode)?
+    write_octal(mut header, 108, 8, 0)?
+    write_octal(mut header, 116, 8, 0)?
+    write_octal(mut header, 124, 12, size)?
+    write_octal(mut header, 136, 12, mtime)?
+    // Checksum placeholder: 8 ASCII spaces.
+    for i in 148..156 {
+        header[i] = 32
+    }
+    header[156] = typeflag
+    write_ascii(mut header, 257, 6, "ustar")?
+    header[262] = 0
+    header[263] = 48
+    header[264] = 48
+    if !prefix.is_empty() {
+        write_ascii(mut header, 345, 155, prefix)?
+    }
+    let sum: u64 = 0
+    for i in 0..TAR_BLOCK {
+        sum += header[i].to_u64()
+    }
+    write_octal(mut header, 148, 7, sum)?
+    header[155] = 32
+    header
+}
+
+priv fn push_padded_bytes(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    let rem = data.len() % TAR_BLOCK
+    if rem != 0 {
+        for _ in 0..(TAR_BLOCK - rem) {
+            out.push(0)
+        }
+    }
+}
+
+/// Encode deterministic POSIX ustar tar bytes with restrictive modes (`0700` dirs, `0600` files).
+pub fn encode_tar(entries: Vec<TarEntry>, mtime_sec: u64) -> Vec<u8> fails { TarError } {
+    let out: Vec<u8> = []
+    let has_media = for entry in entries {
+        if entry.path.starts_with("media/blobs/") {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_media {
+        let d1 = make_header("media/", 448, 0, mtime_sec, 53)?
+        for b in d1 { out.push(b) }
+        let d2 = make_header("media/blobs/", 448, 0, mtime_sec, 53)?
+        for b in d2 { out.push(b) }
+    }
+    for entry in entries {
+        let h = make_header(entry.path, 384, entry.bytes.len(), mtime_sec, 48)?
+        for b in h { out.push(b) }
+        push_padded_bytes(mut out, entry.bytes)
+    }
+    // Standard two 512-byte zero EOF blocks.
+    for _ in 0..(TAR_BLOCK * 2) {
+        out.push(0)
+    }
+    out
+}
+
+priv fn is_zero_block(raw: [u8], offset: u64) -> bool {
+    for i in 0..TAR_BLOCK {
+        if raw[offset + i] != 0 { return false }
+    }
+    true
+}
+
+priv fn read_cstr_field(raw: [u8], offset: u64, max_len: u64) -> str fails { TarError } {
+    let end = max_len
+    for i in 0..max_len {
+        if raw[offset + i] == 0 {
+            end = i
+            break
+        }
+    }
+    let slice: Vec<u8> = Vec.with_capacity(end)
+    for i in 0..end {
+        slice.push(raw[offset + i])
+    }
+    std.text.from_utf8(slice) catch {
+        _ => fail TarError { message: "tar header contains non-UTF-8 path" },
+    }
+}
+
+priv fn parse_octal_field(raw: [u8], offset: u64, width: u64) -> u64 fails { TarError } {
+    let start: u64 = 0
+    while start < width && (raw[offset + start] == 32 || raw[offset + start] == 0) {
+        start += 1
+    }
+    let end = width
+    while end > start && (raw[offset + end - 1] == 32 || raw[offset + end - 1] == 0) {
+        end -= 1
+    }
+    if start == end {
+        return 0
+    }
+    let acc: u64 = 0
+    for i in start..end {
+        let b = raw[offset + i]
+        if b < 48 || b > 55 {
+            fail TarError { message: "tar header contains invalid octal field" }
+        }
+        if acc > (std.u64.MAX >> 3) {
+            fail TarError { message: "tar header numeric field overflows" }
+        }
+        acc = (acc << 3) + (b - 48).to_u64()
+    }
+    acc
+}
+
+priv fn verify_header_checksum(raw: [u8], offset: u64) fails { TarError } {
+    let stored = parse_octal_field(raw, offset + 148, 8)?
+    let computed: u64 = 0
+    for i in 0..TAR_BLOCK {
+        let b: u64 = if i >= 148 && i < 156 { 32 } else { raw[offset + i].to_u64() }
+        computed += b
+    }
+    if stored != computed {
+        fail TarError { message: "corrupt tar header checksum" }
+    }
+}
+
+priv fn check_strict_relative(raw_path: str, is_dir: bool) -> str fails { TarError } {
+    if raw_path.is_empty() {
+        fail TarError { message: "archive entry has an empty path" }
+    }
+    for i in 0..raw_path.len() {
+        let b = raw_path.byte(i)
+        if b < 32 || b == 127 || b == 92 {
+            fail TarError { message: "archive entry path contains forbidden characters: $raw_path" }
+        }
+    }
+    if raw_path.starts_with("/") {
+        fail TarError { message: "archive entry uses forbidden absolute path: $raw_path" }
+    }
+    let clean = raw_path.clone()
+    if is_dir && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    if clean.is_empty() || clean.ends_with("/") {
+        fail TarError { message: "archive entry has malformed path: $raw_path" }
+    }
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail TarError { message: "archive entry contains path traversal or empty segment: $raw_path" }
+        }
+    }
+    clean
+}
+
+/// Strictly decode POSIX ustar tar bytes. Rejects symlinks, hardlinks, special files,
+/// PAX/GNU extended headers, path traversal, duplicates, bad checksums, and truncation.
+pub fn decode_tar(raw: [u8]) -> Vec<TarEntry> fails { TarError } {
+    if raw.len() < TAR_BLOCK * 2 || (raw.len() % TAR_BLOCK) != 0 {
+        fail TarError { message: "truncated or misaligned tar archive" }
+    }
+    let entries: Vec<TarEntry> = []
+    let seen: Set<str> = Set.new()
+    let pos: u64 = 0
+    let saw_eof = false
+    while pos < raw.len() {
+        if is_zero_block(raw, pos) {
+            // Every remaining byte after the EOF zero block must be zero.
+            let check = pos + TAR_BLOCK
+            while check < raw.len() {
+                if !is_zero_block(raw, check) {
+                    fail TarError { message: "corrupt tar archive: trailing data after end-of-archive" }
+                }
+                check += TAR_BLOCK
+            }
+            saw_eof = true
+            break
+        }
+        verify_header_checksum(raw, pos)?
+        let name = read_cstr_field(raw, pos, 100)?
+        let prefix = read_cstr_field(raw, pos + 345, 155)?
+        let combined = if prefix.is_empty() { name } else { "$prefix/$name" }
+        let typeflag = raw[pos + 156]
+        if typeflag == 50 {
+            fail TarError { message: "archive contains forbidden symbolic link entry: $combined" }
+        }
+        if typeflag == 49 {
+            fail TarError { message: "archive contains forbidden hard link entry: $combined" }
+        }
+        if typeflag == 51 || typeflag == 52 || typeflag == 54 {
+            fail TarError { message: "archive contains forbidden device or FIFO entry: $combined" }
+        }
+        if typeflag == 120 || typeflag == 103 || typeflag == 76 || typeflag == 75 {
+            fail TarError { message: "archive contains unsupported extended tar header: $combined" }
+        }
+        if typeflag == 53 {
+            let dir_size = parse_octal_field(raw, pos + 124, 12)?
+            if dir_size != 0 {
+                fail TarError { message: "directory tar entry must have zero size: $combined" }
+            }
+            let clean_dir = check_strict_relative(combined, true)?
+            if clean_dir != "media" && clean_dir != "media/blobs" {
+                fail TarError { message: "archive contains unexpected directory entry: $combined" }
+            }
+            pos += TAR_BLOCK
+            continue
+        }
+        if typeflag != 48 && typeflag != 0 {
+            fail TarError { message: "archive contains unsupported tar entry type for: $combined" }
+        }
+        let clean_path = check_strict_relative(combined, false)?
+        let size = parse_octal_field(raw, pos + 124, 12)?
+        if size > MAX_TAR_ENTRY_BYTES {
+            fail TarError { message: "archive entry exceeds maximum supported size: $clean_path" }
+        }
+        let data_start = pos + TAR_BLOCK
+        let padded = ((size + TAR_BLOCK - 1) / TAR_BLOCK) * TAR_BLOCK
+        if padded > raw.len() - data_start {
+            fail TarError { message: "truncated tar archive while reading: $clean_path" }
+        }
+        if entries.len() >= MAX_TAR_ENTRIES {
+            fail TarError { message: "archive exceeds maximum entry count" }
+        }
+        if !seen.insert(clean_path.clone()) {
+            fail TarError { message: "archive contains duplicate entry: $clean_path" }
+        }
+        let bytes: Vec<u8> = Vec.with_capacity(size)
+        for i in 0..size {
+            bytes.push(raw[data_start + i])
+        }
+        entries.push(TarEntry { path: clean_path, bytes: move bytes })
+        pos = data_start + padded
+    }
+    if !saw_eof {
+        fail TarError { message: "truncated tar archive: missing end-of-archive marker" }
+    }
+    entries
+}

@@ -1,0 +1,325 @@
+namespace sanguine.recovery
+
+priv fn setup_populated_install(db_path: str, media_dir: str) -> (str, str, str, str, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, sanguine.storage.SQLite, sanguine.identity.Digest }
+    fails { sanguine.storage.Error, sanguine.entries.Error, sanguine.identity.Error, sanguine.policy.Error, sanguine.media.Error } {
+    let _ = sanguine.storage.migrate(db_path)?
+    let db = sanguine.storage.Connection.open(db_path, .ReadWrite)?
+    defer sanguine.storage.Connection.close(move db)
+
+    let root = sanguine.entries.create_space(mut db, "en", "index", sanguine.entries.Draft {
+        slug: "", author_id: "local", created_ms: 1000, schema_version: 1, content: "{}",
+    })?
+    let space = root.key.space_id.clone()
+    let user_id = sanguine.identity.provision(mut db, space, "user", "Alice")?
+    sanguine.policy.first_admin(mut db, space, user_id)?
+    let cred = sanguine.identity.issue(mut db, space, user_id, "manage", 3600)?
+
+    // Seed a real media blob + asset row + a regenerable variant cache file to ensure variants are excluded.
+    let pdf_bytes = std.bytes.of_str("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n")
+    let staged = sanguine.media.stage_bytes(media_dir, pdf_bytes, "application/pdf", 1048576)?
+    let folder_id = "folder-1"
+    let asset_id = "asset-1"
+    db.transaction { mut tx =>
+        let _ = tx.execute("INSERT INTO asset_folders(space_id,id,parent_id) VALUES (?1,?2,NULL)", [
+            .Text(space.clone()), .Text(folder_id.clone()),
+        ])?
+        let _ = tx.execute("INSERT INTO folders(space_id,id,name,created_by,created_ms,updated_ms) VALUES (?1,?2,'Docs',?3,1000,1000)", [
+            .Text(space.clone()), .Text(folder_id.clone()), .Text(user_id.clone()),
+        ])?
+        let _ = tx.execute("""
+            INSERT INTO assets(space_id,id,folder_id,storage_key,filename,mime_type,byte_size,sha256,created_by,created_ms,updated_ms,public_release)
+            VALUES (?1,?2,?3,?4,'guide.pdf','application/pdf',?5,?6,?7,1000,1000,1)
+            """, [
+            .Text(space.clone()), .Text(asset_id.clone()), .Text(folder_id.clone()),
+            .Text(staged.storage_key.clone()), .Integer(staged.byte_size), .Text(staged.sha256.clone()),
+            .Text(user_id.clone()),
+        ])?
+
+        // Seed an active preview grant + unsaved candidate snapshot.
+        let _ = tx.execute("""
+            INSERT INTO preview_grants(id,space_id,entry_id,revision_id,audience,secret_digest,issued_by,issued_at_ms,expires_at_ms)
+            VALUES ('grant-1',?1,?2,?3,'web',?4,?5,1000,9000000000000)
+            """, [
+            .Text(space.clone()), .Text(root.key.id.clone()), .Text(root.draft_id.clone()),
+            .Text(sanguine.identity.sha256_hex("secret-token-value")?), .Text(user_id.clone()),
+        ])?
+        let _ = tx.execute("""
+            INSERT INTO preview_snapshots(grant_id,space_id,entry_id,base_revision_id,snapshot_json,expires_at_ms)
+            VALUES ('grant-1',?1,?2,?3,'{"title":"Unsaved"}',9000000000000)
+            """, [
+            .Text(space.clone()), .Text(root.key.id.clone()), .Text(root.draft_id.clone()),
+        ])?
+
+        // Seed a pending webhook delivery and pending schedule job.
+        let _ = tx.execute("""
+            INSERT INTO webhook_destinations(space_id,id,url,secret_env,enabled)
+            VALUES (?1,'hook-1','http://127.0.0.1:9999/hook','SANGUINE_WEBHOOK_TEST',1)
+            """, [.Text(space.clone())])?
+        tx.record(space, sanguine.storage.Event {
+            actor_id: user_id.clone(), action: "entry.publish", target_kind: "entry", target_id: root.key.id.clone(),
+        }, "evt-wh-1")?
+        let _ = tx.execute("INSERT INTO webhook_events(space_id,event_id,payload) VALUES (?1,'evt-wh-1','{}')", [
+            .Text(space.clone()),
+        ])?
+        tx.record(space, sanguine.storage.Event {
+            actor_id: user_id.clone(), action: "schedule.create", target_kind: "entry", target_id: root.key.id.clone(),
+        }, "evt-sched-1")?
+        let _ = tx.execute("""
+            INSERT INTO entry_schedules(space_id,id,entry_id,action,target_revision_id,publication_instance_id,run_at_ms,status,created_by,created_ms,updated_ms)
+            VALUES (?1,'evt-sched-1',?2,'publish',?3,'pub-inst-1',2000,'pending',?4,1000,1000)
+            """, [
+            .Text(space.clone()), .Text(root.key.id.clone()), .Text(root.draft_id.clone()), .Text(user_id.clone()),
+        ])?
+    }?
+
+    // Write a fake variant cache file that MUST be excluded from backups.
+    let variant_dir = std.path.join(std.path.join(media_dir, "variants"), "cache")
+    let _ = try std.sys.Fs.make_dir_all(variant_dir)
+    let _ = try std.sys.Fs.write(std.path.join(variant_dir, "thumb.webp"), std.bytes.of_str("cached-variant"))
+
+    (space, user_id, cred.token, staged.storage_key, root.key.id)
+}
+
+test "tar round-trip and strict rejection of traversal, symlinks, hardlinks, bad checksums and truncation" {
+    let entries: Vec<TarEntry> = [
+        TarEntry { path: "manifest.json", bytes: std.bytes.of_str("{}") },
+        TarEntry { path: "media/blobs/abc-123", bytes: std.bytes.of_str("hello-blob") },
+    ]
+    let raw = encode_tar(entries, 1700000000)?
+    let decoded = decode_tar(raw)?
+    assert decoded.len() == 2
+    assert decoded[0].path == "manifest.json"
+    assert decoded[1].path == "media/blobs/abc-123"
+    assert decoded[1].bytes == std.bytes.of_str("hello-blob")
+
+    // Truncated archive fails.
+    assert (try decode_tar(raw.slice(0, raw.len() - 10))) is .Err(_)
+    assert (try decode_tar(raw.slice(0, 512))) is .Err(_)
+
+    // Corrupted checksum fails.
+    let bad_sum = raw.clone()
+    bad_sum[0] = 90
+    assert (try decode_tar(bad_sum)) is .Err(_)
+
+    // Path traversal entry fails.
+    let evil = encode_tar([TarEntry { path: "../escape.txt", bytes: std.bytes.of_str("x") }], 0)?
+    assert (try decode_tar(evil)) is .Err(_)
+
+    // Absolute path entry fails.
+    let abs_tar = encode_tar([TarEntry { path: "/etc/passwd", bytes: std.bytes.of_str("x") }], 0)?
+    assert (try decode_tar(abs_tar)) is .Err(_)
+
+    // Symlink entry fails (typeflag = '2' = 50, recompute checksum).
+    let sym = make_header("media/blobs/link", 448, 0, 0, 50)?
+    let sym_archive: Vec<u8> = []
+    for b in sym { sym_archive.push(b) }
+    for _ in 0..1024 { sym_archive.push(0) }
+    assert (try decode_tar(sym_archive)) is .Err(_)
+
+    // Hardlink entry fails (typeflag = '1' = 49).
+    let hlink = make_header("media/blobs/hlink", 384, 0, 0, 49)?
+    let hlink_archive: Vec<u8> = []
+    for b in hlink { hlink_archive.push(b) }
+    for _ in 0..1024 { hlink_archive.push(0) }
+    assert (try decode_tar(hlink_archive)) is .Err(_)
+}
+
+test "directory and tar.gz backup, verify, offline restore, post-restore safety, permissions and resume" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sanguine-rec-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src_db = dir.join("src.sqlite3")?
+        let src_media = dir.join("src-media")?
+        let (space, _user_id, old_token, storage_key, _root_id) = setup_populated_install(src_db, src_media)?
+
+        // 1. Backup to directory and to .tar.gz archive.
+        let out_dir = dir.join("backup-dir")?
+        let out_tgz = dir.join("backup.tar.gz")?
+        let dir_rep = backup(BackupOptions {
+            db_path: src_db.clone(), media_dir: src_media.clone(), out_path: out_dir.clone(), sanguine_version: "0.1.0",
+        })?
+        assert dir_rep.format == "directory"
+        assert dir_rep.media_blob_count == 1
+        assert dir_rep.file_count == 2
+
+        let tgz_rep = backup(BackupOptions {
+            db_path: src_db.clone(), media_dir: src_media.clone(), out_path: out_tgz.clone(), sanguine_version: "0.1.0",
+        })?
+        assert tgz_rep.format == "tar.gz"
+        assert tgz_rep.media_blob_count == 1
+
+        // Verify restrictive POSIX permissions (0700 dirs, 0600 files).
+        assert (std.sys.Fs.lstat(out_dir)?.mode & 511u16) == 448u16
+        assert (std.sys.Fs.lstat(std.path.join(out_dir, "manifest.json"))?.mode & 511u16) == 384u16
+        assert (std.sys.Fs.lstat(std.path.join(out_dir, "database.sqlite3"))?.mode & 511u16) == 384u16
+        assert (std.sys.Fs.lstat(std.path.join(out_dir, "media"))?.mode & 511u16) == 448u16
+        assert (std.sys.Fs.lstat(std.path.join(std.path.join(out_dir, "media"), "blobs"))?.mode & 511u16) == 448u16
+        assert (std.sys.Fs.lstat(std.path.join(std.path.join(std.path.join(out_dir, "media"), "blobs"), storage_key))?.mode & 511u16) == 384u16
+        assert (std.sys.Fs.lstat(out_tgz)?.mode & 511u16) == 384u16
+
+        // Variant cache was excluded.
+        assert !std.sys.Fs.exists(std.path.join(std.path.join(out_dir, "media"), "variants"))?
+
+        // Verify command succeeds on both directory and archive.
+        let v_dir = verify(out_dir)?
+        assert v_dir.schema_version == sanguine.storage.latest_schema_version()
+        let v_tgz = verify(out_tgz)?
+        assert v_tgz.format == "tar.gz"
+        assert v_tgz.media_blob_count == 1
+
+        // 2. Restore from .tar.gz into fresh targets.
+        let restored_db = dir.join("restored/app.sqlite3")?
+        let restored_media = dir.join("restored/media")?
+        let r_rep = restore(out_tgz, restored_db, restored_media)?
+        assert r_rep.media_blob_count == 1
+        assert r_rep.revoked_credentials == 1
+        assert r_rep.revoked_preview_grants == 1
+        assert r_rep.purged_preview_snapshots == 1
+        assert r_rep.paused_outbox_jobs >= 2
+        assert r_rep.paused_webhook_deliveries == 1
+        assert r_rep.audit_events_recorded == 1
+
+        // Restored files have 0700/0600 modes.
+        assert (std.sys.Fs.lstat(restored_db)?.mode & 511u16) == 384u16
+        assert (std.sys.Fs.lstat(restored_media)?.mode & 511u16) == 448u16
+        assert (std.sys.Fs.lstat(std.path.join(restored_media, "blobs"))?.mode & 511u16) == 448u16
+        assert (std.sys.Fs.lstat(std.path.join(std.path.join(restored_media, "blobs"), storage_key))?.mode & 511u16) == 384u16
+
+        // Old credential fails authentication after restore.
+        let auth_denied = try {
+            let _ = sanguine.identity.authenticate(restored_db, old_token)?
+            false
+        } catch {
+            sanguine.identity.Error.Unavailable => true,
+            _ => ?,
+        }
+        assert auth_denied
+
+        // Inspect restored SQLite state: revoked preview grants, empty preview snapshots,
+        // paused outbox + webhook deliveries, and installation.restore audit event.
+        {
+            let rdb = sanguine.storage.Connection.open(restored_db, .ReadWrite)?
+            defer sanguine.storage.Connection.close(move rdb)
+            assert rdb.query("SELECT count(*) FROM credentials WHERE revoked=0", [])?[0][0] == sanguine.storage.Value.Integer(0)
+            assert rdb.query("SELECT count(*) FROM preview_grants WHERE revoked_at_ms IS NULL AND consumed_at_ms IS NULL", [])?[0][0] == sanguine.storage.Value.Integer(0)
+            assert rdb.query("SELECT count(*) FROM preview_snapshots", [])?[0][0] == sanguine.storage.Value.Integer(0)
+            assert rdb.query("SELECT state FROM outbox WHERE event_id='evt-sched-1'", [])?[0][0] == sanguine.storage.Value.Text("paused")
+            assert rdb.query("SELECT state FROM webhook_deliveries WHERE event_id='evt-wh-1'", [])?[0][0] == sanguine.storage.Value.Text("paused")
+            assert rdb.query("SELECT count(*) FROM audit_events WHERE space_id=?1 AND action='installation.restore'", [.Text(space.clone())])?[0][0] == sanguine.storage.Value.Integer(1)
+
+            // Paused schedule cannot be claimed until resumed.
+            assert sanguine.jobs.claim(mut rdb, space, "schedule.create", "w1")?.is_none()
+
+            // Explicit resume transitions paused jobs back to ready.
+            let j_res = sanguine.jobs.resume(mut rdb, .Some(space.clone()))?
+            assert j_res.resumed >= 2
+            assert rdb.query("SELECT state FROM outbox WHERE event_id='evt-sched-1'", [])?[0][0] == sanguine.storage.Value.Text("ready")
+
+            let w_res = sanguine.jobs.resume_webhooks(mut rdb, .Some(space.clone()))?
+            assert w_res.resumed == 1
+            assert rdb.query("SELECT state FROM webhook_deliveries WHERE event_id='evt-wh-1'", [])?[0][0] == sanguine.storage.Value.Text("ready")
+        }
+
+        // 3. Refusal to overwrite existing non-empty DB or non-empty media dir.
+        let empty_media = dir.join("empty-media-2")?
+        std.sys.Fs.create_dir(empty_media)?
+        assert (try restore(out_dir, restored_db, empty_media)) is .Err(_)
+
+        let fresh_db = dir.join("fresh-db-2.sqlite3")?
+        assert (try restore(out_dir, fresh_db, restored_media)) is .Err(_)
+        assert !std.sys.Fs.exists(fresh_db)?
+
+        // 4. Explicitly empty DB file and empty media directory ARE allowed.
+        let zero_db = dir.join("zero.sqlite3")?
+        std.sys.Fs.write(zero_db, [])?
+        let empty_dir = dir.join("empty-media-ok")?
+        std.sys.Fs.create_dir(empty_dir)?
+        let r_empty = restore(out_dir, zero_db, empty_dir)?
+        assert r_empty.media_blob_count == 1
+    }
+}
+
+test "verification failures leave target directories completely untouched" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sanguine-rec-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let src_db = dir.join("src.sqlite3")?
+        let src_media = dir.join("src-media")?
+        let (_space, _user, _tok, storage_key, _root_id) = setup_populated_install(src_db, src_media)?
+
+        let out_dir = dir.join("backup-dir")?
+        let _ = backup(BackupOptions {
+            db_path: src_db.clone(), media_dir: src_media.clone(), out_path: out_dir.clone(), sanguine_version: "0.1.0",
+        })?
+
+        let target_root = dir.join("must-stay-untouched")?
+        let target_db = std.path.join(target_root, "app.sqlite3")
+        let target_media = std.path.join(target_root, "media")
+
+        // A. Corrupt blob checksum fails and leaves target untouched.
+        let blob_p = std.path.join(std.path.join(std.path.join(out_dir, "media"), "blobs"), storage_key)
+        let orig_blob = std.sys.Fs.read(blob_p)?
+        let bad_blob = orig_blob.clone()
+        bad_blob[0] = bad_blob[0] ^ 255u8
+        std.sys.Fs.write(blob_p, bad_blob)?
+        assert (try restore(out_dir, target_db, target_media)) is .Err(_)
+        assert !std.sys.Fs.exists(target_root)?
+
+        // B. Missing blob fails and leaves target untouched.
+        std.sys.Fs.remove(blob_p)?
+        assert (try restore(out_dir, target_db, target_media)) is .Err(_)
+        assert !std.sys.Fs.exists(target_root)?
+        std.sys.Fs.write(blob_p, orig_blob)?
+
+        // C. Symlink inside backup directory fails and leaves target untouched.
+        let extra_link = std.path.join(out_dir, "evil-link")
+        std.sys.Fs.symlink(src_db, extra_link)?
+        assert (try restore(out_dir, target_db, target_media)) is .Err(_)
+        assert !std.sys.Fs.exists(target_root)?
+        std.sys.Fs.remove(extra_link)?
+
+        // D. Schema version mismatch in manifest fails and leaves target untouched.
+        let manifest_p = std.path.join(out_dir, "manifest.json")
+        let orig_manifest = std.sys.Fs.read_text(manifest_p)?
+        let bad_manifest = orig_manifest.replace(
+            "\"schema_version\": ${sanguine.storage.latest_schema_version()}",
+            "\"schema_version\": 999",
+        )
+        std.sys.Fs.write(manifest_p, std.bytes.of_str(bad_manifest))?
+        assert (try restore(out_dir, target_db, target_media)) is .Err(_)
+        assert !std.sys.Fs.exists(target_root)?
+        std.sys.Fs.write(manifest_p, std.bytes.of_str(orig_manifest))?
+
+        // E. Truncated SQLite file (even if manifest checksum is rewritten!) fails integrity check.
+        let db_p = std.path.join(out_dir, "database.sqlite3")
+        let trunc_bytes = std.sys.Fs.read(db_p)?.slice(0, 200)
+        std.sys.Fs.write(db_p, trunc_bytes)?
+        let trunc_sha = sha256_bytes(trunc_bytes)?
+        let parsed = parse_manifest_strict(orig_manifest)?
+        let rewritten_files: Vec<ManifestFile> = []
+        for f in parsed.files {
+            if f.path == "database.sqlite3" {
+                rewritten_files.push(ManifestFile { path: f.path.clone(), byte_size: trunc_bytes.len(), sha256: trunc_sha.clone() })
+            } else {
+                rewritten_files.push(ManifestFile { path: f.path.clone(), byte_size: f.byte_size, sha256: f.sha256.clone() })
+            }
+        }
+        let rewritten = Manifest {
+            format_version: parsed.format_version,
+            sanguine_version: parsed.sanguine_version,
+            schema_version: parsed.schema_version,
+            created_at_ms: parsed.created_at_ms,
+            files: rewritten_files,
+        }
+        std.sys.Fs.write(manifest_p, std.bytes.of_str(std.json.encode(rewritten)))?
+        assert (try restore(out_dir, target_db, target_media)) is .Err(_)
+        assert !std.sys.Fs.exists(target_root)?
+    }
+}

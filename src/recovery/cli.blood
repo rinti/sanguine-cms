@@ -1,0 +1,45 @@
+namespace sanguine
+
+priv fn run_backup(db_path: str, media_dir: str, out: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, storage.SQLite, identity.Digest, recovery.NativeFs }
+    fails { std.sys.IoError } {
+    let report = recovery.backup(recovery.BackupOptions {
+        db_path: db_path.clone(),
+        media_dir: media_dir.clone(),
+        out_path: out.clone(),
+        sanguine_version: VERSION,
+    }) catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: backup failed [${err.code}]: ${err.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    0
+}
+
+priv fn run_verify(from: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, storage.SQLite, identity.Digest, recovery.NativeFs }
+    fails { std.sys.IoError } {
+    let report = recovery.verify(from) catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: verify failed [${err.code}]: ${err.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    0
+}
+
+priv fn run_restore(from: str, db: str, media_dir: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, storage.SQLite, identity.Digest, recovery.NativeFs }
+    fails { std.sys.IoError } {
+    let report = recovery.restore(from, db, media_dir) catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: restore failed [${err.code}]: ${err.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    0
+}

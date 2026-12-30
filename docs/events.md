@@ -31,6 +31,7 @@ pruning. The management API provides read-only history.
 | `principal.provision`, `principal.disable`, `credential.issue`, `credential.rotate`, `credential.revoke` | Affected principal. Rotation is one change. |
 | `group.create`, `group.delete`, `membership.add`, `membership.remove` | Group and policy scope, plus the member principal for membership changes. |
 | `grant.add`, `grant.remove` | Principal or group, policy scope and permission. First administrator provisioning adds an admin grant. |
+| `installation.restore` | Space restored offline via `./sanguine restore` (actor `local`). Recorded in each restored Space alongside post-restore credential revocation and outbound job pausing. See [backup and offline restore](recovery.md). |
 
 The ledger records the actor ID, server-generated request ID and UTC Unix
 time in milliseconds. HTTP policy writes use the authenticated principal

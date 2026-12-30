@@ -1,0 +1,1222 @@
+namespace sanguine.recovery
+
+pub const FORMAT_VERSION: u64 = 1
+pub const DB_ENTRY_PATH: str = "database.sqlite3"
+pub const MANIFEST_ENTRY_PATH: str = "manifest.json"
+
+priv const DIR_MODE: u32 = 448   // 0700
+priv const FILE_MODE: u32 = 384  // 0600
+priv const MAX_MANIFEST_BYTES: u64 = 16777216
+priv const MAX_ARCHIVE_BYTES: u64 = 536870912
+
+pub shareable extern service NativeFs {
+    fn chmod_nofollow(path: std.ffi.CStr, mode: u32) -> i32 = "sanguine_chmod_nofollow"
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ManifestFile {
+    pub path: str,
+    pub byte_size: u64,
+    pub sha256: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    pub format_version: u64,
+    pub sanguine_version: str,
+    pub schema_version: i64,
+    pub created_at_ms: i64,
+    pub files: Vec<ManifestFile>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BackupReport {
+    pub out_path: str,
+    pub format: str,
+    pub schema_version: i64,
+    pub created_at_ms: i64,
+    pub file_count: u64,
+    pub media_blob_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub from_path: str,
+    pub format: str,
+    pub format_version: u64,
+    pub schema_version: i64,
+    pub created_at_ms: i64,
+    pub file_count: u64,
+    pub media_blob_count: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RestoreReport {
+    pub from_path: str,
+    pub db_path: str,
+    pub media_dir: str,
+    pub schema_version: i64,
+    pub media_blob_count: u64,
+    pub revoked_credentials: i64,
+    pub revoked_preview_grants: i64,
+    pub purged_preview_snapshots: i64,
+    pub paused_outbox_jobs: i64,
+    pub paused_webhook_deliveries: i64,
+    pub audit_events_recorded: i64,
+}
+
+priv struct AssetExpectation {
+    storage_key: str,
+    sha256: str,
+    byte_size: u64,
+}
+
+priv struct VerifiedBackup {
+    manifest: Manifest,
+    format: str,
+    stage_db: str,
+    blob_keys: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct BackupOptions {
+    pub db_path: str,
+    pub media_dir: str,
+    pub out_path: str,
+    pub sanguine_version: str,
+}
+
+@derive(Copy)
+priv struct SafetySummary {
+    revoked_credentials: i64,
+    revoked_preview_grants: i64,
+    purged_preview_snapshots: i64,
+    paused_outbox_jobs: i64,
+    paused_webhook_deliveries: i64,
+    audit_events_recorded: i64,
+}
+
+priv fn fail_err(code: str, message: str) -> Error {
+    Error { code: code.clone(), message: message.clone() }
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { Error } {
+    let id = std.Uuid.v4() catch { _ => fail fail_err("random_failed", "cannot generate staging identifier") }
+    id.text()
+}
+
+priv fn chmod_strict(path: str, mode: u32) needs { NativeFs } fails { Error } {
+    let rc = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch {
+            _ => fail fail_err("invalid_path", "path contains embedded NUL byte: $path")
+        }
+        NativeFs.chmod_nofollow(cpath, mode)
+    }
+    if rc != 0 {
+        fail fail_err("chmod_failed", "cannot set restrictive permissions on $path")
+    }
+}
+
+priv fn valid_local_path(path: str, allow_trailing_slash: bool) -> bool {
+    if path.trim().is_empty() || path == ":memory:" || path.starts_with("file:") {
+        return false
+    }
+    if !allow_trailing_slash && path.ends_with("/") {
+        return false
+    }
+    for c in path.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    for part in path.split("/") {
+        for piece in part.split("\\") {
+            if piece == ".." { return false }
+        }
+    }
+    let trimmed = if path.ends_with("/") && path.len() > 1 { path[0..path.len() - 1].clone() } else { path.clone() }
+    let .Some(name) = std.path.file_name_view(trimmed) else { return false }
+    !name.trim().is_empty()
+}
+
+priv fn valid_blob_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let lower_hex = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !lower_hex && b != 45 { return false }
+    }
+    true
+}
+
+priv fn valid_backup_payload_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == 92 { return false }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { return false }
+    }
+    if path == DB_ENTRY_PATH { return true }
+    if path.starts_with("media/blobs/") {
+        let key = path[12..path.len()].clone()
+        return valid_blob_key(key)
+    }
+    false
+}
+
+priv fn is_gzip_ext(path: str) -> bool {
+    path.ends_with(".tar.gz") || path.ends_with(".tgz")
+}
+
+priv fn is_archive_ext(path: str) -> bool {
+    is_gzip_ext(path) || path.ends_with(".tar")
+}
+
+priv fn parent_or_dot(path: str) -> str {
+    let p = std.path.parent(path) ?? ""
+    if p.is_empty() { "." } else { p }
+}
+
+priv fn sync_dir_quiet(dir: str) needs { std.sys.Fs } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) ?? ()
+}
+
+priv fn create_private_dir(path: str) needs { std.sys.Fs, NativeFs } fails { Error } {
+    std.sys.Fs.create_dir_mode(path, DIR_MODE) catch {
+        err => fail fail_err("io_error", "cannot create directory $path (${err.path})")
+    }
+    chmod_strict(path, DIR_MODE)?
+}
+
+priv fn make_stage_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, NativeFs } fails { Error } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let clean_base = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+    let dir = std.path.join(clean_base, "$prefix-${new_id()?}")
+    create_private_dir(dir)?
+    dir
+}
+
+priv fn write_file_strict(path: str, data: [u8]) needs { std.sys.Fs, NativeFs } fails { Error } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, FILE_MODE) catch {
+        _ => fail fail_err("io_error", "cannot create file $path")
+    }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_res is .Err(_) {
+        std.sys.Fs.remove(path) ?? ()
+        fail fail_err("io_error", "cannot write file $path")
+    }
+    chmod_strict(path, FILE_MODE)?
+}
+
+priv fn copy_and_hash_file(src: str, dst: str) -> (u64, str)
+    needs { std.sys.Fs, sanguine.identity.Digest, NativeFs } fails { Error } {
+    let src_fd = std.sys.Fs.open(src, .ReadNonBlockNoFollow) catch {
+        _ => fail fail_err("io_error", "cannot open source file $src (missing or symbolic link)")
+    }
+    defer std.sys.Fs.close_quiet(move src_fd)
+    let st = std.sys.Fs.stat_fd(src_fd) catch {
+        _ => fail fail_err("io_error", "cannot stat source file $src")
+    }
+    if !(st.kind is .File) {
+        fail fail_err("invalid_source", "source path is not a regular file: $src")
+    }
+    let dst_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dst), .ReadWriteCreateNew, FILE_MODE) catch {
+        _ => fail fail_err("io_error", "cannot create staged file $dst")
+    }
+    let hasher = sanguine.media.Hasher.new() catch {
+        _ => {
+            std.sys.Fs.close_quiet(move dst_fd)
+            std.sys.Fs.remove(dst) ?? ()
+            fail fail_err("hash_error", "cannot initialize SHA-256 hasher")
+        },
+    }
+    let total: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let copy_res = try {
+        loop {
+            buf.clear()
+            let n = std.sys.Fs.read_some(src_fd, mut buf) catch {
+                _ => fail fail_err("io_error", "failed reading source file $src")
+            }
+            if n == 0 { break }
+            let view_bytes = buf.view_of()
+            std.sys.Fs.write_all(dst_fd, view_bytes) catch {
+                _ => fail fail_err("io_error", "failed writing staged file $dst")
+            }
+            hasher.update(view_bytes) catch {
+                _ => fail fail_err("hash_error", "SHA-256 update failed for $src")
+            }
+            total += n
+        }
+        std.sys.Fs.sync(dst_fd, .Stable) catch {
+            _ => fail fail_err("io_error", "fsync failed for $dst")
+        }
+        hasher.finish() catch {
+            _ => fail fail_err("hash_error", "SHA-256 finalization failed for $src")
+        }
+    }
+    std.sys.Fs.close_quiet(move dst_fd)
+    match copy_res {
+        .Ok(digest) => {
+            chmod_strict(dst, FILE_MODE)?
+            (total, digest)
+        },
+        .Err(err) => {
+            std.sys.Fs.remove(dst) ?? ()
+            fail err
+        },
+    }
+}
+
+priv fn hash_existing_file(path: str) -> (u64, str)
+    needs { std.sys.Fs, sanguine.identity.Digest } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => fail fail_err("io_error", "cannot open file for hashing: $path")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => fail fail_err("io_error", "cannot stat file for hashing: $path")
+    }
+    if !(st.kind is .File) {
+        fail fail_err("invalid_source", "expected regular file: $path")
+    }
+    let hasher = sanguine.media.Hasher.new() catch {
+        _ => fail fail_err("hash_error", "cannot initialize SHA-256 hasher")
+    }
+    let total: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) catch {
+            _ => fail fail_err("io_error", "failed reading file for hashing: $path")
+        }
+        if n == 0 { break }
+        hasher.update(buf.view_of()) catch {
+            _ => fail fail_err("hash_error", "SHA-256 update failed for $path")
+        }
+        total += n
+    }
+    let digest = hasher.finish() catch {
+        _ => fail fail_err("hash_error", "SHA-256 finalization failed for $path")
+    }
+    (total, digest)
+}
+
+priv fn sha256_bytes(data: [u8]) -> str needs { sanguine.identity.Digest } fails { Error } {
+    let hasher = sanguine.media.Hasher.new() catch {
+        _ => fail fail_err("hash_error", "cannot initialize SHA-256 hasher")
+    }
+    hasher.update(data) catch {
+        _ => fail fail_err("hash_error", "SHA-256 update failed")
+    }
+    hasher.finish() catch {
+        _ => fail fail_err("hash_error", "SHA-256 finalization failed")
+    }
+}
+
+priv fn read_sqlite_assets(db_path: str) -> Vec<AssetExpectation>
+    needs { sanguine.storage.SQLite } fails { Error } {
+    let db = sanguine.storage.Connection.open(db_path, .ReadOnly) catch {
+        sanguine.storage.Error.UnknownSchema(v) =>
+            fail fail_err("schema_mismatch", "database schema version $v is newer than this binary supports"),
+        sanguine.storage.Error.MigrationRequired(st) =>
+            fail fail_err("schema_mismatch", "database schema version ${st.version} does not match expected version ${st.latest}"),
+        sanguine.storage.Error.InvalidSchema =>
+            fail fail_err("invalid_database", "unrecognized or inconsistent Sanguine database schema"),
+        err => fail fail_err("database_error", "cannot open SQLite snapshot ($err)"),
+    }
+    defer sanguine.storage.Connection.close(move db)
+    let integrity = db.query("PRAGMA integrity_check", []) catch {
+        _ => fail fail_err("corrupt_database", "SQLite integrity_check failed on snapshot")
+    }
+    if integrity.len() != 1 || integrity[0].len() != 1 || integrity[0][0] != sanguine.storage.Value.Text("ok") {
+        fail fail_err("corrupt_database", "SQLite snapshot failed integrity_check")
+    }
+    let fk_rows = db.query("PRAGMA foreign_key_check", []) catch {
+        _ => fail fail_err("corrupt_database", "SQLite foreign_key_check failed on snapshot")
+    }
+    if !fk_rows.is_empty() {
+        fail fail_err("corrupt_database", "SQLite snapshot failed foreign_key_check")
+    }
+    let rows = db.query("SELECT storage_key, sha256, byte_size FROM assets ORDER BY storage_key", []) catch {
+        _ => fail fail_err("database_error", "cannot query assets table in SQLite snapshot")
+    }
+    let out: Vec<AssetExpectation> = []
+    for row in rows {
+        let .Text(key) = row[0] else { fail fail_err("corrupt_database", "invalid asset storage_key in snapshot") }
+        let .Text(digest) = row[1] else { fail fail_err("corrupt_database", "invalid asset sha256 in snapshot") }
+        let .Integer(size) = row[2] else { fail fail_err("corrupt_database", "invalid asset byte_size in snapshot") }
+        if !valid_blob_key(key) || digest.len() != 64 || !std.enc.is_lower_hex(digest) || size <= 0 {
+            fail fail_err("corrupt_database", "invalid asset metadata row in snapshot")
+        }
+        out.push(AssetExpectation {
+            storage_key: key.clone(),
+            sha256: digest.clone(),
+            byte_size: size.to_u64(),
+        })
+    }
+    out
+}
+
+priv fn parse_manifest_file_entry(mut item: std.json.Cursor) -> ManifestFile fails { Error } {
+    let ik = item.kind() catch { _ => fail fail_err("invalid_manifest", "manifest files entry must be a JSON object") }
+    if !(ik is .Object) {
+        fail fail_err("invalid_manifest", "manifest files entry must be a JSON object")
+    }
+    let path: Option<str> = .None
+    let byte_size: Option<u64> = .None
+    let sha256: Option<str> = .None
+    loop {
+        let nf = item.next_field() catch { _ => fail fail_err("invalid_manifest", "malformed manifest file entry") }
+        let .Some(field) = nf else { break }
+        let key = field.key_str() catch { _ => fail fail_err("invalid_manifest", "invalid key in manifest file entry") }
+        match key {
+            "path" => {
+                if path.is_some() { fail fail_err("invalid_manifest", "duplicate path in manifest file entry") }
+                let s = field.value.as_str() catch { _ => fail fail_err("invalid_manifest", "manifest file path must be a string") }
+                if !valid_backup_payload_path(s) {
+                    fail fail_err("invalid_path", "manifest contains disallowed or traversal path: $s")
+                }
+                path = .Some(s)
+            },
+            "byte_size" => {
+                if byte_size.is_some() { fail fail_err("invalid_manifest", "duplicate byte_size in manifest file entry") }
+                let n = field.value.as_u64() catch { _ => fail fail_err("invalid_manifest", "manifest byte_size must be a non-negative integer") }
+                byte_size = .Some(n)
+            },
+            "sha256" => {
+                if sha256.is_some() { fail fail_err("invalid_manifest", "duplicate sha256 in manifest file entry") }
+                let s = field.value.as_str() catch { _ => fail fail_err("invalid_manifest", "manifest sha256 must be a string") }
+                if s.len() != 64 || !std.enc.is_lower_hex(s) {
+                    fail fail_err("invalid_manifest", "manifest sha256 must be 64 lowercase hex characters")
+                }
+                sha256 = .Some(s)
+            },
+            _ => fail fail_err("invalid_manifest", "manifest file entry contains unrecognized field: $key"),
+        }
+    }
+    let .Some(p) = path else { fail fail_err("invalid_manifest", "manifest file entry missing path") }
+    let .Some(sz) = byte_size else { fail fail_err("invalid_manifest", "manifest file entry missing byte_size") }
+    let .Some(h) = sha256 else { fail fail_err("invalid_manifest", "manifest file entry missing sha256") }
+    ManifestFile { path: p, byte_size: sz, sha256: h }
+}
+
+priv fn parse_manifest_strict(raw: str) -> Manifest fails { Error } {
+    let cur = std.json.Cursor.new(raw)
+    let doc = cur.next_doc() catch { _ => fail fail_err("invalid_manifest", "manifest.json is malformed JSON") }
+    let .Some(obj) = doc else { fail fail_err("invalid_manifest", "manifest.json is empty") }
+    let kind = obj.kind() catch { _ => fail fail_err("invalid_manifest", "manifest.json must be a JSON object") }
+    if !(kind is .Object) {
+        fail fail_err("invalid_manifest", "manifest.json must be a JSON object")
+    }
+    let format_version: Option<u64> = .None
+    let sanguine_version: Option<str> = .None
+    let schema_version: Option<i64> = .None
+    let created_at_ms: Option<i64> = .None
+    let files: Option<Vec<ManifestFile>> = .None
+
+    loop {
+        let nf = obj.next_field() catch { _ => fail fail_err("invalid_manifest", "manifest.json contains malformed field") }
+        let .Some(field) = nf else { break }
+        let key = field.key_str() catch { _ => fail fail_err("invalid_manifest", "manifest.json contains invalid key") }
+        match key {
+            "format_version" => {
+                if format_version.is_some() { fail fail_err("invalid_manifest", "duplicate format_version in manifest.json") }
+                let v = field.value.as_u64() catch { _ => fail fail_err("invalid_manifest", "format_version must be an integer") }
+                format_version = .Some(v)
+            },
+            "sanguine_version" => {
+                if sanguine_version.is_some() { fail fail_err("invalid_manifest", "duplicate sanguine_version in manifest.json") }
+                let s = field.value.as_str() catch { _ => fail fail_err("invalid_manifest", "sanguine_version must be a string") }
+                if s.trim().is_empty() || s.len() > 64 {
+                    fail fail_err("invalid_manifest", "invalid sanguine_version in manifest.json")
+                }
+                sanguine_version = .Some(s)
+            },
+            "schema_version" => {
+                if schema_version.is_some() { fail fail_err("invalid_manifest", "duplicate schema_version in manifest.json") }
+                let v = field.value.as_i64() catch { _ => fail fail_err("invalid_manifest", "schema_version must be an integer") }
+                schema_version = .Some(v)
+            },
+            "created_at_ms" => {
+                if created_at_ms.is_some() { fail fail_err("invalid_manifest", "duplicate created_at_ms in manifest.json") }
+                let v = field.value.as_i64() catch { _ => fail fail_err("invalid_manifest", "created_at_ms must be an integer") }
+                created_at_ms = .Some(v)
+            },
+            "files" => {
+                if files.is_some() { fail fail_err("invalid_manifest", "duplicate files in manifest.json") }
+                let fk = field.value.kind() catch { _ => fail fail_err("invalid_manifest", "files must be a JSON array") }
+                if !(fk is .Array) {
+                    fail fail_err("invalid_manifest", "files must be a JSON array")
+                }
+                let list: Vec<ManifestFile> = []
+                let seen: Set<str> = Set.new()
+                loop {
+                    let ne = field.value.next_elem() catch { _ => fail fail_err("invalid_manifest", "malformed files array") }
+                    let .Some(elem) = ne else { break }
+                    let entry = parse_manifest_file_entry(mut elem)?
+                    if !seen.insert(entry.path.clone()) {
+                        fail fail_err("invalid_manifest", "duplicate file entry in manifest.json: ${entry.path}")
+                    }
+                    list.push(move entry)
+                }
+                files = .Some(move list)
+            },
+            _ => fail fail_err("invalid_manifest", "manifest.json contains unrecognized field: $key"),
+        }
+    }
+    let extra = cur.next_doc() catch { _ => fail fail_err("invalid_manifest", "manifest.json contains trailing garbage") }
+    if extra.is_some() {
+        fail fail_err("invalid_manifest", "manifest.json must contain a single JSON object")
+    }
+    let .Some(fv) = format_version else { fail fail_err("invalid_manifest", "manifest.json missing format_version") }
+    let .Some(sv) = sanguine_version else { fail fail_err("invalid_manifest", "manifest.json missing sanguine_version") }
+    let .Some(scv) = schema_version else { fail fail_err("invalid_manifest", "manifest.json missing schema_version") }
+    let .Some(ts) = created_at_ms else { fail fail_err("invalid_manifest", "manifest.json missing created_at_ms") }
+    let .Some(fl) = files else { fail fail_err("invalid_manifest", "manifest.json missing files") }
+
+    if fv != FORMAT_VERSION {
+        fail fail_err("unsupported_manifest", "unsupported backup manifest format_version $fv (expected $FORMAT_VERSION)")
+    }
+    let latest = sanguine.storage.latest_schema_version()
+    if scv != latest {
+        fail fail_err("schema_mismatch", "backup schema_version $scv is incompatible with this binary (expected $latest)")
+    }
+    let has_db = false
+    for f in fl {
+        if f.path == DB_ENTRY_PATH { has_db = true }
+    }
+    if !has_db {
+        fail fail_err("invalid_manifest", "manifest.json does not list $DB_ENTRY_PATH")
+    }
+    Manifest {
+        format_version: fv,
+        sanguine_version: sv,
+        schema_version: scv,
+        created_at_ms: ts,
+        files: move fl,
+    }
+}
+
+priv fn check_sqlite_header(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        _ => fail fail_err("corrupt_database", "cannot open staged SQLite snapshot")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => fail fail_err("corrupt_database", "cannot stat staged SQLite snapshot")
+    }
+    if !(st.kind is .File) || st.len < 100 {
+        fail fail_err("corrupt_database", "staged SQLite database is truncated or empty")
+    }
+    let hdr = std.sys.Fs.read_exact_at(fd, 0, 16) catch {
+        _ => fail fail_err("corrupt_database", "cannot read SQLite header")
+    }
+    let expected = std.bytes.of_str("SQLite format 3")
+    for i in 0..15 {
+        if hdr[i] != expected[i] {
+            fail fail_err("corrupt_database", "database.sqlite3 is not a valid SQLite 3 database")
+        }
+    }
+    if hdr[15] != 0 {
+        fail fail_err("corrupt_database", "database.sqlite3 header magic is corrupt")
+    }
+}
+
+priv fn check_backup_out_target(out_path: str, as_archive: bool) needs { std.sys.Fs } fails { Error } {
+    let st_res = try std.sys.Fs.lstat(out_path)
+    match st_res {
+        .Err(io) if io.kind is .NotFound => (),
+        .Err(_) => fail fail_err("invalid_output", "cannot inspect backup output path: $out_path"),
+        .Ok(st) => {
+            if as_archive {
+                fail fail_err("target_exists", "refusing to overwrite existing backup output: $out_path")
+            }
+            if !(st.kind is .Dir) {
+                fail fail_err("target_exists", "refusing to overwrite existing non-directory path: $out_path")
+            }
+            let listing = std.sys.Fs.list_lossless(out_path) catch {
+                _ => fail fail_err("invalid_output", "cannot list existing output directory: $out_path")
+            }
+            if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+                fail fail_err("target_exists", "refusing to overwrite non-empty backup directory: $out_path")
+            }
+        },
+    }
+}
+
+/// Capture a consistent SQLite snapshot (via VACUUM INTO), copy original media blobs
+/// excluding regenerable variant caches, write manifest.json, and enforce 0700/0600 modes.
+pub fn backup(opts: BackupOptions) -> BackupReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs }
+    fails { Error } {
+    let db_path = opts.db_path
+    let media_dir = opts.media_dir
+    let out_path = opts.out_path
+    let sanguine_version = opts.sanguine_version
+    if !valid_local_path(out_path, false) {
+        fail fail_err("invalid_output", "backup --out path is invalid: $out_path")
+    }
+    let as_archive = is_archive_ext(out_path)
+    let as_gzip = is_gzip_ext(out_path)
+    check_backup_out_target(out_path, as_archive)?
+
+    let src_stat = std.sys.Fs.lstat(db_path) catch {
+        _ => fail fail_err("missing_database", "source database does not exist: $db_path")
+    }
+    if !(src_stat.kind is .File) {
+        fail fail_err("invalid_database", "source database must be a regular file (not a directory or symlink): $db_path")
+    }
+
+    let stage_root = make_stage_dir("sanguine-backup")?
+    defer { std.sys.Fs.remove_tree(stage_root) ?? () }
+
+    let stage_db = std.path.join(stage_root, DB_ENTRY_PATH)
+    // Open source DB, verify schema, and capture a consistent single-file snapshot with VACUUM INTO.
+    {
+        let src_db = sanguine.storage.Connection.open(db_path, .ReadWrite) catch {
+            sanguine.storage.Error.UnknownSchema(v) =>
+                fail fail_err("schema_mismatch", "source database schema $v is newer than this binary supports"),
+            sanguine.storage.Error.MigrationRequired(st) =>
+                fail fail_err("schema_mismatch", "source database schema ${st.version} requires migration to ${st.latest} before backup"),
+            sanguine.storage.Error.InvalidSchema =>
+                fail fail_err("invalid_database", "unrecognized Sanguine database at $db_path"),
+            err => fail fail_err("database_error", "cannot open source database ($err)"),
+        }
+        defer sanguine.storage.Connection.close(move src_db)
+        let _ = src_db.query("PRAGMA busy_timeout = 5000", []) catch {
+            _ => fail fail_err("database_error", "cannot configure busy_timeout on source database")
+        }
+        let _ = src_db.execute("VACUUM INTO ?1", [.Text(stage_db.clone())]) catch {
+            sanguine.storage.Error.Busy => fail fail_err("database_busy", "source database is busy; retry backup"),
+            err => fail fail_err("database_error", "SQLite VACUUM INTO snapshot failed ($err)"),
+        }
+    }
+    chmod_strict(stage_db, FILE_MODE)?
+    // Sync snapshot file to stable storage before inspecting and hashing.
+    {
+        let fd = std.sys.Fs.open(stage_db, .ReadNonBlockNoFollow) catch {
+            _ => fail fail_err("io_error", "cannot open staged SQLite snapshot")
+        }
+        let sync_res = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close_quiet(move fd)
+        if sync_res is .Err(_) {
+            fail fail_err("io_error", "cannot sync staged SQLite snapshot")
+        }
+    }
+
+    let assets = read_sqlite_assets(stage_db)?
+    let (db_size, db_sha) = hash_existing_file(stage_db)?
+
+    let stage_media = std.path.join(stage_root, "media")
+    let stage_blobs = std.path.join(stage_media, "blobs")
+    create_private_dir(stage_media)?
+    create_private_dir(stage_blobs)?
+
+    let files: Vec<ManifestFile> = []
+    files.push(ManifestFile {
+        path: DB_ENTRY_PATH,
+        byte_size: db_size,
+        sha256: db_sha,
+    })
+
+    let blob_keys: Vec<str> = []
+    for asset in assets {
+        let src_blob = std.path.join(std.path.join(media_dir, "blobs"), asset.storage_key)
+        let dst_blob = std.path.join(stage_blobs, asset.storage_key)
+        let (copied_size, copied_sha) = copy_and_hash_file(src_blob, dst_blob)?
+        if copied_size != asset.byte_size || !sanguine.identity.equal_digest(copied_sha, asset.sha256) {
+            fail fail_err("corrupt_media", "media blob ${asset.storage_key} does not match database checksum or size")
+        }
+        files.push(ManifestFile {
+            path: "media/blobs/${asset.storage_key}",
+            byte_size: copied_size,
+            sha256: copied_sha,
+        })
+        blob_keys.push(asset.storage_key.clone())
+    }
+
+    let created_at_ms = sanguine.storage.now_ms()
+    let schema_version = sanguine.storage.latest_schema_version()
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        sanguine_version: sanguine_version.clone(),
+        schema_version,
+        created_at_ms,
+        files,
+    }
+    let manifest_raw = std.json.format_pretty(std.json.encode(manifest)) catch {
+        _ => fail fail_err("encode_error", "cannot format manifest.json")
+    }
+    let manifest_text = "$manifest_raw\n"
+    let stage_manifest = std.path.join(stage_root, MANIFEST_ENTRY_PATH)
+    write_file_strict(stage_manifest, manifest_text)?
+
+    // Ensure output parent directory exists before staging sibling output.
+    let out_parent = parent_or_dot(out_path)
+    if out_parent != "." {
+        std.sys.Fs.make_dir_all(out_parent) catch {
+            _ => fail fail_err("io_error", "cannot create backup parent directory $out_parent")
+        }
+    }
+
+    if as_archive {
+        let tar_entries: Vec<TarEntry> = []
+        tar_entries.push(TarEntry {
+            path: MANIFEST_ENTRY_PATH,
+            bytes: std.bytes.of_str(manifest_text),
+        })
+        let db_bytes = std.sys.Fs.read_regular_bounded_nofollow(stage_db, MAX_ARCHIVE_BYTES) catch {
+            _ => fail fail_err("io_error", "cannot read staged SQLite snapshot for archiving")
+        }
+        tar_entries.push(TarEntry {
+            path: DB_ENTRY_PATH,
+            bytes: std.bytes.Bytes.into_vec(move db_bytes),
+        })
+        for key in blob_keys {
+            let p = std.path.join(stage_blobs, key)
+            let b = std.sys.Fs.read_regular_bounded_nofollow(p, MAX_ARCHIVE_BYTES) catch {
+                _ => fail fail_err("io_error", "cannot read staged media blob $key for archiving")
+            }
+            tar_entries.push(TarEntry {
+                path: "media/blobs/$key",
+                bytes: std.bytes.Bytes.into_vec(move b),
+            })
+        }
+        let mtime_sec: u64 = if created_at_ms > 0 { (created_at_ms / 1000).to_u64() } else { 0 }
+        let tar_bytes = encode_tar(tar_entries, mtime_sec) catch {
+            err => fail fail_err("archive_error", err.message)
+        }
+        let archive_bytes = if as_gzip { std.compress.gzip.compress(tar_bytes) } else { move tar_bytes }
+        let tmp_archive = std.path.join(out_parent, ".sanguine-backup-${new_id()?}.tmp")
+        errdefer { std.sys.Fs.remove(tmp_archive) ?? () }
+        write_file_strict(tmp_archive, archive_bytes)?
+        std.sys.Fs.rename(tmp_archive, out_path) catch {
+            _ => fail fail_err("io_error", "cannot move backup archive into $out_path")
+        }
+        chmod_strict(out_path, FILE_MODE)?
+        sync_dir_quiet(out_parent)
+    } else {
+        let tmp_dir = std.path.join(out_parent, ".sanguine-backup-${new_id()?}.dir")
+        errdefer { std.sys.Fs.remove_tree(tmp_dir) ?? () }
+        create_private_dir(tmp_dir)?
+        let tmp_media = std.path.join(tmp_dir, "media")
+        let tmp_blobs = std.path.join(tmp_media, "blobs")
+        create_private_dir(tmp_media)?
+        create_private_dir(tmp_blobs)?
+        write_file_strict(std.path.join(tmp_dir, MANIFEST_ENTRY_PATH), manifest_text)?
+        let _ = copy_and_hash_file(stage_db, std.path.join(tmp_dir, DB_ENTRY_PATH))?
+        for key in blob_keys {
+            let _ = copy_and_hash_file(std.path.join(stage_blobs, key), std.path.join(tmp_blobs, key))?
+        }
+        sync_dir_quiet(tmp_blobs)
+        sync_dir_quiet(tmp_media)
+        sync_dir_quiet(tmp_dir)
+        std.sys.Fs.rename(tmp_dir, out_path) catch {
+            _ => fail fail_err("io_error", "cannot move backup directory into $out_path")
+        }
+        chmod_strict(out_path, DIR_MODE)?
+        sync_dir_quiet(out_parent)
+    }
+
+    let fmt = if as_gzip { "tar.gz" } else if as_archive { "tar" } else { "directory" }
+    BackupReport {
+        out_path: out_path.clone(),
+        format: fmt,
+        schema_version,
+        created_at_ms,
+        file_count: 1 + blob_keys.len(),
+        media_blob_count: blob_keys.len(),
+    }
+}
+
+priv fn stage_from_directory(from_dir: str, stage_root: str) -> (Manifest, Vec<str>)
+    needs { std.sys.Fs, sanguine.identity.Digest, NativeFs } fails { Error } {
+    let top = std.sys.Fs.list_lossless(from_dir) catch {
+        _ => fail fail_err("io_error", "cannot list backup directory: $from_dir")
+    }
+    if !top.invalid.is_empty() {
+        fail fail_err("invalid_backup", "backup directory contains non-UTF-8 entry names")
+    }
+    let found_manifest = false
+    let actual_files: Set<str> = Set.new()
+    for entry in top.entries {
+        let full = std.path.join(from_dir, entry.name)
+        let st = std.sys.Fs.lstat(full) catch {
+            _ => fail fail_err("io_error", "cannot inspect backup entry: ${entry.name}")
+        }
+        if st.kind is .Symlink {
+            fail fail_err("forbidden_symlink", "backup directory contains forbidden symbolic link: ${entry.name}")
+        }
+        match entry.name {
+            "manifest.json" => {
+                if !(st.kind is .File) {
+                    fail fail_err("invalid_manifest", "manifest.json must be a regular file")
+                }
+                found_manifest = true
+            },
+            "database.sqlite3" => {
+                if !(st.kind is .File) {
+                    fail fail_err("invalid_database", "database.sqlite3 must be a regular file")
+                }
+                let _ = actual_files.insert(DB_ENTRY_PATH.clone())
+            },
+            "media" => {
+                if !(st.kind is .Dir) {
+                    fail fail_err("invalid_backup", "media entry must be a directory")
+                }
+                let media_list = std.sys.Fs.list_lossless(full) catch {
+                    _ => fail fail_err("io_error", "cannot list backup media directory")
+                }
+                if !media_list.invalid.is_empty() {
+                    fail fail_err("invalid_backup", "backup media directory contains non-UTF-8 names")
+                }
+                for mentry in media_list.entries {
+                    let mfull = std.path.join(full, mentry.name)
+                    let mst = std.sys.Fs.lstat(mfull) catch {
+                        _ => fail fail_err("io_error", "cannot inspect media/${mentry.name}")
+                    }
+                    if mst.kind is .Symlink {
+                        fail fail_err("forbidden_symlink", "backup contains forbidden symbolic link: media/${mentry.name}")
+                    }
+                    if mentry.name != "blobs" || !(mst.kind is .Dir) {
+                        fail fail_err("invalid_backup", "backup contains unexpected media entry: media/${mentry.name}")
+                    }
+                    let blobs_list = std.sys.Fs.list_lossless(mfull) catch {
+                        _ => fail fail_err("io_error", "cannot list backup media/blobs directory")
+                    }
+                    if !blobs_list.invalid.is_empty() {
+                        fail fail_err("invalid_backup", "backup media/blobs contains non-UTF-8 names")
+                    }
+                    for bentry in blobs_list.entries {
+                        let bfull = std.path.join(mfull, bentry.name)
+                        let bst = std.sys.Fs.lstat(bfull) catch {
+                            _ => fail fail_err("io_error", "cannot inspect media/blobs/${bentry.name}")
+                        }
+                        if bst.kind is .Symlink {
+                            fail fail_err("forbidden_symlink", "backup contains forbidden symbolic link: media/blobs/${bentry.name}")
+                        }
+                        if !(bst.kind is .File) || !valid_blob_key(bentry.name) {
+                            fail fail_err("invalid_backup", "backup contains invalid media blob entry: media/blobs/${bentry.name}")
+                        }
+                        let _ = actual_files.insert("media/blobs/${bentry.name}")
+                    }
+                }
+            },
+            _ => fail fail_err("invalid_backup", "backup directory contains unexpected entry: ${entry.name}"),
+        }
+    }
+    if !found_manifest {
+        fail fail_err("invalid_manifest", "backup directory is missing manifest.json")
+    }
+    let manifest_bytes = std.sys.Fs.read_regular_bounded_nofollow(
+        std.path.join(from_dir, MANIFEST_ENTRY_PATH), MAX_MANIFEST_BYTES
+    ) catch {
+        _ => fail fail_err("invalid_manifest", "cannot read manifest.json")
+    }
+    let manifest_str = manifest_bytes.to_str() catch {
+        _ => fail fail_err("invalid_manifest", "manifest.json is not valid UTF-8")
+    }
+    let manifest = parse_manifest_strict(manifest_str)?
+
+    if actual_files.len() != manifest.files.len() {
+        fail fail_err("manifest_mismatch", "backup directory files do not match manifest.json file list")
+    }
+    let stage_media = std.path.join(stage_root, "media")
+    let stage_blobs = std.path.join(stage_media, "blobs")
+    create_private_dir(stage_media)?
+    create_private_dir(stage_blobs)?
+
+    let blob_keys: Vec<str> = []
+    for f in manifest.files {
+        if !actual_files.contains(f.path) {
+            fail fail_err("missing_file", "backup is missing file listed in manifest: ${f.path}")
+        }
+        let src = std.path.join(from_dir, f.path)
+        let dst = std.path.join(stage_root, f.path)
+        let (actual_size, actual_sha) = copy_and_hash_file(src, dst)?
+        if actual_size != f.byte_size {
+            fail fail_err("checksum_mismatch", "byte size mismatch for ${f.path}: expected ${f.byte_size}, got $actual_size")
+        }
+        if !sanguine.identity.equal_digest(actual_sha, f.sha256) {
+            fail fail_err("checksum_mismatch", "SHA-256 checksum mismatch for ${f.path}")
+        }
+        if f.path.starts_with("media/blobs/") {
+            blob_keys.push(f.path[12..f.path.len()].clone())
+        }
+    }
+    (manifest, blob_keys)
+}
+
+priv fn stage_from_archive(from_file: str, stage_root: str) -> (Manifest, str, Vec<str>)
+    needs { std.sys.Fs, sanguine.identity.Digest, NativeFs } fails { Error } {
+    let raw_buf = std.sys.Fs.read_regular_bounded_nofollow(from_file, MAX_ARCHIVE_BYTES) catch {
+        _ => fail fail_err("io_error", "cannot read backup archive: $from_file")
+    }
+    let raw = std.bytes.Bytes.into_vec(move raw_buf)
+    if raw.is_empty() {
+        fail fail_err("corrupt_archive", "backup archive is empty")
+    }
+    let is_gzip = raw.len() >= 2 && raw[0] == 31 && raw[1] == 139
+    let tar_bytes = if is_gzip {
+        std.compress.gzip.decompress(raw, MAX_ARCHIVE_BYTES) catch {
+            _ => fail fail_err("corrupt_archive", "backup gzip archive is truncated or corrupted")
+        }
+    } else {
+        move raw
+    }
+    let entries = decode_tar(tar_bytes) catch {
+        err => fail fail_err("invalid_archive", err.message)
+    }
+
+    let manifest_text: Option<str> = .None
+    let entry_map: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let p = entries[i].path
+        if p == MANIFEST_ENTRY_PATH {
+            if entries[i].bytes.len() > MAX_MANIFEST_BYTES {
+                fail fail_err("invalid_manifest", "manifest.json exceeds maximum allowed size")
+            }
+            let s = std.text.from_utf8_slice(entries[i].bytes) catch {
+                _ => fail fail_err("invalid_manifest", "manifest.json is not valid UTF-8")
+            }
+            manifest_text = .Some(s)
+        } else {
+            if !valid_backup_payload_path(p) {
+                fail fail_err("invalid_archive", "archive contains disallowed file path: $p")
+            }
+            entry_map.insert(p.clone(), i)
+        }
+    }
+    let .Some(m_str) = manifest_text else {
+        fail fail_err("invalid_manifest", "backup archive is missing manifest.json")
+    }
+    let manifest = parse_manifest_strict(m_str)?
+    if entry_map.len() != manifest.files.len() {
+        fail fail_err("manifest_mismatch", "backup archive files do not match manifest.json file list")
+    }
+
+    let stage_media = std.path.join(stage_root, "media")
+    let stage_blobs = std.path.join(stage_media, "blobs")
+    create_private_dir(stage_media)?
+    create_private_dir(stage_blobs)?
+
+    let blob_keys: Vec<str> = []
+    for f in manifest.files {
+        let .Some(idx) = entry_map.lookup(f.path) else {
+            fail fail_err("missing_file", "backup archive is missing file listed in manifest: ${f.path}")
+        }
+        let payload = entries[idx].bytes
+        if payload.len() != f.byte_size {
+            fail fail_err("checksum_mismatch", "byte size mismatch for ${f.path}: expected ${f.byte_size}, got ${payload.len()}")
+        }
+        let digest = sha256_bytes(payload)?
+        if !sanguine.identity.equal_digest(digest, f.sha256) {
+            fail fail_err("checksum_mismatch", "SHA-256 checksum mismatch for ${f.path}")
+        }
+        let dst = std.path.join(stage_root, f.path)
+        write_file_strict(dst, payload)?
+        if f.path.starts_with("media/blobs/") {
+            blob_keys.push(f.path[12..f.path.len()].clone())
+        }
+    }
+    let fmt = if is_gzip { "tar.gz" } else { "tar" }
+    (manifest, fmt, blob_keys)
+}
+
+priv fn stage_and_verify(from_path: str, stage_root: str) -> VerifiedBackup
+    needs { std.sys.Fs, sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs } fails { Error } {
+    let st = std.sys.Fs.lstat(from_path) catch {
+        _ => fail fail_err("missing_backup", "backup source does not exist: $from_path")
+    }
+    if st.kind is .Symlink {
+        fail fail_err("forbidden_symlink", "backup source must not be a symbolic link: $from_path")
+    }
+    let (manifest, fmt, blob_keys) = match st.kind {
+        .Dir => {
+            let (m, keys) = stage_from_directory(from_path, stage_root)?
+            (m, "directory", keys)
+        },
+        .File => stage_from_archive(from_path, stage_root)?,
+        _ => fail fail_err("invalid_backup", "backup source must be a directory or archive file: $from_path"),
+    }
+
+    let stage_db = std.path.join(stage_root, DB_ENTRY_PATH)
+    check_sqlite_header(stage_db)?
+    let assets = read_sqlite_assets(stage_db)?
+
+    // Map manifest files for exact asset-to-blob cross-verification.
+    let verified_map: Map<str, ManifestFile> = Map.new()
+    for f in manifest.files {
+        verified_map.insert(f.path.clone(), ManifestFile {
+            path: f.path.clone(),
+            byte_size: f.byte_size,
+            sha256: f.sha256.clone(),
+        })
+    }
+    for asset in assets {
+        let rel = "media/blobs/${asset.storage_key}"
+        let .Some(mf) = verified_map.lookup(rel) else {
+            fail fail_err("missing_blob", "backup is missing media blob referenced by database: ${asset.storage_key}")
+        }
+        if mf.byte_size != asset.byte_size || !sanguine.identity.equal_digest(mf.sha256, asset.sha256) {
+            fail fail_err("corrupt_media", "media blob ${asset.storage_key} does not match database asset checksum or size")
+        }
+    }
+
+    VerifiedBackup {
+        manifest,
+        format: fmt,
+        stage_db,
+        blob_keys,
+    }
+}
+
+/// Verify a backup directory or archive offline without modifying any files outside temp staging.
+pub fn verify(from_path: str) -> VerifyReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs }
+    fails { Error } {
+    if from_path.trim().is_empty() {
+        fail fail_err("invalid_backup", "backup --from path is required")
+    }
+    let stage_root = make_stage_dir("sanguine-verify")?
+    defer { std.sys.Fs.remove_tree(stage_root) ?? () }
+    let verified = stage_and_verify(from_path, stage_root)?
+    VerifyReport {
+        from_path: from_path.clone(),
+        format: verified.format,
+        format_version: verified.manifest.format_version,
+        schema_version: verified.manifest.schema_version,
+        created_at_ms: verified.manifest.created_at_ms,
+        file_count: verified.manifest.files.len(),
+        media_blob_count: verified.blob_keys.len(),
+    }
+}
+
+priv fn check_restore_targets(target_db: str, target_media_dir: str) needs { std.sys.Fs } fails { Error } {
+    if !valid_local_path(target_db, false) {
+        fail fail_err("invalid_target", "restore --db path is invalid: $target_db")
+    }
+    if !valid_local_path(target_media_dir, false) {
+        fail fail_err("invalid_target", "restore --media-dir path is invalid: $target_media_dir")
+    }
+    let norm_db = std.path.normalize(target_db)
+    let norm_media = std.path.normalize(target_media_dir)
+    if norm_db == norm_media || norm_db.starts_with("$norm_media/") || norm_media.starts_with("$norm_db/") {
+        fail fail_err("invalid_target", "--db and --media-dir must not overlap")
+    }
+
+    // Refuse any existing SQLite WAL/SHM sidecars beside the target DB.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = "$target_db$suffix"
+        let sidecar_res = try std.sys.Fs.lstat(sidecar)
+        if sidecar_res is .Ok(_) {
+            fail fail_err("target_exists", "refusing to overwrite target database with existing SQLite sidecar: $sidecar")
+        }
+    }
+
+    // Refuse existing non-empty DB file, directory, or symlink.
+    let db_res = try std.sys.Fs.lstat(target_db)
+    match db_res {
+        .Err(io) if io.kind is .NotFound => (),
+        .Err(_) => fail fail_err("invalid_target", "cannot inspect target database path: $target_db"),
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail fail_err("target_exists", "refusing to overwrite symbolic link at --db: $target_db")
+            }
+            if !(st.kind is .File) {
+                fail fail_err("target_exists", "refusing to overwrite non-file at --db: $target_db")
+            }
+            if st.len > 0 {
+                fail fail_err("target_exists", "refusing to overwrite existing non-empty database file: $target_db")
+            }
+        },
+    }
+
+    // Refuse existing non-empty media directory, file, or symlink.
+    let media_res = try std.sys.Fs.lstat(target_media_dir)
+    match media_res {
+        .Err(io) if io.kind is .NotFound => (),
+        .Err(_) => fail fail_err("invalid_target", "cannot inspect target media directory: $target_media_dir"),
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail fail_err("target_exists", "refusing to overwrite symbolic link at --media-dir: $target_media_dir")
+            }
+            if !(st.kind is .Dir) {
+                fail fail_err("target_exists", "refusing to overwrite non-directory at --media-dir: $target_media_dir")
+            }
+            let listing = std.sys.Fs.list_lossless(target_media_dir) catch {
+                _ => fail fail_err("invalid_target", "cannot list target media directory: $target_media_dir")
+            }
+            if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+                fail fail_err("target_exists", "refusing to overwrite existing non-empty media directory: $target_media_dir")
+            }
+        },
+    }
+}
+
+priv fn harden_restored_database(db_path: str) -> SafetySummary
+    needs { sanguine.storage.SQLite, std.sys.Clock, std.sys.Random, NativeFs } fails { Error } {
+    let db = sanguine.storage.Connection.open(db_path, .ReadWrite) catch {
+        err => fail fail_err("database_error", "cannot open staged database for post-restore hardening ($err)")
+    }
+    defer sanguine.storage.Connection.close(move db)
+
+    let summary = db.transaction { mut tx =>
+        let paused_outbox = tx.execute(
+            "UPDATE outbox SET state='paused', worker_id=NULL, lease_until_ms=NULL WHERE state IN ('ready','leased')",
+            [],
+        )?
+        let paused_webhooks = tx.execute(
+            "UPDATE webhook_deliveries SET state='paused', lease=NULL WHERE state IN ('ready','leased')",
+            [],
+        )?
+        let revoked_creds = tx.execute(
+            "UPDATE credentials SET revoked=1 WHERE revoked=0",
+            [],
+        )?
+        let _ = tx.execute("DELETE FROM entry_leases", [])?
+        let snap_rows = tx.query("SELECT count(*) FROM preview_snapshots", [])?
+        let snap_count: i64 = if !snap_rows.is_empty() && snap_rows[0][0] is .Integer(n) { n } else { 0 }
+        let now = sanguine.storage.now_ms()
+        let revoked_grants = tx.execute(
+            "UPDATE preview_grants SET revoked_at_ms=?1 WHERE revoked_at_ms IS NULL AND consumed_at_ms IS NULL",
+            [.Integer(now)],
+        )?
+        let _ = tx.execute("DELETE FROM preview_snapshots", [])?
+
+        let spaces = tx.query("SELECT id FROM spaces ORDER BY id", [])?
+        let audited: i64 = 0
+        for row in spaces {
+            let .Text(space_id) = row[0] else { fail sanguine.storage.Error.InvalidValue }
+            let event_id = new_id()?
+            tx.record(space_id, sanguine.storage.Event {
+                actor_id: "local",
+                action: "installation.restore",
+                target_kind: "space",
+                target_id: space_id.clone(),
+            }, event_id)?
+            // Mark the local restore audit event's own outbox row done so it does not
+            // appear as a pending or paused outbound delivery job.
+            let _ = tx.execute(
+                "UPDATE outbox SET state='done' WHERE space_id=?1 AND event_id=?2",
+                [.Text(space_id.clone()), .Text(event_id)],
+            )?
+            audited += 1
+        }
+        let fk = tx.query("PRAGMA foreign_key_check", [])?
+        if !fk.is_empty() {
+            fail sanguine.storage.Error.Constraint
+        }
+        SafetySummary {
+            revoked_credentials: revoked_creds.to_i64(),
+            revoked_preview_grants: revoked_grants.to_i64(),
+            purged_preview_snapshots: snap_count,
+            paused_outbox_jobs: paused_outbox.to_i64(),
+            paused_webhook_deliveries: paused_webhooks.to_i64(),
+            audit_events_recorded: audited,
+        }
+    } catch {
+        Error { code, message } => fail Error { code, message },
+        err => fail fail_err("hardening_failed", "post-restore database hardening failed ($err)"),
+    }
+    chmod_strict(db_path, FILE_MODE)?
+    summary
+}
+
+/// Strictly offline restore: verifies manifest, schema, strict relative paths, zero symlinks,
+/// and exact SHA-256 checksums in isolated temp staging, applies post-restore operational safety,
+/// and moves restored files into target paths atomically. Leaves targets untouched on any failure.
+pub fn restore(from_path: str, target_db: str, target_media_dir: str) -> RestoreReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, sanguine.storage.SQLite, sanguine.identity.Digest, NativeFs }
+    fails { Error } {
+    if from_path.trim().is_empty() {
+        fail fail_err("invalid_backup", "restore --from path is required")
+    }
+    // Phase 1a: Validate targets without creating or altering anything at target paths.
+    check_restore_targets(target_db, target_media_dir)?
+
+    // Phase 1b: Extract, verify everything, and harden SQLite inside private /tmp staging.
+    let stage_root = make_stage_dir("sanguine-restore")?
+    defer { std.sys.Fs.remove_tree(stage_root) ?? () }
+
+    let verified = stage_and_verify(from_path, stage_root)?
+    let safety = harden_restored_database(verified.stage_db)?
+
+    // Re-check targets immediately before Phase 2 atomic placement.
+    check_restore_targets(target_db, target_media_dir)?
+
+    // Phase 2: Create parent dirs if absent, stage same-filesystem siblings, and rename atomically.
+    let db_parent = parent_or_dot(target_db)
+    let media_parent = parent_or_dot(target_media_dir)
+    if db_parent != "." {
+        std.sys.Fs.make_dir_all(db_parent) catch {
+            _ => fail fail_err("io_error", "cannot create target database parent directory: $db_parent")
+        }
+    }
+    if media_parent != "." {
+        std.sys.Fs.make_dir_all(media_parent) catch {
+            _ => fail fail_err("io_error", "cannot create target media parent directory: $media_parent")
+        }
+    }
+
+    let tmp_db = std.path.join(db_parent, ".sanguine-restore-${new_id()?}.db")
+    let tmp_media = std.path.join(media_parent, ".sanguine-restore-${new_id()?}.media")
+    errdefer { std.sys.Fs.remove(tmp_db) ?? () }
+    errdefer { std.sys.Fs.remove_tree(tmp_media) ?? () }
+
+    let _ = copy_and_hash_file(verified.stage_db, tmp_db)?
+
+    create_private_dir(tmp_media)?
+    let tmp_blobs = std.path.join(tmp_media, "blobs")
+    let tmp_uploads = std.path.join(tmp_media, ".tmp")
+    create_private_dir(tmp_blobs)?
+    create_private_dir(tmp_uploads)?
+
+    let stage_blobs = std.path.join(std.path.join(stage_root, "media"), "blobs")
+    for key in verified.blob_keys {
+        let _ = copy_and_hash_file(std.path.join(stage_blobs, key), std.path.join(tmp_blobs, key))?
+    }
+    sync_dir_quiet(tmp_blobs)
+    sync_dir_quiet(tmp_uploads)
+    sync_dir_quiet(tmp_media)
+
+    // Move media directory first, then database; rollback media if DB rename fails.
+    std.sys.Fs.rename(tmp_media, target_media_dir) catch {
+        _ => fail fail_err("io_error", "cannot atomically move restored media directory into $target_media_dir")
+    }
+    chmod_strict(target_media_dir, DIR_MODE)?
+    sync_dir_quiet(media_parent)
+
+    let db_move = try std.sys.Fs.rename(tmp_db, target_db)
+    if db_move is .Err(_) {
+        std.sys.Fs.remove_tree(target_media_dir) ?? ()
+        fail fail_err("io_error", "cannot atomically move restored database into $target_db")
+    }
+    chmod_strict(target_db, FILE_MODE)?
+    sync_dir_quiet(db_parent)
+
+    RestoreReport {
+        from_path: from_path.clone(),
+        db_path: target_db.clone(),
+        media_dir: target_media_dir.clone(),
+        schema_version: verified.manifest.schema_version,
+        media_blob_count: verified.blob_keys.len(),
+        revoked_credentials: safety.revoked_credentials,
+        revoked_preview_grants: safety.revoked_preview_grants,
+        purged_preview_snapshots: safety.purged_preview_snapshots,
+        paused_outbox_jobs: safety.paused_outbox_jobs,
+        paused_webhook_deliveries: safety.paused_webhook_deliveries,
+        audit_events_recorded: safety.audit_events_recorded,
+    }
+}

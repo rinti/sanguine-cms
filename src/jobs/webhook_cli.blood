@@ -17,6 +17,8 @@ priv enum WebhookCommand {
     Failed { space: str, @cli.Command(default: "0") offset: u64 },
     /// Requeue one terminal failure with the same event ID.
     Replay { space: str, id: str, event: str },
+    /// Resume paused webhook deliveries in one Space or all Spaces.
+    Resume { space: Option<str> },
 }
 
 priv fn webhook_action(mut db: storage.Connection, command: WebhookCommand) -> str
@@ -40,6 +42,7 @@ priv fn webhook_action(mut db: storage.Connection, command: WebhookCommand) -> s
         },
         .Failed { space, offset } => std.json.encode(jobs.webhook_failures(mut db, space, offset)?),
         .Replay { space, id, event } => std.json.encode(jobs.replay_webhook(mut db, space, id, event)?),
+        .Resume { space } => std.json.encode(jobs.resume_webhooks(mut db, space)?),
     }
 }
 
