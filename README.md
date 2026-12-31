@@ -43,6 +43,19 @@ Use `./sanguine serve` to start the [loopback JSON API](docs/transport.md).
 See the [browser admin guide](docs/admin.md) to sign in at `/admin/` and the
 [MCP server guide](docs/mcp.md) to connect MCP clients over stdio.
 
+To exercise the entire stack end to end from a clean temporary directory
+(Blood CLI/server, SQLite, workers, MCP stdio server, production `admin/dist/`
+build with same-origin proxy, mock external preview frontend, signed webhooks,
+Playwright desktop + 360px phone journeys, restart recovery, and backup/restore),
+run:
+
+```sh
+python3 -B tests/acceptance.py
+```
+
+See [Check a local installation](docs/local-check.md#end-to-end-local-acceptance-suite)
+for build prerequisites and environment options.
+
 ## Configuration
 
 `config` validates the environment and prints the effective settings. It

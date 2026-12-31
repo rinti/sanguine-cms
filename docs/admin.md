@@ -700,3 +700,40 @@ conflicts, archive confirmation, authorized downloads, unauthenticated byte
 rejection and `Blob` object URL revocation.
 With Playwright's Chromium installed, omit `PLAYWRIGHT_CHANNEL`. Set
 `SANGUINE_BINARY` to an absolute path to use a different CLI build.
+
+## Manual accessibility checklist
+
+Run this quick manual pass against the production build (`npm run preview`) at
+both desktop width (1280px+) and narrow phone width (360px) before shipping UI
+changes:
+
+- **Keyboard navigation and focus visibility**: Move through sign-in, the
+  navigation rail, Entry tree (`ArrowUp`/`ArrowDown`/`ArrowLeft`/`ArrowRight`,
+  `Home`, `End`, `Enter`), schema forms, visual Composition controls
+  (`Alt+ArrowUp`/`Alt+ArrowDown`), rich-text editor, reviews, audit filters,
+  media library, and access controls using only the keyboard. Confirm every
+  interactive control shows a clear visible focus indicator (`:focus-visible`)
+  and follows a logical reading order with no keyboard traps.
+- **Dialogs and focus restoration**: Open and cancel every modal dialog (move
+  destination picker, media picker, Entry reference picker, archive/publish/
+  withdraw/restore confirmations, lock takeover, access revocation, and
+  unsaved-changes prompt) with `Escape` and **Cancel**. Confirm focus enters
+  the dialog on open and returns to the triggering control on close.
+- **Forms, validation, and status announcements**: Trigger inline validation
+  errors and stale-version (`409`) conflicts in `/admin/entries/new` and
+  `/admin/entries/:id/edit`. Confirm collapsed Composition Parts containing
+  errors auto-expand, invalid inputs expose `aria-invalid="true"` and
+  `aria-describedby`, error summary links jump directly to the failing field,
+  and save/review/lock alerts are announced via accessible alert/status regions.
+- **Media and focal-point controls**: Upload an image, focus **Adjust focal
+  point**, move the crop point with arrow keys and `Enter`, and confirm
+  meaningful alternative text is required where configured and preserved in
+  previews and delivery.
+- **Non-color cues and contrast**: Verify status badges (`Draft`, `Live`,
+  `Live + Draft`, `Archived`, `Public release · On/Off`, review stages,
+  `moved`/`outdated` discussion anchors) convey meaning through explicit text
+  labels rather than color alone, and check readable contrast in standard and
+  high-contrast system modes.
+- **Reflow and zoom**: Check 360px mobile width and 200% browser zoom across
+  all routes and dialogs. Confirm two-column Parts stack cleanly, controls stay
+  reachable, and there is no unintended horizontal page overflow.

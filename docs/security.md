@@ -279,6 +279,7 @@ blood build -o ./sanguine
 python3 -B -m unittest discover -s tests -v
 (cd mcp && npm test)
 (cd admin && PLAYWRIGHT_CHANNEL=chrome npm test)
+python3 -B tests/acceptance.py
 ```
 
 To run only the dedicated adversarial security suites:
